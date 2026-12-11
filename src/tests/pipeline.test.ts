@@ -5631,6 +5631,199 @@ async function testRealGateway() {
   }
 }
 
+// ── The gateway knows who is calling ────────────────────────────────
+
+async function testGatewayIdentities() {
+  console.log('\n[gw-id] The real gateway with two users: every request, upload and injection is its caller\'s');
+
+  const identity = await import('../identity.js');
+  const net = await import('node:net');
+  const port = await new Promise<number>((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      probe.close(() => (address && typeof address === 'object'
+        ? resolve(address.port)
+        : reject(new Error('could not find a free port'))));
+    });
+  });
+  const operatorToken = randomUUID().replace(/-/g, '');
+  const base = `http://127.0.0.1:${port}`;
+  const gatewayHome = join(fixtureDir, 'gw-id-host-home');
+  rmSync(gatewayHome, { recursive: true, force: true });
+  mkdirSync(gatewayHome, { recursive: true });
+  const tmp = mkdtempSync(join(tmpdir(), 'jarilo-gwid-'));
+
+  // Two people on record before the gateway starts.
+  const ann = identity.addUser('ann', {}, gatewayHome);
+  const bob = identity.addUser('bob', {}, gatewayHome);
+
+  // Stands in for `claude -p` inside the extractor: the fact depends on the transcript.
+  const fact = (content: string) =>
+    `{"facts":[{"content":"${content}","tier":"mid","tags":["project:gwteam"],"importance":0.6}],"episode":null}`;
+  const fakeModel = join(gatewayHome, 'fake-model.sh');
+  writeFileSync(fakeModel, [
+    '#!/bin/sh',
+    'prompt=$(cat)',
+    'case "$prompt" in',
+    `  *'"verdicts"'*) printf '%s\\n' '{"verdicts":[]}' ;;`,
+    `  *saffron*) printf '%s\\n' '${fact('The saffron ledger is kept in the blue cabinet.')}' ;;`,
+    `  *) printf '%s\\n' '${fact('The indigo ledger is kept in the green cabinet.')}' ;;`,
+    'esac',
+    '',
+  ].join('\n'), { mode: 0o755 });
+
+  const gateway = spawn('node', [new URL('../../dist/mcp/http-server.js', import.meta.url).pathname], {
+    env: {
+      ...process.env,
+      JARILO_HOME: gatewayHome,
+      JARILO_GATEWAY: '1',
+      JARILO_GATEWAY_HOST: '127.0.0.1',
+      JARILO_GATEWAY_PORT: String(port),
+      JARILO_GATEWAY_TOKEN: operatorToken,
+      JARILO_EXTRACT_CMD: fakeModel,
+      JARILO_LOG_SOURCE: 'gateway-id-test',
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let gatewayStderr = '';
+  gateway.stderr.setEncoding('utf8');
+  gateway.stderr.on('data', (d) => { gatewayStderr += d; });
+
+  const until = async (done: () => boolean, ms: number): Promise<boolean> => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline && !done()) await new Promise((resolve) => setTimeout(resolve, 200));
+    return done();
+  };
+  const gatewayLog = (): string => {
+    try {
+      return readFileSync(join(gatewayHome, 'pipeline.log'), 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  const contextOf = (run: HookRun): string => {
+    try {
+      return JSON.parse(run.stdout).hookSpecificOutput.additionalContext as string;
+    } catch {
+      return `(no injected context; stdout ${JSON.stringify(run.stdout.slice(0, 80))})`;
+    }
+  };
+  // One tool call over HTTP, as the holder of a token. The gateway answers in SSE framing.
+  const tool = async (token: string, name: string, args: Record<string, unknown>): Promise<{ status: number; text: string }> => {
+    const res = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${token}`, 'X-Jarilo-Project': 'gwteam',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    const raw = await res.text();
+    const frame = raw.split('\n')
+      .map((line) => (line.startsWith('data:') ? line.slice('data:'.length).trim() : line.trim()))
+      .find((line) => line.startsWith('{') && line.includes('"result"')) ?? '';
+    let text = raw.slice(0, 200);
+    try {
+      text = ((JSON.parse(frame) as { result?: { content?: Array<{ text?: string }> } }).result?.content ?? [])
+        .map((part) => part.text ?? '').join('\n');
+    } catch {
+      // Not a tool result: keep the raw start of the body for the assertion message.
+    }
+    return { status: res.status, text };
+  };
+  const session = (subject: string) => writeFixture(`gw-id-${subject}.jsonl`, [
+    { type: 'user', message: { role: 'user', content: `Where is the ${subject} ledger kept?` } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'In its cabinet.' }] } },
+    { type: 'user', message: { role: 'user', content: 'Remember that.' } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] } },
+  ]);
+  const upload = (home: string, sessionId: string, transcript: string) => spawnSync('node', [SANDBOX_HOOK], {
+    input: JSON.stringify({ session_id: sessionId, transcript_path: transcript, cwd: '/workspace/gwteam', hook_event_name: 'SessionEnd' }),
+    encoding: 'utf8',
+    timeout: 20_000,
+    env: { ...process.env, HOME: home, JARILO_PROJECT: 'gwteam', TMPDIR: tmp },
+  });
+  const records = async () => (await qdrant.scroll(TEST_COLLECTION, {
+    filter: { must: [{ key: 'tags', match: { value: 'project:gwteam' } }] }, with_payload: true, limit: 50,
+  })).points.map((p) => ({ id: p.id, ...(p.payload as { content: string; owner?: string }) }));
+  const unownedId = randomUUID();
+
+  try {
+    assert(await until(() => gatewayStderr.includes(`Jarilo sandbox gateway on ${base}/mcp`), 20_000),
+      `the gateway process started with two users on record (stderr: ${JSON.stringify(gatewayStderr.slice(-160))})`);
+
+    // ── a token is a person ──
+    assert((await tool(`jrl_${'0'.repeat(48)}`, 'memory_search', { query: 'anything' })).status === 401,
+      'a token that belongs to nobody is refused');
+    const saved = await tool(ann.token, 'memory_save', { content: 'The amber ledger is kept in the oak drawer.', tier: 'mid', tags: ['project:gwteam'] });
+    const savedId = /^Memory saved: ([0-9a-f-]{36})/.exec(saved.text)?.[1] ?? '';
+    assert(saved.status === 200 && !!savedId, `ann saves a memory through the gateway (${saved.status}: ${saved.text.slice(0, 60)})`);
+    const savedOwner = ((await qdrant.retrieve(TEST_COLLECTION, { ids: [savedId], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.owner;
+    assert(savedOwner === 'ann', `and it is stored as hers (owner ${String(savedOwner)})`);
+
+    const question = { query: 'where is the amber ledger kept' };
+    assert((await tool(ann.token, 'memory_search', question)).text.includes('oak drawer'), 'ann finds it');
+    const bobLooks = await tool(bob.token, 'memory_search', question);
+    const operatorLooks = await tool(operatorToken, 'memory_search', question);
+    assert(bobLooks.status === 200 && !bobLooks.text.includes('oak drawer') && operatorLooks.status === 200 && !operatorLooks.text.includes('oak drawer'),
+      'bob does not, and neither does the operator: each is served from their own memory');
+
+    // ── with users on record, a record with no owner is nobody's ──
+    const now = new Date().toISOString();
+    await qdrant.upsert(TEST_COLLECTION, {
+      wait: true,
+      points: [{
+        id: unownedId,
+        vector: await embed('The pewter ledger with no owner sits on the shelf.', 'document'),
+        payload: {
+          content: 'The pewter ledger with no owner sits on the shelf.', tier: 'mid', importance: 0.7,
+          createdAt: now, lastAccessed: now, accessCount: 0, tags: ['project:gwteam'],
+          sessionId: 'gw-id-unowned', supersedes: [], confidence: 0.8, kind: 'fact',
+        },
+      }],
+    });
+    const strictLook = await tool(operatorToken, 'memory_search', { query: 'the pewter ledger with no owner on the shelf' });
+    assert(strictLook.status === 200 && !strictLook.text.includes('pewter ledger'),
+      'the gateway is in strict mode: a record with no owner is shown to no one, the operator included');
+
+    // ── ann's session ends: uploaded with her token, extracted as hers ──
+    const annHome = makeGatewayHome('gw-id-ann-home', `${base}/mcp`, { token: ann.token, project: 'gwteam' });
+    const bobHome = makeGatewayHome('gw-id-bob-home', `${base}/mcp`, { token: bob.token, project: 'gwteam' });
+    upload(annHome, 'gwid-ann-0001', session('saffron'));
+    await until(() => /run session=gwid-ann-0001 status=/.test(gatewayLog()), 90_000);
+    const annLine = gatewayLog().split('\n').filter((l) => l.includes('run session=gwid-ann-0001')).pop() ?? '(no run line)';
+    assert(/status=stored/.test(annLine) && annLine.includes(' owner=ann'),
+      `her upload is queued under her name and extracted in her scope (${annLine.slice(25, 190)})`);
+    const saffron = (await records()).filter((r) => r.content.includes('saffron'));
+    assert(saffron.length === 1 && saffron[0].owner === 'ann', `the extracted fact is hers (owner ${JSON.stringify(saffron.map((r) => r.owner))})`);
+
+    // ── the next first prompt: hers knows it, his does not ──
+    const prompt = { prompt: 'where is the saffron ledger kept', cwd: '/workspace/gwteam' };
+    const annNext = await runInjectHook('gateway', { session_id: 'gwid-inject-ann', ...prompt }, { TMPDIR: tmp, HOME: annHome });
+    assert(contextOf(annNext).includes('saffron ledger is kept in the blue cabinet'),
+      `ann's next session is told what her last one learned (${contextOf(annNext).slice(0, 100)})`);
+    const bobNext = await runInjectHook('gateway', { session_id: 'gwid-inject-bob', ...prompt }, { TMPDIR: tmp, HOME: bobHome });
+    assert(bobNext.status === 0 && !contextOf(bobNext).includes('blue cabinet') && !contextOf(bobNext).includes('oak drawer'),
+      "bob's session, asking the same thing, is told none of it");
+
+    // ── and bob's own session is his ──
+    upload(bobHome, 'gwid-bob-0001', session('indigo'));
+    await until(() => /run session=gwid-bob-0001 status=/.test(gatewayLog()), 90_000);
+    const indigo = (await records()).filter((r) => r.content.includes('indigo'));
+    assert(indigo.length === 1 && indigo[0].owner === 'bob', `bob's upload is extracted as bob's (owner ${JSON.stringify(indigo.map((r) => r.owner))})`);
+  } finally {
+    if (gateway.exitCode === null) {
+      gateway.kill('SIGTERM');
+      await new Promise((resolve) => gateway.once('exit', resolve));
+    }
+    const ids = [...(await records()).map((r) => r.id), unownedId];
+    await qdrant.delete(TEST_COLLECTION, { wait: true, points: ids });
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // ── Origin: what a fact is drawn from decides what it may do ─────────
 
 async function testOriginPipeline() {
@@ -6469,6 +6662,7 @@ async function main() {
     await testPatternReviewFixes();
     await testGoalsOneDoor();
     await testRealGateway();
+    await testGatewayIdentities();
     await testOriginPipeline();
     await testOriginRendering();
     await testToolWrites();

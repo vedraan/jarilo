@@ -24,7 +24,13 @@
 //     REDIS_PREFIX before starting the gateway and it serves a universe of its
 //     own again. It is not the default.
 //
-// Two routes, both POST, both behind the same bearer token:
+// Who is calling (identity.ts): the operator's token is the owner this
+// installation is configured as; a per-user token is that user. A whole request
+// runs inside its caller's scope, and from the moment any user is on record the
+// process is in strict mode — a memory operation outside a scope is an error,
+// and a record with no owner is nobody's.
+//
+// Two routes, both POST, both behind a bearer token that says who is calling:
 //
 //   /mcp     — MCP requests, stateless, one server per request, 1 MB body cap.
 //   /ingest  — a container's session transcript, queued for the same extractor
@@ -46,6 +52,8 @@ import {
   MAX_INGEST_BODY_BYTES,
 } from './gateway-ingest.js';
 import { createLogger } from '../logger.js';
+import { authenticate, multiUser } from '../identity.js';
+import { currentOwner, runAsOwner } from '../owner.js';
 
 const log = createLogger('gateway');
 
@@ -80,20 +88,6 @@ function readBody(req: import('node:http').IncomingMessage, limit: number): Prom
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
-}
-
-/**
- * Constant-time-ish token comparison. Not a serious side-channel defence — this
- * listens on a docker bridge, not the internet — but length-independent
- * comparison costs nothing and avoids the obvious early-exit leak.
- */
-function tokenMatches(provided: string, expected: string): boolean {
-  if (provided.length !== expected.length) return false;
-  let diff = 0;
-  for (let i = 0; i < provided.length; i++) {
-    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
-  }
-  return diff === 0;
 }
 
 function jsonRpcError(code: number, message: string): string {
@@ -198,7 +192,7 @@ async function handleIngest(
   // container to stop retrying something that is not its fault, and the raw
   // errno text hands it the host's absolute filesystem layout.
   try {
-    ingestTranscript(sessionId, project, body);
+    ingestTranscript(sessionId, project, body, currentOwner());
   } catch (err) {
     log.error('could not land ingested transcript', {
       sessionId,
@@ -211,7 +205,7 @@ async function handleIngest(
 
   spawnExtractor(sessionId);
 
-  log.info('transcript ingested', { sessionId, project, bytes: Buffer.byteLength(body) });
+  log.info('transcript ingested', { sessionId, project, owner: currentOwner(), bytes: Buffer.byteLength(body) });
   res.writeHead(202, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({
     status: 'queued',
@@ -219,6 +213,73 @@ async function handleIngest(
     project,
     bytes: Buffer.byteLength(body),
   }));
+}
+
+/**
+ * One authenticated request. Called inside its caller's scope (see main), so
+ * every memory operation below is that person's.
+ */
+async function serve(
+  req: import('node:http').IncomingMessage,
+  res: import('node:http').ServerResponse,
+): Promise<void> {
+  if (req.method !== 'POST') {
+    // Stateless mode has no server-initiated messages, so there is no SSE
+    // stream to GET and no session to DELETE. /ingest is POST-only too.
+    res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST' });
+    res.end(jsonRpcError(-32000, 'Only POST is supported in stateless mode'));
+    return;
+  }
+
+  // A base is required to parse a request-target, which is path-only. The
+  // host part is never read.
+  const url = new URL(req.url ?? '/', 'http://x');
+
+  if (url.pathname === '/ingest') {
+    try {
+      await handleIngest(req, res, url);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log.error('ingest failed', { error: message });
+      if (!res.headersSent) plainError(res, 400, `Bad request: ${message}`);
+      else res.end();
+    }
+    return;
+  }
+
+  // Which project this container is. Node lowercases incoming header names.
+  // An absent or malformed header is not an error — it just leaves the
+  // gateway at its old behavior, where only an explicit `project` param on
+  // the tool call attributes the write.
+  const defaultProject = sanitizeProject(req.headers['x-jarilo-project']) ?? undefined;
+
+  // A fresh server and transport per request: stateless mode, so nothing is
+  // shared between concurrent callers.
+  const server = buildServer({ defaultProject });
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+
+  // Tear both down when the response finishes, or a long-lived gateway leaks
+  // one server per request.
+  res.on('close', () => {
+    void transport.close();
+    void server.close();
+  });
+
+  try {
+    const raw = await readBody(req, MAX_MCP_BODY_BYTES);
+    const body = raw.length ? JSON.parse(raw) : undefined;
+    await server.connect(transport);
+    await transport.handleRequest(req, res, body);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.error('request failed', { error: message });
+    if (!res.headersSent) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(jsonRpcError(-32700, `Bad request: ${message}`));
+    } else {
+      res.end();
+    }
+  }
 }
 
 async function main(): Promise<void> {
@@ -236,7 +297,8 @@ async function main(): Promise<void> {
     const auth = req.headers.authorization ?? '';
     const presented = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
 
-    if (!presented || !tokenMatches(presented, TOKEN)) {
+    const identity = presented ? authenticate(presented) : null;
+    if (!identity) {
       log.warn('rejected unauthenticated request', {
         method: req.method,
         url: req.url,
@@ -247,63 +309,26 @@ async function main(): Promise<void> {
       return;
     }
 
-    if (req.method !== 'POST') {
-      // Stateless mode has no server-initiated messages, so there is no SSE
-      // stream to GET and no session to DELETE. /ingest is POST-only too.
-      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST' });
-      res.end(jsonRpcError(-32000, 'Only POST is supported in stateless mode'));
-      return;
-    }
-
-    // A base is required to parse a request-target, which is path-only. The
-    // host part is never read.
-    const url = new URL(req.url ?? '/', 'http://x');
-
-    if (url.pathname === '/ingest') {
+    // Strict from the moment anyone besides the operator is on record, and never
+    // switched back off: a process that has served several owners must not go
+    // back to treating records with no owner as its own.
+    if (process.env.JARILO_REQUIRE_OWNER_CONTEXT !== '1') {
+      let several: boolean;
       try {
-        await handleIngest(req, res, url);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        log.error('ingest failed', { error: message });
-        if (!res.headersSent) plainError(res, 400, `Bad request: ${message}`);
-        else res.end();
+        several = multiUser();
+      } catch {
+        // A users file that cannot be read is still a users file.
+        several = true;
       }
-      return;
-    }
-
-    // Which project this container is. Node lowercases incoming header names.
-    // An absent or malformed header is not an error — it just leaves the
-    // gateway at its old behavior, where only an explicit `project` param on
-    // the tool call attributes the write.
-    const defaultProject = sanitizeProject(req.headers['x-jarilo-project']) ?? undefined;
-
-    // A fresh server and transport per request: stateless mode, so nothing is
-    // shared between concurrent callers.
-    const server = buildServer({ defaultProject });
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-
-    // Tear both down when the response finishes, or a long-lived gateway leaks
-    // one server per request.
-    res.on('close', () => {
-      void transport.close();
-      void server.close();
-    });
-
-    try {
-      const raw = await readBody(req, MAX_MCP_BODY_BYTES);
-      const body = raw.length ? JSON.parse(raw) : undefined;
-      await server.connect(transport);
-      await transport.handleRequest(req, res, body);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      log.error('request failed', { error: message });
-      if (!res.headersSent) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(jsonRpcError(-32700, `Bad request: ${message}`));
-      } else {
-        res.end();
+      if (several) {
+        process.env.JARILO_REQUIRE_OWNER_CONTEXT = '1';
+        log.info('users are on record: strict owner mode is on for this process');
       }
     }
+
+    // Everything the request does — the tools it calls, the transcript it
+    // uploads — it does as its caller, and as nobody else.
+    await runAsOwner(identity.owner, () => serve(req, res));
   });
 
   httpServer.on('error', (err: NodeJS.ErrnoException) => {

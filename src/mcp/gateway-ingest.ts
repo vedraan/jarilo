@@ -91,6 +91,8 @@ export function ingestTranscript(
   sessionId: string,
   project: string,
   body: string,
+  /** Whose session this is. The pipeline extracts the entry inside that owner's scope. */
+  owner?: string,
 ): { transcriptPath: string } {
   const home = jariloHome();
   const ingestDir = join(home, 'ingest');
@@ -121,12 +123,13 @@ export function ingestTranscript(
     cwd: `gateway:${project}`,
     project,
     enqueuedAt: new Date().toISOString(),
+    ...(owner ? { owner } : {}),
   };
   writeFileSync(join(queueDir, `${sessionId}.json`), JSON.stringify(entry));
 
   auditLine(
     `${entry.enqueuedAt} ingest session=${sessionId} project=${project} ` +
-    `bytes=${Buffer.byteLength(body)}`,
+    `${owner ? `owner=${owner} ` : ''}bytes=${Buffer.byteLength(body)}`,
   );
 
   return { transcriptPath };
