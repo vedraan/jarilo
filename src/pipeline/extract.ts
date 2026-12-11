@@ -40,6 +40,7 @@ import { db } from '../memory/db.js';
 import { createLogger } from '../logger.js';
 import { maybeBackup } from '../ops/backup.js';
 import { isMain } from '../is-main.js';
+import { configuredOwner, isValidOwner, runAsOwner } from '../owner.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
 import {
@@ -94,6 +95,12 @@ export interface QueueEntry {
   cwd: string;
   project: string;
   enqueuedAt: string;
+  /**
+   * Whose session this is. Written by the gateway, which knows its caller.
+   * Absent on entries from the host's own capture hook: those run as the owner
+   * this installation is configured as.
+   */
+  owner?: string;
 }
 
 interface SessionState {
@@ -873,17 +880,30 @@ export async function processSession(
 
 /** Run one queue entry and report it, deleting the entry only on success. */
 async function runOne(entry: QueueEntry, label: string): Promise<boolean> {
+  // An entry naming an owner that cannot be one will never succeed, and must
+  // not be retried at every sweep for ever.
+  if (entry.owner !== undefined && !isValidOwner(entry.owner)) {
+    log.error('queue entry names an invalid owner, dropping it', { sessionId: entry.sessionId });
+    logLine(`${label} session=${entry.sessionId} status=failed error=invalid-owner project=${entry.project}`);
+    rmSync(queuePath(entry.sessionId), { force: true });
+    return false;
+  }
+
   try {
-    const result = await processSession(entry, {
+    // Everything this run reads and writes is the session owner's: the facts it
+    // stores, the neighbours arbitration is shown, the goals it may move, the
+    // memories it attributes. One scope around the whole run, not a parameter
+    // threaded through it.
+    const result = await runAsOwner(entry.owner ?? configuredOwner(), () => processSession(entry, {
       runExtraction: runExtractionViaClaude,
       runArbitration: runArbitrationViaClaude,
-    });
+    }));
 
     logLine(
       `${label} session=${entry.sessionId} status=${result.status} extracted=${result.extracted} ` +
       `add=${result.counts.add} update=${result.counts.update} delete=${result.counts.delete} ` +
       `noop=${result.counts.noop} goals=${result.goalsUpdated} patterns=${result.patternOutcomes} external=${result.external} saved=${result.saved} demoted=${result.demoted} ` +
-      `episode=${result.episodeId ?? 'none'} project=${entry.project}`,
+      `episode=${result.episodeId ?? 'none'} project=${entry.project}${entry.owner ? ` owner=${entry.owner}` : ''}`,
     );
 
     rmSync(queuePath(entry.sessionId), { force: true });
@@ -939,13 +959,24 @@ async function sweep(skipSessionId?: string): Promise<void> {
   // meant no promotion and no pruning at all. Here it is owned by the background
   // path outright rather than being a side effect of having had facts to write.
   try {
-    const promoted = await promoteMemories('*');
-    const pruned = await pruneMemories();
+    // Once per owner. On a single-user install that is the configured owner and
+    // nothing changes. Where several people share the store, promotion and
+    // pruning are each person's own and run inside that person's scope — the
+    // only way they can run at all in strict mode.
+    const owners = process.env.JARILO_REQUIRE_OWNER_CONTEXT === '1' ? await db.listOwners() : [configuredOwner()];
+    let promoted = 0;
+    let pruned = 0;
+    for (const owner of owners) {
+      await runAsOwner(owner, async () => {
+        promoted += await promoteMemories('*');
+        pruned += await pruneMemories();
+      });
+    }
     // Single-user installs: records written before owners existed get the owner
     // now. Does nothing when several owners share the store, and costs one count
     // query once everything is stamped.
     const adopted = await db.adoptUnowned();
-    if (promoted || pruned || adopted) log.info('maintenance on sweep', { promoted, pruned, adopted });
+    if (promoted || pruned || adopted) log.info('maintenance on sweep', { promoted, pruned, adopted, owners: owners.length });
   } catch (err) {
     // Housekeeping must never be the reason a sweep fails.
     log.warn('maintenance on sweep failed', { error: err instanceof Error ? err.message : err });

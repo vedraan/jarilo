@@ -25,7 +25,7 @@
 //     nobody and is never returned.
 
 import { QdrantClient } from '@qdrant/js-client-rest';
-import { currentOwner } from '../owner.js';
+import { currentOwner, isValidOwner } from '../owner.js';
 
 export const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
 export const COLLECTION = process.env.QDRANT_COLLECTION ?? 'jarilo_memories';
@@ -232,5 +232,16 @@ export const db = {
       await rawQdrant().setPayload(COLLECTION, { payload: { owner: currentOwner() }, filter: unowned, wait: true });
     }
     return count;
+  },
+
+  /**
+   * Every owner that has at least one record. ADMINISTRATION, like rawQdrant():
+   * it sees across owners. It exists so that maintenance in a store several
+   * people share can run once per person, inside that person's scope.
+   */
+  async listOwners(): Promise<string[]> {
+    const result = await rawQdrant().facet(COLLECTION, { key: 'owner', limit: 10_000, exact: true });
+    const hits = (result as { hits?: Array<{ value?: unknown }> } | null | undefined)?.hits ?? [];
+    return hits.map((hit) => hit.value).filter(isValidOwner).sort();
   },
 };

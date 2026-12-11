@@ -5914,6 +5914,107 @@ async function testToolWrites() {
   assert(again.saved === 2 && again.demoted === 0, `repeating it changes nothing more (saved ${again.saved}, demoted ${again.demoted})`);
 }
 
+// ── The pipeline runs each session as its owner ─────────────────────
+
+async function testPipelineOwners() {
+  console.log('\n[owners] Pipeline: each session is extracted as its owner, in a store several people share');
+
+  const { db } = await import('../memory/db.js');
+  const { runAsOwner, configuredOwner } = await import('../owner.js');
+  const home = mkdtempSync(join(tmpdir(), 'jarilo-pipeowners-'));
+  mkdirSync(join(home, 'queue'), { recursive: true });
+
+  // Stands in for `claude -p`: which fact comes back depends on the transcript.
+  const fact = (content: string) =>
+    `{"facts":[{"content":"${content}","tier":"mid","tags":["project:pipeowners"],"importance":0.6}],"episode":null}`;
+  const fakeModel = join(home, 'fake-model.sh');
+  writeFileSync(fakeModel, [
+    '#!/bin/sh',
+    'prompt=$(cat)',
+    'case "$prompt" in',
+    `  *'"verdicts"'*) printf '%s\\n' '{"verdicts":[]}' ;;`,
+    `  *saffron*) printf '%s\\n' '${fact('The saffron ledger is kept in the blue cabinet.')}' ;;`,
+    `  *indigo*) printf '%s\\n' '${fact('The indigo ledger is kept in the green cabinet.')}' ;;`,
+    `  *) printf '%s\\n' '${fact('The crimson ledger is kept in the grey cabinet.')}' ;;`,
+    'esac',
+    '',
+  ].join('\n'), { mode: 0o755 });
+
+  const enqueue = (sessionId: string, subject: string, owner?: string) => {
+    const transcriptPath = writeFixture(`${sessionId}.jsonl`, [
+      { type: 'user', message: { role: 'user', content: `Where is the ${subject} ledger kept?` } },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'In its cabinet.' }] } },
+      { type: 'user', message: { role: 'user', content: 'Remember that.' } },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] } },
+    ]);
+    writeFileSync(join(home, 'queue', `${sessionId}.json`), JSON.stringify({
+      sessionId, transcriptPath, cwd: 'gateway:pipeowners', project: 'pipeowners',
+      enqueuedAt: new Date().toISOString(), ...(owner ? { owner } : {}),
+    }));
+  };
+  // The real extractor, as a process, in STRICT mode: nothing may run outside an owner's scope.
+  const extract = (args: string[]) => spawnSync('node', ['dist/pipeline/extract.js', ...args], {
+    encoding: 'utf8',
+    timeout: 120_000,
+    env: {
+      ...process.env, JARILO_HOME: home, JARILO_EXTRACT_CMD: fakeModel,
+      JARILO_REQUIRE_OWNER_CONTEXT: '1', JARILO_LOG_SOURCE: 'pipeowners-test',
+    },
+  });
+  const runLog = (): string => {
+    try { return readFileSync(join(home, 'pipeline.log'), 'utf8'); } catch { return ''; }
+  };
+  const stored = async () => (await qdrant.scroll(TEST_COLLECTION, {
+    filter: { must: [{ key: 'tags', match: { value: 'project:pipeowners' } }] }, with_payload: true, limit: 50,
+  })).points.map((p) => ({ id: p.id, ...(p.payload as { content: string; owner?: string }) }));
+
+  try {
+    enqueue('pipeowners-ann-0001', 'saffron', 'ann');
+    enqueue('pipeowners-bob-0001', 'indigo', 'bob');
+    enqueue('pipeowners-host-0001', 'crimson');
+    const annRun = extract(['--session', 'pipeowners-ann-0001']);
+    const bobRun = extract(['--session', 'pipeowners-bob-0001']);
+    const hostRun = extract(['--session', 'pipeowners-host-0001']);
+
+    assert(annRun.status === 0 && /run session=pipeowners-ann-0001 status=stored .* owner=ann/.test(runLog()),
+      `a session queued for ann is extracted in strict mode, and the run line says whose it was (exit ${annRun.status}; ${runLog().split('\n').filter((l) => l.includes('ann-0001')).pop()?.slice(25, 150)})`);
+    assert(bobRun.status === 0 && hostRun.status === 0, `so are bob's and one with no owner (exit ${bobRun.status}, ${hostRun.status})`);
+
+    const records = await stored();
+    const ownersOf = (word: string) => records.filter((r) => r.content.includes(word)).map((r) => r.owner);
+    assert(ownersOf('saffron').length === 1 && ownersOf('saffron')[0] === 'ann', `ann's fact is stored as ann's (got ${JSON.stringify(ownersOf('saffron'))})`);
+    assert(ownersOf('indigo').length === 1 && ownersOf('indigo')[0] === 'bob', `bob's fact is stored as bob's (got ${JSON.stringify(ownersOf('indigo'))})`);
+    assert(ownersOf('crimson').length === 1 && ownersOf('crimson')[0] === configuredOwner(),
+      `an entry with no owner runs as the owner the installation is configured as (got ${JSON.stringify(ownersOf('crimson'))})`);
+
+    const annSees = await runAsOwner('ann', () => getMemoriesByTag('project:pipeowners'));
+    assert(annSees.some((m) => m.content.includes('saffron')) && !annSees.some((m) => m.content.includes('indigo') || m.content.includes('crimson')),
+      "read back as ann: her session's fact, and nobody else's");
+
+    // ── maintenance, once per owner ──
+    const owners = await db.listOwners();
+    assert(['ann', 'bob', configuredOwner()].every((owner) => owners.includes(owner)),
+      `every owner with a record is listed for maintenance (got ${owners.join(', ')})`);
+    const sweep = extract(['--sweep']);
+    const logged = readFileSync(process.env.JARILO_LOG!, 'utf8').split('\n').filter((l) => l.includes('pipeowners-test'));
+    assert(sweep.status === 0 && logged.length > 0
+      && !logged.some((l) => l.includes('maintenance on sweep failed') || l.includes('no owner in scope')),
+      `the sweep's promotion and pruning run inside each owner's scope: nothing ran outside one (exit ${sweep.status})`);
+
+    // ── an owner that cannot be one ──
+    enqueue('pipeowners-bad-0001', 'saffron', 'not a valid owner!');
+    const badRun = extract(['--session', 'pipeowners-bad-0001']);
+    assert(badRun.status === 1 && /run session=pipeowners-bad-0001 status=failed error=invalid-owner/.test(runLog())
+      && !existsSync(join(home, 'queue', 'pipeowners-bad-0001.json')),
+      `an entry naming an invalid owner fails once and is dropped, not retried for ever (exit ${badRun.status})`);
+
+    const ids = (await stored()).map((r) => r.id);
+    if (ids.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: ids });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
 // ── Identities: a token says who is calling ─────────────────────────
 
 async function testIdentities() {
@@ -6371,6 +6472,7 @@ async function main() {
     await testOriginPipeline();
     await testOriginRendering();
     await testToolWrites();
+    await testPipelineOwners();
     await testIdentities();
     await testPurge();
     await testWholeStoreReads();
