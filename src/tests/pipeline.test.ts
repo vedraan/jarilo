@@ -384,6 +384,45 @@ function testSliceOrigins() {
     'a message split into typed and pasted counts once toward triviality');
 }
 
+// ── A turn is a message, not a transcript entry ─────────────────────
+
+function testTurnCounting() {
+  console.log('\n[turns] Slicing: one assistant message is one turn, however many entries it took');
+
+  const human = (content: string) => ({ type: 'user', origin: { kind: 'human' }, message: { role: 'user', content } });
+  const part = (id: string, block: Record<string, unknown>) =>
+    ({ type: 'assistant', message: { id, role: 'assistant', content: [block] } });
+
+  // One question, one answer — written by the CLI as four entries.
+  const oneExchange = sliceTranscript(writeFixture('turns-one.jsonl', [
+    human('What does the flux capacitor module do?'),
+    part('msg_a', { type: 'text', text: 'Let me check.' }),
+    part('msg_a', { type: 'tool_use', name: 'Read', input: {} }),
+    part('msg_a', { type: 'text', text: 'It schedules retries.' }),
+  ]));
+  assert(oneExchange.messages.length === 4 && isTrivial(oneExchange),
+    `one message written as three entries is one turn: four entries, still too short (got ${oneExchange.messages.length} entries)`);
+
+  // The same four entries as three separate messages are four turns.
+  const working = sliceTranscript(writeFixture('turns-many.jsonl', [
+    human('What does the flux capacitor module do?'),
+    part('msg_a', { type: 'text', text: 'Let me check.' }),
+    part('msg_b', { type: 'tool_use', name: 'Read', input: {} }),
+    part('msg_c', { type: 'text', text: 'It schedules retries.' }),
+  ]));
+  assert(!isTrivial(working), 'three assistant messages and a question are four turns');
+
+  // A transcript without message ids is counted as before, by line.
+  const noIds = sliceTranscript(writeFixture('turns-noids.jsonl', [
+    human('one'),
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'two' }] } },
+    human('three'),
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'four' }] } },
+  ]));
+  assert(!isTrivial(noIds) && noIds.messages.every((m) => m.turn === undefined),
+    'entries without a message id are still counted one each');
+}
+
 // ── Test 2: arbitration application ────────────────────────────────
 
 async function testArbitration() {
@@ -6196,6 +6235,7 @@ async function main() {
   try {
     testTranscriptSlicing();
     testSliceOrigins();
+    testTurnCounting();
     await testArbitration();
     await testGoalUpdate();
     await testInjectRegression();

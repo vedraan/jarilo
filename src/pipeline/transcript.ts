@@ -65,6 +65,12 @@ export interface SlicedMessage {
   /** Source line number in the JSONL, used for incremental re-runs. */
   line: number;
   /**
+   * The id of the assistant message this entry is part of. The CLI writes one
+   * message as several entries — its text, and each tool call, separately — and
+   * they share this. Absent on user entries and in transcripts without ids.
+   */
+  turn?: string;
+  /**
    * Set when the text came from outside the conversation:
    *   'pasted'  — the user pasted it (role 'user', rendered as PASTED)
    *   'derived' — the assistant wrote it after outside content entered the
@@ -426,6 +432,7 @@ export function sliceTranscript(path: string, afterLine = 0): TranscriptSlice {
         role,
         text: clip(body),
         line: lineNo,
+        ...(typeof message.id === 'string' && message.id ? { turn: message.id } : {}),
         ...(tainted && cleaned ? { external: 'derived' as const } : {}),
       });
     }
@@ -470,11 +477,14 @@ export function sliceTranscript(path: string, afterLine = 0): TranscriptSlice {
 }
 
 /**
- * Turns of conversation, not signal notes. Counted by transcript line: a user
- * message split into what was typed and what was pasted is still one turn.
+ * Turns of conversation, not signal notes and not transcript entries. A user
+ * message split into what was typed and what was pasted is one turn (one line);
+ * an assistant message written as several entries is one turn (one message id).
+ * Counting entries made a single question and answer look like four turns more
+ * than a quarter of the time.
  */
 function conversational(messages: SlicedMessage[]): number {
-  return new Set(messages.filter((m) => m.role !== 'system').map((m) => m.line)).size;
+  return new Set(messages.filter((m) => m.role !== 'system').map((m) => m.turn ?? `line:${m.line}`)).size;
 }
 
 const LABEL = { user: 'USER', assistant: 'ASSISTANT', system: 'SYSTEM NOTE' } as const;
