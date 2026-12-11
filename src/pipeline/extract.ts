@@ -1,0 +1,1129 @@
+// ─── Capture Pipeline ───────────────────────────────────────────────
+// Memory formation, moved off the in-session agent.
+//
+// Why this exists: every save used to be voluntary — the agent had to decide,
+// mid-task, to stop and call memory_save. It mostly didn't. Six months of
+// sessions produced 121 memories and zero saves in July and August. Reminder
+// hooks were tried and made the problem worse (they nag without capturing).
+// The industry answer (mem0, LangMem, Letta, Zep) is deterministic capture plus
+// background extraction plus arbitrated writes, which is what this is.
+//
+// Flow:
+//   SessionEnd/PreCompact hook → queue entry + detached spawn of this script
+//   → slice transcript → extract candidate facts (LLM)
+//   → arbitrate each against its stored neighbours (LLM): ADD/UPDATE/DELETE/NOOP
+//   → consolidateSession (stores facts, creates episode, promotes, prunes)
+//
+// Failure policy: a queue entry is deleted only after a successful run. Anything
+// that goes wrong — unreadable transcript, model returning garbage, Qdrant down —
+// leaves the entry in place for --sweep to retry. Losing a session's memories to
+// a transient failure is the outcome this whole phase exists to prevent, so
+// nothing here is allowed to fail silently-and-forget.
+//
+// CLI:
+//   node dist/pipeline/extract.js --session <id>   process one queue entry
+//   node dist/pipeline/extract.js --sweep          process stale entries only
+// Every invocation sweeps stale entries first, so a crashed run self-heals on
+// the next session end.
+
+import { spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { ensureCollection, searchByEmbedding, getMemoriesByTag, promoteMemories, pruneMemories } from '../memory/store.js';
+import { embed } from '../memory/embeddings.js';
+import { consolidateSession, type ExtractedMemory } from '../memory/consolidation.js';
+import { updateGoal } from '../memory/goals.js';
+import { closeRedis } from '../cache/redis.js';
+import { db } from '../memory/db.js';
+import { createLogger } from '../logger.js';
+import { maybeBackup } from '../ops/backup.js';
+import { isMain } from '../is-main.js';
+import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
+import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
+import {
+  buildExtractionPrompt,
+  buildExternalExtractionPrompt,
+  buildArbitrationPrompt,
+  type ExtractionOutput,
+  type ArbitrationVerdict,
+} from './prompts.js';
+
+const log = createLogger('pipeline');
+
+const JARILO_HOME = process.env.JARILO_HOME ?? `${process.env.HOME}/.jarilo`;
+const QUEUE_DIR = join(JARILO_HOME, 'queue');
+const STATE_DIR = join(JARILO_HOME, 'state');
+/** Where the gateway lands transcripts uploaded by sandbox containers. */
+const INGEST_DIR = join(JARILO_HOME, 'ingest');
+const PIPELINE_LOG = join(JARILO_HOME, 'pipeline.log');
+
+/** Model used for extraction and arbitration. Small and cheap by design. */
+const EXTRACT_MODEL = process.env.JARILO_EXTRACT_MODEL ?? 'claude-haiku-4-5-20251001';
+
+/**
+ * Whole-command override for the headless call, space-separated. Exists so an
+ * alternative backend can be tried without touching this file; only the
+ * claude-CLI path is implemented and supported.
+ */
+const EXTRACT_CMD = process.env.JARILO_EXTRACT_CMD;
+
+/**
+ * Wall-clock ceiling on a single headless call. 5 minutes is generous for a
+ * 150K-char slice through a small model, and the run is a detached background
+ * job, so a long tail costs nothing — the failure being guarded against is a
+ * child that never exits at all.
+ */
+const EXTRACT_TIMEOUT_MS = Number(process.env.JARILO_EXTRACT_TIMEOUT_MS ?? 300_000);
+
+/** How long a queue entry must sit before a sweep considers it abandoned. */
+const SWEEP_AGE_MS = 30 * 60 * 1000;
+
+/** How long a session's state file is kept before the sweep deletes it. */
+const STATE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Neighbours shown to arbitration per candidate fact. */
+const ARBITRATION_NEIGHBORS = 10;
+
+// ─── Queue + state ──────────────────────────────────────────────────
+
+export interface QueueEntry {
+  sessionId: string;
+  transcriptPath: string;
+  cwd: string;
+  project: string;
+  enqueuedAt: string;
+}
+
+interface SessionState {
+  lastProcessedLine: number;
+  completedAt: string;
+}
+
+function ensureDirs(): void {
+  mkdirSync(QUEUE_DIR, { recursive: true });
+  mkdirSync(STATE_DIR, { recursive: true });
+}
+
+function queuePath(sessionId: string): string {
+  return join(QUEUE_DIR, `${sessionId}.json`);
+}
+
+function statePath(sessionId: string): string {
+  return join(STATE_DIR, `${sessionId}.json`);
+}
+
+function readQueueEntry(sessionId: string): QueueEntry | null {
+  try {
+    return JSON.parse(readFileSync(queuePath(sessionId), 'utf8')) as QueueEntry;
+  } catch {
+    return null;
+  }
+}
+
+function readState(sessionId: string): SessionState | null {
+  try {
+    return JSON.parse(readFileSync(statePath(sessionId), 'utf8')) as SessionState;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Record how far into the transcript we got, so a PreCompact run followed by
+ * SessionEnd does not re-extract the same turns.
+ *
+ * Creates the directory itself rather than relying on ensureDirs() having run:
+ * processSession() is called directly by tests and could be called by any future
+ * caller, and a module function should not depend on a CLI entry point.
+ */
+function writeState(sessionId: string, lastProcessedLine: number): void {
+  mkdirSync(STATE_DIR, { recursive: true });
+  writeFileSync(
+    statePath(sessionId),
+    JSON.stringify({ lastProcessedLine, completedAt: new Date().toISOString() }, null, 2),
+  );
+}
+
+/** Append one line to the operator-facing pipeline log. Never throws. */
+function logLine(line: string): void {
+  try {
+    mkdirSync(JARILO_HOME, { recursive: true });
+    appendFileSync(PIPELINE_LOG, `${new Date().toISOString()} ${line}\n`);
+  } catch {
+    // A log write must never take down a background run.
+  }
+}
+
+// ─── Headless LLM calls ─────────────────────────────────────────────
+
+/**
+ * Run a prompt through headless Claude and return the raw text response.
+ *
+ * The prompt goes over stdin, not argv: a 150K-char transcript slice exceeds
+ * the argument length limit on Linux.
+ *
+ * Bounded by JARILO_EXTRACT_TIMEOUT_MS. Without a timeout a wedged `claude -p`
+ * holds the run open forever, and because the sweep retries the queue entry
+ * after 30 minutes, a hung run that later woke up could double-process the same
+ * session. Killing it converts that into an ordinary failure, which the
+ * queue-survives-for-sweep policy already handles.
+ *
+ * SIGKILL rather than SIGTERM: the point of the timer is that this process is
+ * not responding, so asking politely is not a plan.
+ *
+ * JARILO_PIPELINE=1 marks the child as the pipeline's own. Claude Code's hooks
+ * fire for `claude -p` exactly as they do for an interactive session, so without
+ * the marker this extraction call would trigger a UserPromptSubmit injection
+ * (memory context, with its consolidation side effect, prepended to the
+ * extraction prompt) and a SessionEnd capture of the extractor's own session.
+ * Every hook checks for it and exits immediately, which is why this is set here
+ * and not somewhere more convenient: the env var crossing the process boundary
+ * IS the exclusion mechanism.
+ */
+function runHeadless(prompt: string): Promise<string> {
+  const [cmd, ...args] = EXTRACT_CMD
+    ? EXTRACT_CMD.split(/\s+/)
+    // --no-session-persistence: without it every extraction and arbitration call
+    // leaves a transcript under ~/.claude/projects — a second, plaintext copy of
+    // the whole sliced conversation per call, which nothing ever reads.
+    : ['claude', '-p', '--model', EXTRACT_MODEL, '--output-format', 'json', '--no-session-persistence',
+      '--disallowed-tools', '*'];
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, JARILO_PIPELINE: '1' },
+      // Not inherited. The extractor is started by a session's hook and so sits
+      // in that session's directory, which for a worktree or a temp directory is
+      // often deleted right after the session ends; `claude -p` then refuses to
+      // start ("the current directory no longer exists") on this run and on
+      // every retry. JARILO_HOME exists — ensureDirs() made it — and has no
+      // project CLAUDE.md or .mcp.json for an extraction call to load.
+      cwd: JARILO_HOME,
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      log.error('headless call timed out, killing child', { cmd, timeoutMs: EXTRACT_TIMEOUT_MS, pid: child.pid });
+      child.kill('SIGKILL');
+    }, EXTRACT_TIMEOUT_MS);
+
+    // Do not hold the event loop open on the timer alone.
+    timer.unref?.();
+
+    const settle = (fn: () => void) => {
+      clearTimeout(timer);
+      fn();
+    };
+
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+
+    child.on('error', (err) => settle(() => reject(new Error(`failed to spawn ${cmd}: ${err.message}`))));
+
+    child.on('close', (code) => settle(() => {
+      if (timedOut) {
+        reject(new Error(
+          `${cmd} exceeded JARILO_EXTRACT_TIMEOUT_MS (${EXTRACT_TIMEOUT_MS}ms) and was killed; ` +
+          'the queue entry is left for --sweep to retry',
+        ));
+        return;
+      }
+      if (code !== 0) {
+        reject(new Error(`${cmd} exited ${code}: ${stderr.slice(0, 500)}`));
+        return;
+      }
+      resolve(stdout);
+    }));
+
+    // A child that exits before reading stdin makes this write fail; that is the
+    // spawn/close path's business, not an unhandled error.
+    child.stdin.on('error', () => { /* reported via close/error above */ });
+    child.stdin.write(prompt);
+    child.stdin.end();
+  });
+}
+
+/**
+ * Find the first balanced JSON object in a string.
+ *
+ * Models wrap JSON in prose or fences no matter how firmly asked not to, and
+ * `claude -p --output-format json` wraps the answer in its own envelope on top.
+ * Brace-matching (string- and escape-aware) is more robust than a regex here.
+ */
+export function firstJsonObject(text: string): unknown {
+  const start = text.indexOf('{');
+  if (start === -1) throw new Error('no JSON object found in model output');
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return JSON.parse(text.slice(start, i + 1));
+    }
+  }
+
+  throw new Error('unterminated JSON object in model output');
+}
+
+/**
+ * Unwrap the `claude -p --output-format json` envelope, then find the payload
+ * inside the model's own answer. Falls back to treating the whole output as the
+ * answer when the override command emits bare text.
+ */
+function parseModelJson(raw: string): unknown {
+  let answer = raw;
+  try {
+    const envelope = firstJsonObject(raw) as Record<string, unknown>;
+    if (typeof envelope.result === 'string') {
+      answer = envelope.result;
+    } else if (envelope.facts !== undefined || envelope.verdicts !== undefined) {
+      // Already the payload — an override command that returns bare JSON.
+      return envelope;
+    }
+  } catch {
+    // Not an envelope; treat the output as the answer itself.
+  }
+  return firstJsonObject(answer);
+}
+
+/** Default extraction call. Replaceable for tests. */
+export async function runExtractionViaClaude(prompt: string): Promise<ExtractionOutput> {
+  const raw = await runHeadless(prompt);
+  const parsed = parseModelJson(raw) as ExtractionOutput;
+  if (!parsed || !Array.isArray(parsed.facts)) {
+    throw new Error('extraction output missing facts array');
+  }
+  return parsed;
+}
+
+/** Default arbitration call. Replaceable for tests. */
+export async function runArbitrationViaClaude(prompt: string): Promise<ArbitrationVerdict[]> {
+  const raw = await runHeadless(prompt);
+  const parsed = parseModelJson(raw) as { verdicts?: ArbitrationVerdict[] };
+  if (!parsed || !Array.isArray(parsed.verdicts)) {
+    throw new Error('arbitration output missing verdicts array');
+  }
+  return parsed.verdicts;
+}
+
+// ─── Arbitration ────────────────────────────────────────────────────
+
+export interface ArbitrationCounts {
+  add: number;
+  update: number;
+  delete: number;
+  noop: number;
+}
+
+/**
+ * Decide and apply what each candidate fact does to the store.
+ *
+ * Each candidate is embedded once, as a document — it is a statement, not a
+ * question — and that same vector is reused for neighbour lookup and for the
+ * eventual write, so nothing is embedded twice.
+ *
+ * DELETEs are applied here (a payload flag on an existing point); ADDs and
+ * UPDATEs are returned for consolidateSession to store, so they pass through
+ * the existing auto-linking and episode wiring rather than a second write path.
+ */
+export async function arbitrate(
+  candidates: Array<ExtractionOutput['facts'][number] & { external?: boolean }>,
+  runArbitration: (prompt: string) => Promise<ArbitrationVerdict[]>,
+): Promise<{ memories: ExtractedMemory[]; counts: ArbitrationCounts }> {
+  const counts: ArbitrationCounts = { add: 0, update: 0, delete: 0, noop: 0 };
+  const memories: ExtractedMemory[] = [];
+
+  if (!candidates.length) return { memories, counts };
+
+  // Step 1: neighbours for every candidate.
+  const withNeighbors = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const fact = candidates[i];
+    const embedding = await embed(fact.content, 'document');
+    // Episodes are excluded: arbitration may issue UPDATE or DELETE against a
+    // neighbour, and an episode is a session narrative, not a claim that can be
+    // corrected or falsified by a later fact. Superseding one would destroy the
+    // record of what happened.
+    //
+    // excludeKind rather than kind:'fact' — a positive match would also drop the
+    // pre-v0.3 memories that have no `kind` field, and a fact that cannot be seen
+    // as a neighbour gets duplicated by ADD instead of merged by UPDATE.
+    //
+    // Patterns are excluded for the same reason: they are operator-authored
+    // data, and an UPDATE or DELETE against one would disarm a tripwire with
+    // nothing to say it had happened.
+    //
+    // Goals too. A fact resembling a goal would otherwise retire it by UPDATE or
+    // DELETE, with no goal left behind: goalUpdates is how the pipeline moves a
+    // goal, and it changes the goal in place. The cost is that a fact restating a
+    // goal is stored beside it once, since it cannot NOOP against it; repeats then
+    // match that stored fact. consolidateSession's dedup skips goals to match, or
+    // the fact would be dropped there instead.
+    const neighbors = await searchByEmbedding(embedding, ARBITRATION_NEIGHBORS, 0.0, {
+      excludeKind: 'episode',
+      excludeTags: [...PATTERN_TAGS, ...GOAL_TAGS],
+    });
+    withNeighbors.push({
+      index: i,
+      fact,
+      embedding,
+      neighbors: neighbors.map((n) => ({
+        id: n.memory.id,
+        content: n.memory.content,
+        createdAt: n.memory.createdAt,
+        tier: n.memory.tier,
+        score: n.score,
+        external: n.memory.origin === 'external',
+      })),
+    });
+  }
+
+  // Step 2: one batched call for all candidates — cheaper than N calls, and it
+  // lets the model see the whole batch so it does not ADD two candidates that
+  // should have merged into one memory.
+  const prompt = buildArbitrationPrompt({
+    today: new Date().toISOString().split('T')[0],
+    candidates: withNeighbors.map((c) => ({
+      index: c.index,
+      content: c.fact.content,
+      neighbors: c.neighbors,
+    })),
+  });
+
+  const verdicts = await runArbitration(prompt);
+  const byIndex = new Map(verdicts.map((v) => [v.index, v]));
+
+  // Step 3: apply.
+  const now = new Date().toISOString();
+
+  for (const candidate of withNeighbors) {
+    const verdict = byIndex.get(candidate.index);
+    const validTargets = new Set(candidate.neighbors.map((n) => n.id));
+
+    // A missing verdict means the model skipped the candidate. Default to ADD:
+    // the whole point of the pipeline is that facts get recorded, and a
+    // redundant memory is recoverable while a dropped one is not.
+    const action = verdict?.action ?? 'ADD';
+
+    // Origin is decided here, by which extraction pass the candidate came out
+    // of — never by anything a model returned.
+    const origin: MemoryOrigin = candidate.fact.external === true ? 'external' : 'session';
+    const externalTargets = new Set(candidate.neighbors.filter((n) => n.external).map((n) => n.id));
+
+    const base = {
+      content: candidate.fact.content,
+      tier: candidate.fact.tier,
+      tags: candidate.fact.tags,
+      importance: candidate.fact.importance,
+      origin,
+    };
+
+    // Outside content may add to memory, and may correct what earlier outside
+    // content said. It may not rewrite or retire anything else: a web page that
+    // says "the deploy command is now X" must not be able to replace what the
+    // user said the deploy command is. The VERDICT is refused, not the fact —
+    // it is stored beside the memory it tried to change, marked external.
+    if (
+      origin === 'external' && (action === 'UPDATE' || action === 'DELETE')
+      && !!verdict?.targetId && validTargets.has(verdict.targetId) && !externalTargets.has(verdict.targetId)
+    ) {
+      log.warn('external fact may not change a trusted memory, treating as ADD', { action, targetId: verdict.targetId });
+      memories.push(base);
+      counts.add++;
+      continue;
+    }
+
+    if (action === 'NOOP') {
+      counts.noop++;
+      continue;
+    }
+
+    if (action === 'DELETE') {
+      // Only a neighbour the model was actually shown may be invalidated —
+      // a hallucinated id must never reach a write.
+      if (!verdict?.targetId || !validTargets.has(verdict.targetId)) {
+        log.warn('arbitration DELETE with invalid target, treating as ADD', {
+          targetId: verdict?.targetId,
+        });
+        memories.push(base);
+        counts.add++;
+        continue;
+      }
+      await db.setPayload({
+        points: [verdict.targetId],
+        payload: { confidence: 0, invalidatedAt: now },
+      });
+      log.info('arbitration invalidated memory', { targetId: verdict.targetId });
+      counts.delete++;
+      continue;
+    }
+
+    if (action === 'UPDATE') {
+      if (!verdict?.targetId || !validTargets.has(verdict.targetId) || !verdict.content) {
+        log.warn('arbitration UPDATE missing target or content, treating as ADD', {
+          targetId: verdict?.targetId,
+          hasContent: !!verdict?.content,
+        });
+        memories.push(base);
+        counts.add++;
+        continue;
+      }
+      // supersedes makes consolidateSession skip dedup for this memory and set
+      // confidence 0 + invalidatedAt on the target.
+      // An update onto outside content stays outside content, whoever wrote the
+      // update: otherwise the assistant restating an external memory in a later
+      // session would launder it into a trusted one. Trust is raised on purpose
+      // (memory_save with supersedes), never as a side effect.
+      memories.push({
+        ...base,
+        content: verdict.content,
+        supersedes: [verdict.targetId],
+        origin: externalTargets.has(verdict.targetId) ? 'external' : origin,
+      });
+      counts.update++;
+      continue;
+    }
+
+    memories.push(base);
+    counts.add++;
+  }
+
+  log.info('arbitration complete', counts);
+  return { memories, counts };
+}
+
+// ─── Reserved tag families ──────────────────────────────────────────
+
+/**
+ * Tag families that mean something to a subsystem, so a fact may not carry them.
+ *
+ * `goal:*` would mint a goal outside memory_goal and goalUpdates, skipping the
+ * dedup-against-goals in createOrUpdateGoal. `pattern:*` would forge a tripwire.
+ * storeMemory drops pattern tags as its last line, but it cannot do the same for
+ * goals: memory_goal writes through it, with those tags, on purpose. So the
+ * pipeline's door is guarded here and both families sit in this one list, which
+ * is where the next family belongs. goalUpdates does not pass through here.
+ */
+const RESERVED_FACT_TAG_PREFIXES = ['goal:', 'pattern:'];
+
+const isReservedFactTag = (tag: unknown): boolean =>
+  typeof tag === 'string' && RESERVED_FACT_TAG_PREFIXES.some((prefix) => tag.startsWith(prefix));
+
+/**
+ * Strip reserved tags from what arbitration decided to store, ADD and UPDATE
+ * alike. A warn with a count only: tags are model-authored text.
+ */
+function stripReservedTags(memories: ExtractedMemory[]): ExtractedMemory[] {
+  let stripped = 0;
+  const clean = memories.map((memory) => {
+    if (!Array.isArray(memory.tags) || !memory.tags.some(isReservedFactTag)) return memory;
+    stripped++;
+    return { ...memory, tags: memory.tags.filter((tag) => !isReservedFactTag(tag)) };
+  });
+  if (stripped) log.warn('reserved tags stripped from extracted facts', { facts: stripped });
+  return clean;
+}
+
+// ─── Goal updates ───────────────────────────────────────────────────
+
+/**
+ * Apply goal updates the extractor reported.
+ *
+ * Goes through the shared updateGoal() so the in-place semantics are identical
+ * to memory_goal's. A goalId that does not resolve is reported and skipped —
+ * guessing which goal was meant is worse than doing nothing.
+ *
+ * @param allowedGoalIds - The ids that were actually offered in the prompt.
+ *   Anything else is discarded, mirroring arbitration's targetId discipline: the
+ *   prompt forbids inventing ids, and this makes that a guarantee rather than a
+ *   request. A hallucinated id here would silently rewrite an unrelated goal.
+ */
+async function applyGoalUpdates(
+  updates: NonNullable<ExtractionOutput['goalUpdates']>,
+  allowedGoalIds: Set<string>,
+): Promise<number> {
+  let applied = 0;
+  for (const update of updates) {
+    if (!update?.goalId) continue;
+
+    if (!allowedGoalIds.has(update.goalId)) {
+      log.warn('goal update dropped: goalId was not offered to the extractor', {
+        goalId: update.goalId,
+        offered: allowedGoalIds.size,
+      });
+      continue;
+    }
+
+    try {
+      const result = await updateGoal({
+        goalId: update.goalId,
+        status: update.status,
+        progress: update.progress,
+      });
+      if (result) applied++;
+      else log.warn('goal update skipped: unknown goalId', { goalId: update.goalId });
+    } catch (err) {
+      log.warn('goal update failed', { goalId: update.goalId, error: err instanceof Error ? err.message : err });
+    }
+  }
+  return applied;
+}
+
+// ─── Pattern outcomes ───────────────────────────────────────────────
+
+/**
+ * Turn the extractor's patternOutcomes into what is stored on the episode.
+ *
+ * The SIGNALS decide which patterns fired — they are in the transcript, so the
+ * fire count never depends on the model. The model only decides "engaged", and
+ * only for names that were actually signalled: anything else is dropped with a
+ * warning, the goalUpdates allowlist discipline. A signalled pattern the model
+ * said nothing about is recorded as not engaged — "when unclear, false".
+ *
+ * Exported for testing.
+ */
+export function resolvePatternOutcomes(
+  reported: ExtractionOutput['patternOutcomes'],
+  signalled: string[],
+): Array<{ name: string; engaged: boolean }> {
+  const allowed = new Set(signalled);
+  const engaged = new Map<string, boolean>();
+  let dropped = 0;
+
+  for (const outcome of Array.isArray(reported) ? reported : []) {
+    const name = typeof outcome?.name === 'string' ? outcome.name : '';
+    if (!allowed.has(name)) {
+      dropped++;
+      continue;
+    }
+    engaged.set(name, engaged.get(name) === true || outcome.engaged === true);
+  }
+
+  // A count, not the names: an unsignalled "name" came from the model and could
+  // be anything — a cue phrase included — so it does not go to the log.
+  if (dropped) log.warn('pattern outcomes dropped: names were not signalled in this session', { dropped });
+
+  // One outcome per signal NOTE, not per name: a slice that spans both halves
+  // of a session (PreCompact's run never completed) can hold the same pattern
+  // twice, and "fired N×" must count both.
+  return signalled.map((name) => ({ name, engaged: engaged.get(name) === true }));
+}
+
+// ─── What the session saved itself ──────────────────────────────────
+
+/**
+ * Attribute the memories a session saved through memory_save.
+ *
+ * A tool write is made by the session's model, with nothing recording what led
+ * to it — and a model that has just read a web page can be talked into saving
+ * what the page said. The tool cannot know that; the transcript does. So every
+ * such memory is given its real session id (the tool only had a generated one),
+ * which is what makes "remove what that session left behind" possible, and the
+ * ones saved while outside content was in play become `external`.
+ *
+ * Only memories the tool itself stamped `tool` are touched: an id in a
+ * transcript is text, and text must not be able to relabel an arbitrary memory.
+ * Demotion changes the origin and nothing else. The tier stays, which is why
+ * Core Memories excludes external memories whatever their tier.
+ *
+ * Safe to repeat: a run that fails later is retried, and a memory already
+ * turned external is no longer `tool`, so it is not counted or touched again.
+ */
+export async function attributeToolWrites(
+  sessionId: string,
+  writes: TranscriptSlice['toolWrites'],
+): Promise<{ saved: number; demoted: number }> {
+  if (!writes.length) return { saved: 0, demoted: 0 };
+
+  const marked = new Set(writes.filter((w) => w.external).map((w) => w.id));
+  const points = await db.retrieve({ ids: [...new Set(writes.map((w) => w.id))], with_payload: true });
+  const tool = points
+    .filter((p) => (p.payload as Record<string, unknown> | null | undefined)?.origin === 'tool')
+    .map((p) => p.id);
+  if (!tool.length) return { saved: 0, demoted: 0 };
+
+  await db.setPayload({ points: tool, payload: { sessionId } });
+
+  const demote = tool.filter((id) => marked.has(String(id)));
+  if (demote.length) {
+    await db.setPayload({ points: demote, payload: { origin: 'external' } });
+    log.info('tool writes made after an outside read marked external', { sessionId, demoted: demote.length });
+  }
+  return { saved: tool.length, demoted: demote.length };
+}
+
+// ─── Processing one session ─────────────────────────────────────────
+
+export interface ProcessResult {
+  status: 'stored' | 'trivial' | 'empty';
+  extracted: number;
+  counts: ArbitrationCounts;
+  episodeId?: string;
+  goalsUpdated: number;
+  /** Pattern signals recorded on the episode (v0.4). */
+  patternOutcomes: number;
+  /** Facts taken from outside content, or 'failed' when that pass threw. */
+  external: number | 'failed';
+  /** Memories the session saved through memory_save, now carrying its session id. */
+  saved: number;
+  /** Of those, how many were saved after an outside read and became external. */
+  demoted: number;
+}
+
+/**
+ * Process a single queue entry end to end.
+ *
+ * @param deps - Injectable LLM calls, so tests can drive the pipeline without
+ *   spawning a model.
+ * @throws on any failure, leaving the queue entry in place for a later sweep.
+ */
+export async function processSession(
+  entry: QueueEntry,
+  deps: {
+    runExtraction: (prompt: string) => Promise<ExtractionOutput>;
+    runArbitration: (prompt: string) => Promise<ArbitrationVerdict[]>;
+  },
+): Promise<ProcessResult> {
+  const prior = readState(entry.sessionId);
+  const slice: TranscriptSlice = sliceTranscript(entry.transcriptPath, prior?.lastProcessedLine ?? 0);
+
+  const empty: ArbitrationCounts = { add: 0, update: 0, delete: 0, noop: 0 };
+
+  if (isTrivial(slice)) {
+    log.info('session skipped as trivial', {
+      sessionId: entry.sessionId,
+      messages: slice.messages.length,
+    });
+    // Progress is deliberately NOT recorded. A trivial slice is one too short to
+    // extract YET: a session resumed for a few short exchanges at a time, or
+    // closed and reopened, arrives here in increments that are each under the
+    // threshold. Recording them as processed meant no run ever saw enough of the
+    // conversation at once, and the whole session was lost (measured: three
+    // two-message increments, three "trivial" runs, nothing stored). Left
+    // pending, the next run slices them together with whatever came after.
+    // Re-slicing a short tail is a file read; it costs no model call.
+    return { status: 'trivial', extracted: 0, counts: empty, goalsUpdated: 0, patternOutcomes: 0, external: 0, saved: 0, demoted: 0 };
+  }
+
+  await ensureCollection();
+
+  // What the session saved itself is attributed before anything is extracted:
+  // it needs no model call, and a run that fails later repeats it harmlessly.
+  const toolWrites = await attributeToolWrites(entry.sessionId, slice.toolWrites);
+
+  // Active goals come from Qdrant, not from the transcript. The only place a
+  // goalId appears in a session is memory_load's output, which is a tool_result,
+  // and the slicer drops tool_results — so before this the extractor never saw an
+  // id and goalUpdates could not fire even in principle.
+  //
+  // A failed fetch must not cost us the session's facts: extract without the
+  // section, and goalUpdates degrade to the empty allowlist below.
+  //
+  // Deliberately NOT project-scoped (a design decision, 2026-09-30): accountability
+  // is global — injection nags about other projects' stalled goals, so sessions
+  // legitimately mention cross-project progress, and the extractor must be able
+  // to attribute it. Each goal carries its project label so the model can tell
+  // whose goal it is touching.
+  let activeGoals: Array<{ id: string; content: string; project?: string }> = [];
+  try {
+    const goals = await getMemoriesByTag('goal:active');
+    activeGoals = goals.map((g) => ({
+      id: g.id,
+      content: g.content,
+      project: g.tags.find((t) => t.startsWith('project:'))?.slice('project:'.length),
+    }));
+  } catch (err) {
+    log.warn('active goal fetch failed; extracting without the goals section', {
+      error: err instanceof Error ? err.message : err,
+    });
+  }
+
+  const extraction = await deps.runExtraction(
+    buildExtractionPrompt({
+      project: entry.project,
+      today: new Date().toISOString().split('T')[0],
+      conversation: slice.trustedText,
+      activeGoals,
+      patternSignals: slice.patternSignals,
+    }),
+  );
+
+  // `external` is set here, false, whatever the model returned under that name.
+  const trustedFacts = (Array.isArray(extraction.facts) ? extraction.facts : [])
+    .filter((f) => f?.content)
+    .map((f) => ({ ...f, external: false }));
+
+  // Outside content gets its own pass, and everything that pass returns is
+  // stored as external. Trust is decided by WHICH CALL a fact came out of — the
+  // first call never saw the material — not by asking a model where a fact came
+  // from. A failure here costs the outside facts only: the session's own are
+  // already in hand, and losing those to a page that would not parse is worse.
+  let outsideFacts: Array<ExtractionOutput['facts'][number] & { external: boolean }> = [];
+  let outsideFailed = false;
+  if (slice.externalText) {
+    try {
+      const outside = await deps.runExtraction(
+        buildExternalExtractionPrompt({
+          project: entry.project,
+          today: new Date().toISOString().split('T')[0],
+          material: slice.externalText,
+        }),
+      );
+      outsideFacts = (Array.isArray(outside.facts) ? outside.facts : [])
+        .filter((f) => f?.content)
+        .map((f) => ({ ...f, external: true }));
+    } catch (err) {
+      outsideFailed = true;
+      log.warn('external extraction failed; storing the session without it', {
+        sessionId: entry.sessionId,
+        error: err instanceof Error ? err.message : err,
+      });
+    }
+  }
+
+  const extractedFacts = [...trustedFacts, ...outsideFacts];
+
+  // A tripwire must never cause a write beyond its own .fired file. The prompt
+  // forbids turning a SYSTEM NOTE into a fact; this makes it a guarantee: a fact
+  // naming a signalled pattern, or quoting the signal, is dropped — it would
+  // otherwise carry cue or reaction text into the store and into jarilo.log.
+  // Names are matched as whole tokens: a pattern named `scope` must not take
+  // down a fact about something "scoped", and a dropped fact is unrecoverable.
+  const namePatterns = [...new Set(slice.patternSignals)]
+    .map((name) => new RegExp(`(?<![a-z0-9-])${name}(?![a-z0-9-])`, 'i'));
+  const facts = namePatterns.length
+    ? extractedFacts.filter((f) => !f.content.includes('Jarilo pattern signal')
+      && !namePatterns.some((re) => re.test(f.content)))
+    : extractedFacts;
+  if (facts.length !== extractedFacts.length) {
+    log.warn('facts derived from pattern signals dropped', { dropped: extractedFacts.length - facts.length });
+  }
+  const external: ProcessResult['external'] = outsideFailed ? 'failed' : facts.filter((f) => f.external).length;
+  const arbitrated = await arbitrate(facts, deps.runArbitration);
+  const { counts } = arbitrated;
+  const memories = stripReservedTags(arbitrated.memories);
+
+  const goalsUpdated = extraction.goalUpdates?.length
+    ? await applyGoalUpdates(extraction.goalUpdates, new Set(activeGoals.map((g) => g.id)))
+    : 0;
+
+  const patternOutcomes = slice.patternSignals.length
+    ? resolvePatternOutcomes(extraction.patternOutcomes, slice.patternSignals)
+    : [];
+
+  // Nothing to write and no episode: record progress and stop before creating
+  // an empty episode that would pollute "Recent Sessions".
+  if (!memories.length && !extraction.episode) {
+    if (patternOutcomes.length) {
+      // Outcomes live on the episode, and a session the extractor judged not
+      // worth one has nowhere to put them. Counted here so the loss is visible.
+      log.info('pattern outcomes not recorded: no episode', { signals: patternOutcomes.length });
+    }
+    writeState(entry.sessionId, slice.lastLine);
+    return { status: 'empty', extracted: facts.length, counts, goalsUpdated, patternOutcomes: 0, external, ...toolWrites };
+  }
+
+  const episode = extraction.episode;
+  const result = await consolidateSession({
+    sessionId: entry.sessionId,
+    memories,
+    sessionSummary: episode?.summary,
+    keyDecisions: episode?.keyDecisions,
+    newFacts: episode?.newFacts,
+    sentiment: episode?.sentiment,
+    mood: episode?.mood,
+    turningPoints: episode?.turningPoints,
+    surprises: episode?.surprises,
+    patternOutcomes: patternOutcomes.length ? patternOutcomes : undefined,
+  });
+
+  writeState(entry.sessionId, slice.lastLine);
+
+  return {
+    status: 'stored',
+    extracted: facts.length,
+    counts,
+    episodeId: result.episodeId,
+    goalsUpdated,
+    patternOutcomes: result.episodeId ? patternOutcomes.length : 0,
+    external,
+    ...toolWrites,
+  };
+}
+
+/** Run one queue entry and report it, deleting the entry only on success. */
+async function runOne(entry: QueueEntry, label: string): Promise<boolean> {
+  try {
+    const result = await processSession(entry, {
+      runExtraction: runExtractionViaClaude,
+      runArbitration: runArbitrationViaClaude,
+    });
+
+    logLine(
+      `${label} session=${entry.sessionId} status=${result.status} extracted=${result.extracted} ` +
+      `add=${result.counts.add} update=${result.counts.update} delete=${result.counts.delete} ` +
+      `noop=${result.counts.noop} goals=${result.goalsUpdated} patterns=${result.patternOutcomes} external=${result.external} saved=${result.saved} demoted=${result.demoted} ` +
+      `episode=${result.episodeId ?? 'none'} project=${entry.project}`,
+    );
+
+    rmSync(queuePath(entry.sessionId), { force: true });
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.error('session processing failed', { sessionId: entry.sessionId, error: message });
+    // The queue entry is deliberately left in place — --sweep retries it.
+    logLine(`${label} session=${entry.sessionId} status=failed error=${message.slice(0, 300)} project=${entry.project}`);
+    return false;
+  }
+}
+
+/** Process queue entries older than SWEEP_AGE_MS. Crash recovery. */
+async function sweep(skipSessionId?: string): Promise<void> {
+  let names: string[];
+  try {
+    names = readdirSync(QUEUE_DIR).filter((n) => n.endsWith('.json'));
+  } catch {
+    return;
+  }
+
+  const now = Date.now();
+  for (const name of names) {
+    const sessionId = name.replace(/\.json$/, '');
+    if (sessionId === skipSessionId) continue;
+
+    const entry = readQueueEntry(sessionId);
+    if (!entry) {
+      log.warn('removing unparseable queue entry', { name });
+      rmSync(join(QUEUE_DIR, name), { force: true });
+      continue;
+    }
+
+    const age = now - new Date(entry.enqueuedAt).getTime();
+    if (age < SWEEP_AGE_MS) continue;
+
+    log.info('sweeping stale queue entry', { sessionId, ageMinutes: Math.round(age / 60000) });
+    await runOne(entry, 'sweep');
+  }
+
+  pruneOldState();
+  pruneOldIngests();
+  pruneOldInjectMarkers();
+
+  // Store maintenance, unconditionally, once per invocation.
+  //
+  // Until v0.3.6 injection ran promote+prune on every session half, so it
+  // happened constantly. Taking it off that path was right — it belongs in the
+  // background, not in front of the user — but it left a gap: consolidateSession
+  // only reaches it when a session was non-trivial AND produced something to
+  // store, so a run of trivial sessions, or a stretch of failing extractions,
+  // meant no promotion and no pruning at all. Here it is owned by the background
+  // path outright rather than being a side effect of having had facts to write.
+  try {
+    const promoted = await promoteMemories('*');
+    const pruned = await pruneMemories();
+    // Single-user installs: records written before owners existed get the owner
+    // now. Does nothing when several owners share the store, and costs one count
+    // query once everything is stamped.
+    const adopted = await db.adoptUnowned();
+    if (promoted || pruned || adopted) log.info('maintenance on sweep', { promoted, pruned, adopted });
+  } catch (err) {
+    // Housekeeping must never be the reason a sweep fails.
+    log.warn('maintenance on sweep failed', { error: err instanceof Error ? err.message : err });
+  }
+
+  // A backup when the newest one is older than a day. Data only changes when
+  // this pipeline or a tool writes, and a sweep runs at every session end, so
+  // this needs no cron and no daemon. maybeBackup() never throws.
+  const backup = await maybeBackup();
+  if (backup === 'done' || backup === 'failed') logLine(`backup status=${backup}`);
+}
+
+/**
+ * Delete state files for sessions that ended long ago.
+ *
+ * One file accumulates per session forever, and its only job is to let a
+ * SessionEnd run resume past what a PreCompact run already processed. A session
+ * a month dead will never be re-processed — its transcript is what it is — so the
+ * file is pure residue after that.
+ *
+ * Entirely best-effort: this is housekeeping, and nothing about it is worth
+ * failing an extraction run over.
+ */
+function pruneOldState(): void {
+  let names: string[];
+  try {
+    names = readdirSync(STATE_DIR).filter((n) => n.endsWith('.json'));
+  } catch {
+    return;
+  }
+
+  const cutoff = Date.now() - STATE_RETENTION_MS;
+  let removed = 0;
+
+  for (const name of names) {
+    const path = join(STATE_DIR, name);
+    try {
+      if (statSync(path).mtimeMs < cutoff) {
+        rmSync(path, { force: true });
+        removed++;
+      }
+    } catch {
+      // Vanished underneath us, or unreadable. Either way, not our problem.
+    }
+  }
+
+  if (removed) log.info('pruned old state files', { removed, retentionDays: STATE_RETENTION_MS / 86_400_000 });
+}
+
+/**
+ * Delete transcripts uploaded through the gateway's /ingest endpoint once they
+ * are older than the state retention window.
+ *
+ * Host sessions reference Claude Code's own transcript where it already lives,
+ * so nothing accumulates. An ingested session is a COPY the gateway wrote, and
+ * a successful run deletes only the queue entry — without this the directory
+ * grows by one file per sandbox session forever, up to 25 MB each.
+ *
+ * Same window and same forgiving failure handling as pruneOldState(): anything
+ * still in flight is far younger than the cutoff, and housekeeping must never
+ * be the reason a sweep fails.
+ */
+function pruneOldIngests(): void {
+  let names: string[];
+  try {
+    names = readdirSync(INGEST_DIR).filter((n) => n.endsWith('.jsonl'));
+  } catch {
+    return;
+  }
+
+  const cutoff = Date.now() - STATE_RETENTION_MS;
+  let removed = 0;
+
+  for (const name of names) {
+    const path = join(INGEST_DIR, name);
+    try {
+      if (statSync(path).mtimeMs < cutoff) {
+        rmSync(path, { force: true });
+        removed++;
+      }
+    } catch {
+      // Vanished underneath us, or unreadable. Either way, not our problem.
+    }
+  }
+
+  if (removed) log.info('pruned old ingested transcripts', { removed, retentionDays: STATE_RETENTION_MS / 86_400_000 });
+}
+
+/**
+ * Delete injection markers left behind in the temp directory.
+ *
+ * `inject-context.mjs` claims one `jarilo-injected-<session>` file per session
+ * and the capture hooks unlink it at PreCompact and SessionEnd — but a session
+ * that was killed never fires SessionEnd, so its marker stays. The hook's own
+ * TTL already stops a stale marker from blocking a resume; this is purely about
+ * the files themselves not accumulating one per dead session forever.
+ *
+ * Same window and the same forgiving per-file handling as the other two
+ * pruners. The directory is read from `os.tmpdir()` rather than JARILO_HOME
+ * because that is where the hook puts them, and both run with the same TMPDIR.
+ */
+function pruneOldInjectMarkers(): void {
+  const dir = tmpdir();
+
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((n) => n.startsWith('jarilo-injected-'));
+  } catch {
+    return;
+  }
+
+  const cutoff = Date.now() - STATE_RETENTION_MS;
+  let removed = 0;
+
+  for (const name of names) {
+    const path = join(dir, name);
+    try {
+      if (statSync(path).mtimeMs < cutoff) {
+        rmSync(path, { force: true });
+        removed++;
+      }
+    } catch {
+      // Vanished underneath us, or unreadable. Either way, not our problem.
+    }
+  }
+
+  if (removed) log.info('pruned old inject markers', { removed, retentionDays: STATE_RETENTION_MS / 86_400_000 });
+}
+
+async function main(): Promise<number> {
+  ensureDirs();
+
+  const args = process.argv.slice(2);
+  const sessionIdx = args.indexOf('--session');
+  const sessionId = sessionIdx !== -1 ? args[sessionIdx + 1] : undefined;
+  const sweepOnly = args.includes('--sweep');
+
+  // Always sweep first: a previous run may have died before finishing, and the
+  // only thing that retries it is the next invocation.
+  await sweep(sessionId);
+
+  if (sweepOnly) return 0;
+
+  if (!sessionId) {
+    console.error('usage: extract.js --session <id> | --sweep');
+    return 2;
+  }
+
+  const entry = readQueueEntry(sessionId);
+  if (!entry) {
+    log.warn('no queue entry for session', { sessionId });
+    return 0;
+  }
+
+  if (!existsSync(entry.transcriptPath)) {
+    log.error('transcript missing, dropping queue entry', { sessionId, path: entry.transcriptPath });
+    logLine(`run session=${sessionId} status=failed error=transcript-missing project=${entry.project}`);
+    rmSync(queuePath(sessionId), { force: true });
+    return 1;
+  }
+
+  const ok = await runOne(entry, 'run');
+  return ok ? 0 : 1;
+}
+
+// Only run when invoked as a script — importing this module (tests) must not
+// start processing.
+const invokedDirectly = isMain(import.meta.url);
+if (invokedDirectly) {
+  main()
+    .then(async (code) => {
+      await closeRedis();
+      process.exit(code);
+    })
+    .catch(async (err) => {
+      log.error('pipeline fatal', err instanceof Error ? err.message : err);
+      logLine(`fatal error=${err instanceof Error ? err.message : String(err)}`);
+      await closeRedis();
+      process.exit(1);
+    });
+}

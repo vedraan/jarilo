@@ -1,0 +1,391 @@
+// ─── Doctor ─────────────────────────────────────────────────────────
+// One command that answers "is this installation healthy, and if not, what do
+// I run?". Every failure so far was diagnosed by hand, by someone who already
+// knew which log to read.
+//
+//   npm run doctor             a checklist; exits 1 if anything FAILs
+//   npm run doctor -- --json   the same findings as JSON
+//
+// It only reads. Nothing here creates, repairs or deletes anything: every
+// finding that is not "ok" names the command that fixes it.
+
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { closeRedis, getEmbedVersion, getRedis } from '../cache/redis.js';
+import { isMain } from '../is-main.js';
+import { EMBED_VERSION } from '../memory/embeddings.js';
+import { currentOwner } from '../owner.js';
+
+export type Level = 'ok' | 'warn' | 'fail';
+
+export interface Finding {
+  check: string;
+  level: Level;
+  detail: string;
+  /** What to run or do. Present on every finding that is not "ok". */
+  remedy?: string;
+}
+
+const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
+const COLLECTION = process.env.QDRANT_COLLECTION ?? 'jarilo_memories';
+const OLLAMA_URL = process.env.OLLAMA_URL ?? 'http://localhost:11435';
+const EMBED_MODEL = process.env.EMBED_MODEL ?? 'nomic-embed-text';
+
+/** The payload fields searches filter on. A collection created early lacks some. */
+export const EXPECTED_INDEXES = ['tier', 'tags', 'importance', 'kind', 'sentiment', 'temporalRef', 'owner'];
+
+const ok = (check: string, detail: string): Finding => ({ check, level: 'ok', detail });
+const warn = (check: string, detail: string, remedy: string): Finding => ({ check, level: 'warn', detail, remedy });
+const fail = (check: string, detail: string, remedy: string): Finding => ({ check, level: 'fail', detail, remedy });
+const reason = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** The checkout this file belongs to: two levels up from src/ops or dist/ops. */
+export function repoRoot(): string {
+  return fileURLToPath(new URL('../..', import.meta.url)).replace(/\/$/, '');
+}
+
+/** Who the directive names: the same resolution the hooks and installers use. */
+export function configuredOperator(jariloHome: string): string {
+  let name = (process.env.JARILO_OPERATOR_NAME ?? '').trim();
+  if (!name) {
+    try {
+      const config = JSON.parse(readFileSync(join(jariloHome, 'config.json'), 'utf8')) as { operatorName?: unknown };
+      if (typeof config.operatorName === 'string') name = config.operatorName.trim();
+    } catch {
+      // No config file is the normal case.
+    }
+  }
+  return /^[A-Za-z0-9._-]{1,40}$/.test(name) ? name : 'the user';
+}
+
+// ── checks that only read files ──────────────────────────────────────
+
+function newestSource(dir: string): number {
+  let newest = 0;
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    const stat = statSync(path);
+    if (stat.isDirectory()) newest = Math.max(newest, newestSource(path));
+    else if (name.endsWith('.ts')) newest = Math.max(newest, stat.mtimeMs);
+  }
+  return newest;
+}
+
+/** Is `dist` there, and at least as new as the source it was built from? */
+export function checkBuild(root: string): Finding {
+  const check = 'build';
+  const remedy = `cd ${root} && npm run build`;
+  const built = join(root, 'dist', 'mcp', 'server.js');
+  if (!existsSync(built)) return fail(check, 'dist is missing: the hooks have no code to run', remedy);
+  if (newestSource(join(root, 'src')) > statSync(built).mtimeMs) {
+    return fail(check, 'the source is newer than dist: the hooks are running old code', remedy);
+  }
+  return ok(check, 'dist is up to date with the source');
+}
+
+function hookCommands(settings: unknown, event: string): string[] {
+  const groups = (settings as { hooks?: Record<string, unknown> } | null)?.hooks?.[event];
+  if (!Array.isArray(groups)) return [];
+  return groups
+    .flatMap((group) => {
+      const hooks = (group as { hooks?: unknown } | null)?.hooks;
+      return Array.isArray(hooks) ? hooks : [];
+    })
+    .map((hook) => (hook as { command?: unknown } | null)?.command)
+    .filter((command): command is string => typeof command === 'string');
+}
+
+/** Are the three hooks registered, and for THIS checkout? */
+export function checkHooks(root: string, claudeDir: string, home: string): Finding {
+  const check = 'hooks';
+  const remedy = `cd ${root} && npm run install:host`;
+  let settings: unknown;
+  try {
+    settings = JSON.parse(readFileSync(join(claudeDir, 'settings.json'), 'utf8'));
+  } catch (err) {
+    return fail(check, `cannot read ${join(claudeDir, 'settings.json')} (${reason(err)})`, remedy);
+  }
+  const wanted: Array<[string, string]> = [
+    ['SessionEnd', 'src/hooks/capture-session.sh'],
+    ['PreCompact', 'src/hooks/capture-session.sh'],
+    ['UserPromptSubmit', 'src/hooks/inject-context.mjs'],
+  ];
+  const problems: string[] = [];
+  for (const [event, file] of wanted) {
+    // The installer writes a checkout under the home directory as $HOME/…
+    const commands = hookCommands(settings, event).map((command) => command.split('$HOME').join(home));
+    if (commands.some((command) => command.includes(`${root}/${file}`))) continue;
+    problems.push(commands.some((command) => command.includes(file))
+      ? `${event} points at another checkout`
+      : `${event} is not registered`);
+  }
+  return problems.length
+    ? fail(check, problems.join('; '), remedy)
+    : ok(check, 'all three hooks are registered for this checkout');
+}
+
+/** Is the behavioral directive in CLAUDE.md the one this checkout ships? */
+export function checkDirective(root: string, claudeDir: string, operator: string): Finding {
+  const check = 'directive';
+  const remedy = `cd ${root} && npm run install:host`;
+  const BEGIN = '<!-- jarilo:begin -->';
+  const END = '<!-- jarilo:end -->';
+  let text = '';
+  try {
+    text = readFileSync(join(claudeDir, 'CLAUDE.md'), 'utf8');
+  } catch {
+    // No CLAUDE.md at all: reported as "no block" below.
+  }
+  const begin = text.indexOf(BEGIN);
+  const end = text.indexOf(END);
+  if (begin === -1 || end <= begin) return fail(check, 'CLAUDE.md has no Jarilo block', remedy);
+  const installed = text.slice(begin + BEGIN.length, end).trim();
+  const canonical = readFileSync(join(root, 'src', 'hooks', 'jarilo-directive.md'), 'utf8')
+    .split('{{operator}}').join(operator).trim();
+  return installed === canonical
+    ? ok(check, 'the behavioral directive in CLAUDE.md is current')
+    : warn(check, 'the behavioral directive in CLAUDE.md differs from the one this checkout ships', remedy);
+}
+
+/** Is the MCP server registered, and for THIS checkout (or a gateway)? */
+export function checkMcpRegistration(root: string, home: string, claudeDir: string): Finding {
+  const check = 'mcp server';
+  const wanted = `${root}/dist/mcp/server.js`;
+  const remedy = `claude mcp add jarilo --scope user -- node "${wanted}"`;
+  let elsewhere: string[] | null = null;
+  for (const file of [join(home, '.claude.json'), join(claudeDir, '.mcp.json')]) {
+    try {
+      const entry = (JSON.parse(readFileSync(file, 'utf8')) as {
+        mcpServers?: Record<string, { args?: unknown; url?: unknown }>;
+      }).mcpServers?.jarilo;
+      if (!entry) continue;
+      if (typeof entry.url === 'string') return ok(check, `registered against a gateway (${entry.url})`);
+      const args = Array.isArray(entry.args) ? entry.args.filter((arg): arg is string => typeof arg === 'string') : [];
+      if (args.includes(wanted)) return ok(check, 'registered for this checkout');
+      elsewhere = args;
+    } catch {
+      // Not there, or not JSON: try the next file.
+    }
+  }
+  return elsewhere
+    ? warn(check, `registered, but not for this checkout (${elsewhere.join(' ')})`, remedy)
+    : fail(check, 'the jarilo MCP server is not registered', remedy);
+}
+
+/** Is there a recent backup that has passed a restore drill? */
+export function checkBackups(jariloHome: string, now: number, intervalMs: number): Finding {
+  const check = 'backups';
+  const root = join(jariloHome, 'backups');
+  const stamp = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z$/;
+  let names: string[] = [];
+  try {
+    names = readdirSync(root).filter((name) => stamp.test(name) && existsSync(join(root, name, 'manifest.json'))).sort();
+  } catch {
+    // No backups directory yet.
+  }
+  const newest = names.at(-1);
+  if (!newest) return warn(check, 'no backup has been taken yet', 'npm run backup');
+  const taken = Date.parse(`${newest.slice(0, 10)}T${newest.slice(11, 19).replace(/-/g, ':')}Z`);
+  const ageHours = Math.round((now - taken) / 3_600_000);
+  let verified = false;
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, newest, 'manifest.json'), 'utf8')) as { verifiedAt?: unknown };
+    verified = typeof manifest.verifiedAt === 'string';
+  } catch {
+    // An unreadable manifest is an unverified backup.
+  }
+  if (now - taken > 2 * intervalMs) {
+    return warn(check, `the newest backup is ${ageHours} h old (${names.length} kept)`, 'npm run backup');
+  }
+  if (!verified) {
+    return warn(check, `the newest backup (${newest}) has not passed a restore drill`, 'npm run restore:drill');
+  }
+  return ok(check, `${names.length} kept; the newest is ${ageHours} h old and passed its restore drill`);
+}
+
+/** Is the capture pipeline draining its queue and storing what it extracts? */
+export function checkPipeline(jariloHome: string, now: number): Finding {
+  const check = 'capture pipeline';
+  let waiting = 0;
+  try {
+    for (const name of readdirSync(join(jariloHome, 'queue'))) {
+      if (!name.endsWith('.json')) continue;
+      if (now - statSync(join(jariloHome, 'queue', name)).mtimeMs > 30 * 60_000) waiting++;
+    }
+  } catch {
+    // No queue directory: nothing is waiting.
+  }
+  let stored = 0;
+  let failed = 0;
+  let lastInjection = '';
+  try {
+    for (const line of readFileSync(join(jariloHome, 'pipeline.log'), 'utf8').split('\n')) {
+      const at = Date.parse(line.slice(0, 24));
+      if (Number.isNaN(at) || now - at > 86_400_000) continue;
+      if (/ (run|sweep) session=/.test(line)) {
+        if (line.includes(' status=failed')) failed++;
+        else if (line.includes(' status=stored')) stored++;
+      } else if (line.includes(' inject status=')) {
+        lastInjection = line.slice(line.indexOf(' inject status=') + ' inject '.length).split(' ')[0];
+      }
+    }
+  } catch {
+    // No log yet.
+  }
+  const summary = `last 24 h: ${stored} sessions stored, ${failed} failed; ${waiting} waiting for more than 30 min`
+    + (lastInjection ? `; last injection ${lastInjection}` : '');
+  if (waiting > 0 || failed > stored) {
+    return warn(check, summary,
+      `node ${repoRoot()}/dist/pipeline/extract.js --sweep   (details: ${join(jariloHome, 'pipeline.log')})`);
+  }
+  return ok(check, summary);
+}
+
+// ── checks that ask a service ────────────────────────────────────────
+
+export async function checkVectorStore(): Promise<Finding> {
+  const check = 'vector store';
+  const remedy = `cd ${repoRoot()} && docker compose up -d`;
+  try {
+    const res = await fetch(`${QDRANT_URL}/collections/${COLLECTION}`);
+    if (res.status === 404) {
+      return warn(check, `reachable, but the collection ${COLLECTION} does not exist yet`, 'it is created on first use');
+    }
+    if (!res.ok) return fail(check, `${QDRANT_URL} answered HTTP ${res.status}`, remedy);
+    const info = ((await res.json()) as {
+      result: { points_count?: number; payload_schema?: Record<string, unknown> };
+    }).result;
+    const missing = EXPECTED_INDEXES.filter((field) => !info.payload_schema?.[field]);
+    const detail = `${info.points_count ?? 0} records in ${COLLECTION}`;
+    return missing.length
+      ? warn(check, `${detail}; no payload index on ${missing.join(', ')}`,
+        'harmless at a few hundred records; see "Existing collections miss most payload indexes" in IMPROVEMENTS.md')
+      : ok(check, detail);
+  } catch (err) {
+    return fail(check, `${QDRANT_URL} is not reachable (${reason(err)})`, remedy);
+  }
+}
+
+export async function checkRedis(): Promise<Finding> {
+  const check = 'redis';
+  try {
+    await getRedis().ping();
+    const version = await getEmbedVersion();
+    if (version !== null && version !== EMBED_VERSION) {
+      return fail(check, `the vectors were embedded with scheme ${version}, this code expects ${EMBED_VERSION}`,
+        `cd ${repoRoot()} && npm run migrate:embeddings`);
+    }
+    return ok(check, version === null ? 'reachable (no embedding-scheme marker yet)' : `reachable; embedding scheme ${version}`);
+  } catch (err) {
+    return fail(check, `not reachable (${reason(err)})`, `cd ${repoRoot()} && docker compose up -d`);
+  }
+}
+
+export async function checkEmbedding(): Promise<Finding> {
+  const check = 'embedding model';
+  const remedy = `cd ${repoRoot()} && docker compose up -d   (first time: docker compose exec ollama ollama pull ${EMBED_MODEL})`;
+  try {
+    const listing = await fetch(`${OLLAMA_URL}/api/ps`);
+    if (!listing.ok) return fail(check, `${OLLAMA_URL} answered HTTP ${listing.status}`, remedy);
+    const models = ((await listing.json()) as { models?: Array<{ name?: string }> }).models ?? [];
+    const loaded = models.some((model) => (model.name ?? '').startsWith(EMBED_MODEL));
+    const started = Date.now();
+    const res = await fetch(`${OLLAMA_URL}/api/embed`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: EMBED_MODEL, input: 'search_query: doctor' }),
+    });
+    if (!res.ok) return fail(check, `${EMBED_MODEL} did not embed (HTTP ${res.status})`, remedy);
+    const ms = Date.now() - started;
+    return loaded
+      ? ok(check, `${EMBED_MODEL} is loaded; one embedding took ${ms} ms`)
+      : warn(check, `${EMBED_MODEL} was not loaded (it is now: that took ${ms} ms)`,
+        'the ollama-warmup sidecar should keep it loaded: docker compose ps');
+  } catch (err) {
+    return fail(check, `${OLLAMA_URL} is not reachable (${reason(err)})`, remedy);
+  }
+}
+
+export async function checkOwner(): Promise<Finding> {
+  const check = 'owner';
+  let owner: string;
+  try {
+    owner = currentOwner();
+  } catch (err) {
+    return fail(check, reason(err), 'fix JARILO_OWNER, or `owner` in config.json');
+  }
+  try {
+    const res = await fetch(`${QDRANT_URL}/collections/${COLLECTION}/points/count`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ exact: true, filter: { must: [{ is_empty: { key: 'owner' } }] } }),
+    });
+    if (res.ok) {
+      const unowned = ((await res.json()) as { result: { count: number } }).result.count;
+      if (unowned > 0) {
+        return warn(check, `this process runs as "${owner}"; ${unowned} records have no owner yet`,
+          'on a single-user install the next sweep stamps them');
+      }
+      return ok(check, `every record has an owner; this process runs as "${owner}"`);
+    }
+  } catch {
+    // The vector-store check reports an unreachable store; no need to say it twice.
+  }
+  return ok(check, `this process runs as "${owner}"`);
+}
+
+export function checkClaudeCli(): Finding {
+  const run = spawnSync('claude', ['--version'], { encoding: 'utf8', timeout: 15_000 });
+  return run.status === 0
+    ? ok('claude cli', run.stdout.trim().split('\n')[0])
+    : fail('claude cli', 'the `claude` command is not available', 'extraction needs it on PATH for the user the hooks run as');
+}
+
+// ── the whole examination ────────────────────────────────────────────
+
+export async function runDoctor(now: number = Date.now()): Promise<Finding[]> {
+  const root = repoRoot();
+  const home = homedir();
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude');
+  const jariloHome = process.env.JARILO_HOME || join(home, '.jarilo');
+  const configured = Number(process.env.JARILO_BACKUP_INTERVAL_MS);
+  const interval = Number.isFinite(configured) && configured > 0 ? configured : 86_400_000;
+  return [
+    await checkVectorStore(),
+    await checkRedis(),
+    await checkEmbedding(),
+    checkBuild(root),
+    checkClaudeCli(),
+    checkHooks(root, claudeDir, home),
+    checkDirective(root, claudeDir, configuredOperator(jariloHome)),
+    checkMcpRegistration(root, home, claudeDir),
+    await checkOwner(),
+    checkPipeline(jariloHome, now),
+    checkBackups(jariloHome, now, interval),
+  ];
+}
+
+export function formatFindings(findings: Finding[]): string {
+  const mark = { ok: 'ok  ', warn: 'WARN', fail: 'FAIL' } as const;
+  const lines = findings.flatMap((finding) => [
+    `${mark[finding.level]}  ${finding.check}: ${finding.detail}`,
+    ...(finding.remedy ? [`      → ${finding.remedy}`] : []),
+  ]);
+  const fails = findings.filter((finding) => finding.level === 'fail').length;
+  const warns = findings.filter((finding) => finding.level === 'warn').length;
+  const verdict = fails
+    ? `${fails} thing(s) need fixing${warns ? `, and ${warns} warning(s)` : ''}.`
+    : warns ? `Working, with ${warns} warning(s).` : 'Everything checks out.';
+  return [...lines, '', verdict].join('\n');
+}
+
+// Only when run as a script — importing this module must examine nothing.
+if (isMain(import.meta.url)) {
+  const findings = await runDoctor();
+  console.log(process.argv.includes('--json') ? JSON.stringify(findings, null, 2) : formatFindings(findings));
+  await closeRedis();
+  process.exit(findings.some((finding) => finding.level === 'fail') ? 1 : 0);
+}

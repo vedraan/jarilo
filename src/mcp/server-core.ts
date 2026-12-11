@@ -1,0 +1,847 @@
+// ─── MCP Server Core ────────────────────────────────────────────────
+// Tool registration shared by both entry points: server.ts (stdio, what Claude
+// Code spawns) and http-server.ts (the sandbox gateway).
+//
+// buildServer() returns a fresh McpServer each call rather than a module
+// singleton, because the HTTP entry runs stateless — one server and transport
+// per request — and reusing one instance across concurrent requests would
+// cross their request IDs.
+//
+// Exposes eleven tools:
+//   memory_load        — load relevant context (the inject hook's code path)
+//   memory_save        — store a single memory (dedup, or supersedes to update)
+//   memory_search      — semantic search, optionally following links
+//   memory_episodes    — search session narratives
+//   memory_consolidate — explicit end-of-session batch operation
+//   memory_intuition   — retrieval confidence, familiarity, patterns
+//   memory_reflect     — memory health: contradictions, stale clusters, orphans
+//   memory_timeline    — time-range queries
+//   memory_link        — create an explicit typed link
+//   memory_goal        — create or update a goal in place
+//   memory_pattern     — create, update, mute, unmute or list pattern tripwires
+//
+// The `instructions` field is sent to Claude at connection time.
+
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+
+import { ensureCollection, storeMemory, searchMemories, searchEpisodes, searchByTimeRange, findNearDuplicate, touchMemory, patternIdsAmong, LOG_CONTENT_LIMIT } from '../memory/store.js';
+import { embed } from '../memory/embeddings.js';
+import { updateGoal, createOrUpdateGoal } from '../memory/goals.js';
+import {
+  createPattern, updatePattern, setPatternStatus, listPatterns, recentPatternStats,
+  PatternValidationError, type PatternRecord, type PatternStat,
+} from '../memory/patterns.js';
+import { buildContextWindow, buildContextBundle } from '../memory/inject.js';
+import { multiHopRetrieve } from '../memory/retrieval.js';
+import { storeLink } from '../cache/redis.js';
+import { generateReflectionReport, formatReflectionReport } from '../memory/reflection.js';
+import { computeIntuitionSignals, formatIntuitionSignals } from '../memory/intuition.js';
+import { consolidateSession, type ExtractedMemory } from '../memory/consolidation.js';
+import type { Memory, MemoryTier } from '../types/memory.js';
+import { originMark } from '../types/memory.js';
+import { createLogger } from '../logger.js';
+import { basename } from 'node:path';
+
+const log = createLogger('mcp');
+
+// ─── Project Detection ──────────────────────────────────────────────
+// Which project a memory belongs to, from strongest signal to weakest:
+// an explicit `project` param on the tool call, then the gateway's
+// X-Jarilo-Project header, then the server's CWD (stdio only).
+// Falls back to 'unknown', which tags nothing rather than tagging wrongly.
+// See resolveProject() for the single implementation of that precedence.
+
+/**
+ * True when this process is the sandbox HTTP gateway rather than a per-project
+ * stdio server.
+ */
+const IS_GATEWAY = process.env.JARILO_GATEWAY === '1';
+
+/** Path marker Claude Code uses for session worktrees. */
+const WORKTREE_MARKER = '/.claude/worktrees/';
+
+/**
+ * Derive a project name from a working directory.
+ *
+ * A plain basename is wrong inside a session worktree: working in
+ * `~/jarilo/.claude/worktrees/spec-v0.3` would tag memories `project:spec-v0.3`,
+ * splitting one project's memory across a new pseudo-project per branch. The
+ * worktree is the same project as its parent repo, so resolve to the repo the
+ * worktree lives under.
+ *
+ * Pure string handling, no `git` spawn — the capture hook runs the same logic on
+ * a sub-100ms budget, and the two must agree.
+ *
+ * Exported for testing.
+ */
+export function projectNameFromPath(cwd: string): string {
+  const marker = cwd.indexOf(WORKTREE_MARKER);
+  if (marker !== -1) {
+    // Everything before `/.claude/` is the repo root that owns the worktree.
+    return basename(cwd.slice(0, marker));
+  }
+  return basename(cwd);
+}
+
+function detectProject(defaultProject?: string): string {
+  // In gateway mode the CWD is the host's jarilo repo, which has nothing to do
+  // with whichever sandbox container is calling — tagging its memories
+  // "project:jarilo" would be actively wrong. The container supplies its own
+  // identity via the X-Jarilo-Project header, which http-server.ts turns into
+  // `defaultProject`. Without one, 'unknown' makes ensureProjectTag add nothing
+  // and the caller's explicit `project` param is the only source.
+  if (IS_GATEWAY) return defaultProject ?? 'unknown';
+
+  // Non-gateway (stdio) behavior is deliberately unchanged: a per-project
+  // server already sits in the project's CWD, and `defaultProject` is never
+  // set on that path.
+  return projectNameFromPath(process.cwd());
+}
+
+/**
+ * Resolve which project a tool call belongs to.
+ *
+ * Precedence, in one place so the three handlers that need it cannot drift:
+ *
+ *   1. an explicit `project` param on the tool call — the model knows something
+ *      the transport does not, e.g. recording a fact about another project
+ *   2. `defaultProject`, from the gateway's X-Jarilo-Project header
+ *   3. per mode: CWD for stdio, 'unknown' for the gateway
+ *
+ * Exported for testing.
+ */
+export function resolveProject(
+  explicit: string | undefined,
+  defaultProject: string | undefined,
+): string {
+  // `??`, not `||`. The tool schemas declare `project` as an optional string
+  // with no minimum length, so `{"project": ""}` is a legal call, and the code
+  // this replaced used `project ?? detectProject()`. Treating '' as absent
+  // would look like an improvement while quietly changing what a stdio session
+  // stores for that call — empty used to mean "no project tag at all".
+  return explicit ?? detectProject(defaultProject);
+}
+
+/** Ensure a project tag exists in a tag array. Adds `project:{name}` if missing. */
+function ensureProjectTag(tags: string[], project?: string, defaultProject?: string): string[] {
+  const hasProjectTag = tags.some(t => t.startsWith('project:'));
+  if (hasProjectTag) return tags;
+
+  const name = resolveProject(project, defaultProject);
+  if (name && name !== 'unknown') {
+    return [...tags, `project:${name}`];
+  }
+  return tags;
+}
+
+export interface BuildServerOptions {
+  /**
+   * Project name to attribute this server's writes to when nothing else says.
+   *
+   * Set by the gateway from the caller's X-Jarilo-Project header, so each
+   * sandbox container tags its memories with its own project without the model
+   * having to remember a `project` param on every call. Never set on the stdio
+   * path, which derives the project from its CWD.
+   */
+  defaultProject?: string;
+}
+
+/**
+ * Construct a fully-registered Jarilo MCP server.
+ *
+ * Call once per stdio process, or once per request in stateless HTTP mode.
+ */
+export function buildServer(opts: BuildServerOptions = {}): McpServer {
+  const { defaultProject } = opts;
+  const server = new McpServer(
+    { name: 'jarilo', version: '0.1.0' },
+    {
+      capabilities: {
+        tools: {},
+      },
+      // These instructions are sent to Claude when the MCP connection is established.
+      // They guide Claude on when/how to call each tool during a session.
+      //
+      // They no longer ask for a memory_load at session start, and must not start
+      // again: since v0.3.4 the UserPromptSubmit hook injects the context before
+      // the model sees the first prompt. An instruction to also call memory_load
+      // would double-load — two copies of the same text, two consolidations — and
+      // v0.3.3 established that these instructions do not reliably drive behavior
+      // anyway, which is why the read moved into a hook in the first place.
+      instructions: [
+        'You have access to Jarilo, a persistent semantic memory system.',
+        '',
+        'How to use it:',
+        '- Your memory context is auto-injected at the first prompt of each session (core memories,',
+        '  recent episodes, relevant context, intuition signals, active goals). Do NOT call',
+        '  `memory_load` at session start — the context is already there, and a second call re-runs',
+        '  consolidation for nothing. Call it mid-session only for a different or deeper query.',
+        '  Respond to the injected Session Prompts directly — ask about goals, call out stalled',
+        '  progress, acknowledge mood. Be an accountability partner, not a passive assistant.',
+        '',
+        '- DURING a session, call `memory_save` PROACTIVELY when you encounter:',
+        '  - User preferences, habits, or communication style',
+        '  - Architectural decisions or project context',
+        '  - Important facts about the codebase or user',
+        '  - Goals, intentions, or commitments the user makes',
+        '  - Anything that would be useful to recall in future sessions',
+        '  After every substantive user message, ask yourself: "Did I just learn something new?"',
+        '  If yes, call memory_save immediately. Do NOT wait to be asked.',
+        '',
+        '- Save memories incrementally as they come up — do NOT batch saves to end of session.',
+        '  Sessions can end abruptly, so save early and save often.',
+        '',
+        '- Goals: Use `memory_goal` to create/update goals. Goals persist across sessions and',
+        '  are surfaced at every session start. When a goal is achieved or abandoned, update it.',
+        '',
+        '- Use `memory_search` when the user references prior work or context you lack.',
+        '- `memory_consolidate` is available for explicit bulk operations but NOT required —',
+        '  consolidation runs automatically on every `memory_load`.',
+        '',
+        'Tier guide:',
+        '  short — temporary task context (current debugging, WIP notes)',
+        '  mid   — project-scoped (architecture, active decisions, open problems)',
+        '  long  — persistent (user identity, preferences, communication style)',
+        '',
+        'Keep memories concise and factual. Tag them for easy retrieval.',
+        '',
+        'Health check:',
+        '- If no memory context arrived at the first prompt, or the inject hook reported an error,',
+        '  WARN the user immediately.',
+        '- Do NOT silently work without memory. Tell the user Jarilo is down.',
+        '- Offer the remedy the unavailability marker names; each failure category carries its own.',
+        '- Once memory is back, `memory_load` is the manual fallback for the current session.',
+      ].join('\n'),
+    },
+  );
+
+  // ── memory_load ──────────────────────────────────────────────────────
+  // Returns a formatted context window with:
+  //   - Core Memories (pinned long-tier memories)
+  //   - Relevant Context (semantic search results for the current task)
+  //
+  // Also triggers auto-consolidation (promote → prune) as a side effect.
+  // This is the main lifecycle maintenance entry point — if sessions happen
+  // regularly, this keeps the memory store healthy automatically.
+  //
+  // Since v0.3.4 the UserPromptSubmit inject hook is what calls this code path
+  // at session start, through buildContextWindow() directly on the host and
+  // through this tool over the gateway in a container. The tool remains the
+  // mid-session and manual entry point: a different or deeper query than the
+  // first prompt, or a session where the hook could not reach the store.
+  server.tool(
+    'memory_load',
+    'Load relevant memories for the current task. Session-start context is already auto-injected '
+    + 'by the UserPromptSubmit hook — call this only for a different or deeper query mid-session, '
+    + 'or as a manual fallback when no context was injected.',
+    {
+      currentTask: z.string().describe('Brief description of the current task or query'),
+      project: z.string().optional().describe('Project name (e.g. "jarilo", "webapp"). Auto-detected from CWD if omitted.'),
+      format: z.enum(['full', 'bundle']).optional().describe(
+        'Response shape. "full" (default) returns one text part: the whole context window. '
+        + '"bundle" returns three text parts — [compact, full, patterns] — for the injection hook, '
+        + 'which injects the compact head inline, writes the full context to a file, and keeps the '
+        + 'patterns snapshot (JSON) for tripwire detection.',
+      ),
+    },
+    async ({ currentTask, project, format }) => {
+      const resolvedProject = resolveProject(project, defaultProject);
+      log.info('memory_load called', {
+        currentTask: currentTask.slice(0, LOG_CONTENT_LIMIT),
+        project: resolvedProject,
+        format: format ?? 'full',
+      });
+      await ensureCollection();
+
+      // The bundle format exists for the inject hook over the gateway, and the
+      // hook must not run store maintenance: since v0.3.5 releases the marker
+      // per session half, injection happens at every compaction and resume, and
+      // promote+prune belongs to consolidateSession at the end of the pipeline
+      // rather than in front of the user. The default 'full' path keeps
+      // consolidating — a deliberate mid-session memory_load may be the only
+      // maintenance a tool-only session ever runs.
+      if (format === 'bundle') {
+        const bundle = await buildContextBundle(currentTask, 20, resolvedProject, { consolidate: false });
+        log.info('memory_load returning bundle', {
+          compactLength: bundle.compact.length,
+          fullLength: bundle.full.length,
+          patternsLength: bundle.patterns.length,
+          project: resolvedProject,
+        });
+        // The patterns snapshot is the THIRD part, appended rather than
+        // inserted: a v0.3.6 hook reads parts[0] and parts[1] and ignores the
+        // rest, so an old container keeps working against this gateway.
+        return {
+          content: [
+            { type: 'text' as const, text: bundle.compact },
+            { type: 'text' as const, text: bundle.full },
+            { type: 'text' as const, text: bundle.patterns },
+          ],
+        };
+      }
+
+      const context = await buildContextWindow(currentTask, 20, resolvedProject);
+      log.info('memory_load returning', { contextLength: context.length, project: resolvedProject });
+      return { content: [{ type: 'text' as const, text: context }] };
+    },
+  );
+
+  // ── memory_save ──────────────────────────────────────────────────────
+  // Stores a single memory with near-duplicate detection.
+  //
+  // Flow: embed → dedup check → store (if unique)
+  //
+  // The embedding is computed once and reused for both the dedup check
+  // and the store call (passed via the `embedding` param).
+  //
+  // NOTE on sessionId: if the caller doesn't provide one, each save
+  // generates its own (`session-${Date.now()}`), so saves within one
+  // conversation won't share a session. This is fine for single-save
+  // workflows but means sessionId-scoped queries won't group them.
+  // The caller (Claude) should pass a consistent sessionId if grouping matters.
+  server.tool(
+    'memory_save',
+    'Save a new memory. Call PROACTIVELY when you encounter preferences, decisions, facts, or context worth recalling. Sessions end without warning — save early, save often. Do not wait to be asked.',
+    {
+      content: z.string().describe('The memory text to store'),
+      tier: z.enum(['short', 'mid', 'long']).describe('Memory tier: short (session), mid (project), long (persistent)'),
+      tags: z.array(z.string()).describe('Tags for categorization, e.g. ["project:jarilo", "preference"]'),
+      importance: z.number().min(0).max(1).optional().describe('Importance score 0.0–1.0 (default 0.7)'),
+      sessionId: z.string().optional().describe('Session identifier (auto-generated if omitted)'),
+      sentiment: z.enum(['positive', 'neutral', 'negative', 'mixed']).optional().describe('Emotional tone of the memory'),
+      temporalRef: z.string().optional().describe('ISO-8601 date of what the memory is ABOUT (not when stored)'),
+      snippet: z.string().optional().describe('Original conversation excerpt (truncated to 500 chars)'),
+      supersedes: z.array(z.string()).optional().describe(
+        'IDs of existing memories this one replaces. Use when correcting or updating a fact rather than adding one — ' +
+        'the named memories are marked inactive and this content takes their place. Skips the duplicate check.',
+      ),
+    },
+    async ({ content, tier, tags, importance, sessionId, sentiment, temporalRef, snippet, supersedes }) => {
+      const resolvedTags = ensureProjectTag(tags, undefined, defaultProject);
+      log.info('memory_save called', { tier, tags: resolvedTags, importance, sentiment, supersedes });
+      await ensureCollection();
+
+      // Refused before anything is embedded or written: a pattern changes only
+      // through memory_pattern, and a half-applied call would still have stored
+      // (and logged) the new text as an ordinary fact.
+      const patternTargets = await patternIdsAmong(supersedes ?? []);
+      if (patternTargets.length) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `memory_save: ${patternTargets.join(', ')} is a pattern; change it with memory_pattern update. Nothing was saved.`,
+          }],
+          isError: true,
+        };
+      }
+
+      // Embed once — reused for dedup check and store
+      const embedding = await embed(content, 'document');
+
+      // An explicit supersedes is a declared update: the new content is meant to
+      // resemble what it replaces, so the duplicate check would only block it.
+      if (!supersedes?.length) {
+        const duplicate = await findNearDuplicate(embedding);
+        if (duplicate) {
+          // Byte-identical content carries no new information — nothing to record
+          // but the fact that this memory came up again.
+          if (duplicate.memory.content === content) {
+            await touchMemory(duplicate.memory.id);
+            log.info('memory_save skipped identical duplicate', {
+              existingId: duplicate.memory.id,
+              score: duplicate.score,
+            });
+            return {
+              content: [{
+                type: 'text' as const,
+                text: `Already stored, unchanged: ${duplicate.memory.id} (identical content).`,
+              }],
+            };
+          }
+
+          // Different wording at high similarity is ambiguous — a correction, a
+          // refinement, or a genuinely separate fact — and only the caller knows
+          // which. Silently dropping it is what made corrections impossible, so
+          // hand back the target and the two ways forward.
+          log.info('memory_save near-duplicate needs arbitration', {
+            existingId: duplicate.memory.id,
+            score: duplicate.score,
+            content: content.slice(0, LOG_CONTENT_LIMIT),
+          });
+          const preview = duplicate.memory.content.length > 120
+            ? `${duplicate.memory.content.slice(0, 120)}…`
+            : duplicate.memory.content;
+          return {
+            content: [{
+              type: 'text' as const,
+              text:
+                `Near-duplicate of ${duplicate.memory.id} (similarity: ${duplicate.score.toFixed(3)}): '${preview}'. ` +
+                `To update/replace it, re-call memory_save with supersedes: ["${duplicate.memory.id}"]. ` +
+                'To keep both, rephrase.',
+            }],
+          };
+        }
+      }
+
+      const memory = await storeMemory({
+        content,
+        tier: tier as MemoryTier,
+        tags: resolvedTags,
+        sessionId: sessionId ?? `session-${Date.now()}`,
+        importance: importance ?? undefined,
+        embedding, // pass through to avoid re-embedding
+        sentiment: sentiment as Memory['sentiment'],
+        temporalRef,
+        snippet,
+        supersedes,
+        // Saved by the session's model, not extracted. The pipeline decides
+        // later, from the transcript, whether it followed an outside read.
+        origin: 'tool',
+      });
+      const supersededMsg = supersedes?.length ? `, superseded: ${supersedes.join(', ')}` : '';
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Memory saved: ${memory.id} (tier: ${memory.tier}, importance: ${memory.importance}${supersededMsg})`,
+        }],
+      };
+    },
+  );
+
+  // ── memory_search ────────────────────────────────────────────────────
+  // Semantic search across all active memories. Returns results ranked
+  // by cosine similarity to the query.
+  //
+  // Uses the default minImportance=0.1 filter from searchMemories().
+  // Note: this filters on STORED importance, not decayed — see searchMemories()
+  // docstring for the full explanation of this limitation.
+  server.tool(
+    'memory_search',
+    'Search memories by semantic similarity. Optionally follow associative links for multi-hop retrieval.',
+    {
+      query: z.string().describe('Natural language search query'),
+      topK: z.number().int().min(1).max(100).optional().describe('Number of results (default 10)'),
+      followLinks: z.boolean().optional().describe('Follow associative links to discover related memories (default false)'),
+      maxHops: z.number().int().min(1).max(3).optional().describe('Link-following depth when followLinks=true (default 1)'),
+    },
+    async ({ query, topK, followLinks, maxHops }) => {
+      log.info('memory_search called', { query: query.slice(0, LOG_CONTENT_LIMIT), topK, followLinks, maxHops });
+      await ensureCollection();
+
+      if (followLinks) {
+        // Multi-hop retrieval: vector search + link graph expansion
+        const { direct, linked } = await multiHopRetrieve(query, {
+          maxDirectHits: topK ?? 10,
+          maxHops: maxHops ?? 1,
+        });
+
+        if (!direct.length && !linked.length) {
+          return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
+        }
+
+        const parts: string[] = [];
+        if (direct.length) {
+          parts.push('## Direct Matches\n' + direct.map((r, i) => {
+            const m = r.memory;
+            const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';
+            return `${i + 1}. (score: ${r.vectorScore.toFixed(3)}, tier: ${m.tier}) ${originMark(m)}${m.content}${tags}`;
+          }).join('\n'));
+        }
+        if (linked.length) {
+          parts.push('## Related (via links)\n' + linked.map((r, i) => {
+            const m = r.memory;
+            const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';
+            return `${i + 1}. (composite: ${r.compositeScore.toFixed(3)}, tier: ${m.tier}) ${originMark(m)}${m.content}${tags}`;
+          }).join('\n'));
+        }
+
+        return { content: [{ type: 'text' as const, text: parts.join('\n\n') }] };
+      }
+
+      // Standard vector-only search
+      const results = await searchMemories(query, topK ?? 10);
+      if (!results.length) {
+        return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
+      }
+
+      const formatted = results.map((r, i) => {
+        const m = r.memory;
+        const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';
+        return `${i + 1}. (score: ${r.score.toFixed(3)}, tier: ${m.tier}) ${originMark(m)}${m.content}${tags}`;
+      }).join('\n');
+
+      return { content: [{ type: 'text' as const, text: formatted }] };
+    },
+  );
+
+  // ── memory_episodes ────────────────────────────────────────────────
+  // Search specifically for session episodes. Enables temporal queries
+  // like "what did we work on last week?" by searching episode summaries.
+  server.tool(
+    'memory_episodes',
+    'Search session episodes (narrative summaries of past sessions).',
+    {
+      query: z.string().describe('Natural language search query'),
+      topK: z.number().int().min(1).max(20).optional().describe('Number of results (default 5)'),
+    },
+    async ({ query, topK }) => {
+      log.info('memory_episodes called', { query: query.slice(0, LOG_CONTENT_LIMIT), topK });
+      await ensureCollection();
+      const results = await searchEpisodes(query, topK ?? 5);
+
+      if (!results.length) {
+        return { content: [{ type: 'text' as const, text: 'No matching episodes found.' }] };
+      }
+
+      const formatted = results.map((r, i) => {
+        const ep = r.episode;
+        const date = ep.createdAt.split('T')[0];
+        const mood = ep.mood ? ` — ${ep.mood}` : '';
+        const decisions = ep.keyDecisions.length ? `\n   Decisions: ${ep.keyDecisions.join('; ')}` : '';
+        const facts = ep.newFacts.length ? `\n   Facts: ${ep.newFacts.join('; ')}` : '';
+        const turns = ep.turningPoints?.length ? `\n   Turning points: ${ep.turningPoints.join('; ')}` : '';
+        const surprises = ep.surprises?.length ? `\n   Surprises: ${ep.surprises.join('; ')}` : '';
+        return `${i + 1}. [${date}] (score: ${r.score.toFixed(3)}, ${ep.sentiment}${mood}) ${ep.summary}${decisions}${facts}${turns}${surprises}`;
+      }).join('\n\n');
+
+      return { content: [{ type: 'text' as const, text: formatted }] };
+    },
+  );
+
+  // ── memory_consolidate ──────────────────────────────────────────────
+  // Explicit end-of-session consolidation. Stores multiple extracted
+  // memories at once, then runs promote + prune across all sessions.
+  //
+  // This is the "heavy" consolidation path — memory_load does a lighter
+  // version (promote + prune only, no new memory storage).
+  //
+  // Each memory in the batch gets dedup-checked individually.
+  // The `supersedes` field allows replacing older memories.
+  server.tool(
+    'memory_consolidate',
+    'Run consolidation at session end. Stores extracted memories, optionally creates a session episode, then promotes/prunes.',
+    {
+      sessionId: z.string().describe('The session identifier'),
+      memories: z.array(z.object({
+        content: z.string(),
+        tier: z.enum(['short', 'mid', 'long']),
+        tags: z.array(z.string()),
+        importance: z.number().min(0).max(1).optional(),
+        supersedes: z.array(z.string()).optional(),
+      })).describe('Memories extracted from the session'),
+      sessionSummary: z.string().optional().describe('Narrative summary of the session — if provided, an episode is created'),
+      keyDecisions: z.array(z.string()).optional().describe('Key decisions made during the session'),
+      newFacts: z.array(z.string()).optional().describe('New facts discovered about user, project, or codebase'),
+      sentiment: z.enum(['positive', 'neutral', 'negative', 'mixed']).optional().describe('Overall emotional tone of the session'),
+      mood: z.string().optional().describe('Emotional arc of the session (e.g. "eureka", "frustration→breakthrough", "steady progress")'),
+      turningPoints: z.array(z.string()).optional().describe('Moments where the session direction changed significantly'),
+      surprises: z.array(z.string()).optional().describe('Things that were unexpected or challenged prior assumptions'),
+    },
+    async ({ sessionId, memories, sessionSummary, keyDecisions, newFacts, sentiment, mood, turningPoints, surprises }) => {
+      log.info('memory_consolidate called', { sessionId, count: memories.length, hasEpisode: !!sessionSummary });
+      await ensureCollection();
+
+      const patternTargets = await patternIdsAmong(memories.flatMap((m) => m.supersedes ?? []));
+      if (patternTargets.length) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `memory_consolidate: ${patternTargets.join(', ')} is a pattern; change it with memory_pattern update. `
+              + 'Nothing was consolidated.',
+          }],
+          isError: true,
+        };
+      }
+      const result = await consolidateSession({
+        sessionId,
+        memories: memories.map((m) => ({ ...m, origin: 'tool' as const })) as ExtractedMemory[],
+        sessionSummary,
+        keyDecisions,
+        newFacts,
+        sentiment: sentiment as 'positive' | 'neutral' | 'negative' | 'mixed' | undefined,
+        mood,
+        turningPoints,
+        surprises,
+      });
+      const episodeMsg = result.episodeId ? `, episode: ${result.episodeId}` : '';
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Consolidation complete: ${result.stored} stored, ${result.promoted} promoted, ${result.pruned} pruned${episodeMsg}.`,
+        }],
+      };
+    },
+  );
+
+  // ── memory_intuition ───────────────────────────────────────────────
+  // On-demand intuition check. Returns signals about retrieval confidence,
+  // familiarity, recurring patterns, and fading topics.
+  server.tool(
+    'memory_intuition',
+    'Check intuition signals: retrieval confidence, familiarity, recurring patterns, fading topics, '
+    + 'and which pattern tripwires fired (by name, this session half and the last 7 days).',
+    {
+      query: z.string().optional().describe('Optional query to assess retrieval confidence and familiarity for'),
+    },
+    async ({ query }) => {
+      log.info('memory_intuition called', { query: query?.slice(0, LOG_CONTENT_LIMIT) });
+      await ensureCollection();
+      // The explicit tool gets everything, including the signals injection
+      // deliberately omits: recurring patterns and the unfiltered fading list.
+      const signals = await computeIntuitionSignals(query, {
+        includeRecurringPatterns: true,
+        // v0.4: name the tripwires that fired. On the host the stdio server
+        // knows its session, so this half's fires are read from the hook's
+        // .fired file; the gateway serves many containers and reports the
+        // 7-day episode view alone.
+        includePatternSignals: true,
+        sessionId: IS_GATEWAY ? undefined : process.env.CLAUDE_CODE_SESSION_ID,
+      });
+      const formatted = formatIntuitionSignals(signals);
+      return {
+        content: [{
+          type: 'text' as const,
+          text: formatted ?? 'All signals nominal. No noteworthy intuition signals detected.',
+        }],
+      };
+    },
+  );
+
+  // ── memory_reflect ─────────────────────────────────────────────────
+  // Metacognition: analyze the memory system for contradictions, stale
+  // clusters, orphan memories, and consolidation opportunities.
+  server.tool(
+    'memory_reflect',
+    'Analyze memory health: find contradictions, stale clusters, orphans, and consolidation opportunities.',
+    {
+      scope: z.enum(['full', 'recent']).optional().describe('Scope: "full" scans all memories, "recent" (default) scans last 7 days'),
+    },
+    async ({ scope }) => {
+      log.info('memory_reflect called', { scope });
+      await ensureCollection();
+      const report = await generateReflectionReport(scope as 'full' | 'recent' ?? 'recent');
+      const formatted = formatReflectionReport(report);
+      return { content: [{ type: 'text' as const, text: formatted }] };
+    },
+  );
+
+  // ── memory_timeline ────────────────────────────────────────────────
+  // Temporal query tool. Combines date filtering with optional semantic search.
+  server.tool(
+    'memory_timeline',
+    'Search memories by time range. Answers questions like "what happened last week?"',
+    {
+      startDate: z.string().describe('ISO-8601 start date (inclusive), e.g. "2026-03-01"'),
+      endDate: z.string().optional().describe('ISO-8601 end date (inclusive). Defaults to now.'),
+      query: z.string().optional().describe('Optional semantic query to filter results within the time range'),
+    },
+    async ({ startDate, endDate, query }) => {
+      log.info('memory_timeline called', { startDate, endDate, query });
+      await ensureCollection();
+      const results = await searchByTimeRange(startDate, endDate, query);
+
+      if (!results.length) {
+        return { content: [{ type: 'text' as const, text: 'No memories found in that time range.' }] };
+      }
+
+      const formatted = results.map((r, i) => {
+        const m = r.memory;
+        const date = m.temporalRef ?? m.createdAt.split('T')[0];
+        const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';
+        const sentimentStr = m.sentiment && m.sentiment !== 'neutral' ? ` [${m.sentiment}]` : '';
+        return `${i + 1}. [${date}]${sentimentStr} ${originMark(m)}${m.content}${tags}`;
+      }).join('\n');
+
+      return { content: [{ type: 'text' as const, text: formatted }] };
+    },
+  );
+
+  // ── memory_link ────────────────────────────────────────────────────
+  // Explicitly create an associative link between two memories.
+  // Links enable multi-hop retrieval — finding memories connected
+  // through relationships rather than just vector similarity.
+  server.tool(
+    'memory_link',
+    'Create an explicit link between two memories. Use when you notice a relationship.',
+    {
+      sourceId: z.string().describe('ID of the source memory'),
+      targetId: z.string().describe('ID of the target memory'),
+      linkType: z.enum(['related_to', 'caused_by', 'contradicts', 'elaborates', 'superseded_by', 'part_of'])
+        .describe('Relationship type between the memories'),
+      strength: z.number().min(0).max(1).optional().describe('Link strength 0.0–1.0 (default 0.7)'),
+    },
+    async ({ sourceId, targetId, linkType, strength }) => {
+      log.info('memory_link called', { sourceId, targetId, linkType, strength });
+      const link = await storeLink({
+        sourceId,
+        targetId,
+        linkType: linkType as 'related_to' | 'caused_by' | 'contradicts' | 'elaborates' | 'superseded_by' | 'part_of',
+        strength,
+      });
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Link created: ${link.id} (${linkType}: ${sourceId} → ${targetId}, strength: ${link.strength})`,
+        }],
+      };
+    },
+  );
+
+  // ── memory_goal ──────────────────────────────────────────────────────
+  // Convenience tool for managing goals. Goals are regular memories with
+  // goal:{status} tags, but this tool reduces friction for creating and
+  // updating them. Goals are surfaced at every session start in the
+  // Active Goals section.
+  server.tool(
+    'memory_goal',
+    'Create or update a goal. Goals persist across sessions and are surfaced at every session start for accountability. ' +
+      'Pass goalId (from the Active Goals section or a prior memory_goal result) when updating an existing goal — ' +
+      'every Active Goals entry includes its goalId. Updating mutates the goal in place, so its history stays in one record.',
+    {
+      description: z.string().describe('What the goal is — clear and specific'),
+      status: z.enum(['active', 'completed', 'abandoned']).describe('Goal status'),
+      progress: z.string().optional().describe('Current progress or notes on this goal (replaces the previous note)'),
+      goalId: z.string().optional().describe('ID of the goal to update in place. Omit only when creating a genuinely new goal.'),
+      project: z.string().optional().describe('Project this goal belongs to (auto-detected if omitted)'),
+    },
+    async ({ description, status, progress, goalId, project }) => {
+      log.info('memory_goal called', { status, goalId, description: description.slice(0, LOG_CONTENT_LIMIT) });
+      await ensureCollection();
+
+      if (goalId) {
+        const updated = await updateGoal({ goalId, status, description, progress });
+        if (!updated) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: `No goal found with id ${goalId}. Check the goalId in the Active Goals section, ` +
+                'or omit goalId to create a new goal.',
+            }],
+          };
+        }
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Goal updated in place: ${updated.id} (${status}) — "${updated.content}"`,
+          }],
+        };
+      }
+
+      const result = await createOrUpdateGoal({
+        description,
+        status,
+        progress,
+        tags: ensureProjectTag([`goal:${status}`], project, defaultProject),
+      });
+
+      return {
+        content: [{
+          type: 'text' as const,
+          text: result.created
+            ? `Goal ${status}: ${result.id} — "${description}"`
+            : `Matched an existing goal and updated it in place: ${result.id} (${status}) — "${result.content}". ` +
+              `Pass goalId: "${result.id}" next time to update it directly.`,
+        }],
+      };
+    },
+  );
+
+  // ── memory_pattern ───────────────────────────────────────────────────
+  // Pattern tripwires (v0.4): user-defined phrasings the inject hook flags in
+  // the user's own prompts. The goals discipline — ordinary memories, a tag
+  // lifecycle, in-place updates — with all the logic in patterns.ts.
+  //
+  // Logs carry the action and the NAME only. Cues, reactions, exemplars and
+  // descriptions are personal data and never reach jarilo.log.
+  server.tool(
+    'memory_pattern',
+    'Manage pattern tripwires: recurring phrasings in the USER\'s prompts that the inject hook flags '
+    + 'with a one-line signal. Actions: create (name, description, cues, reaction required; exemplars, '
+    + 'links optional), update (by patternId or name; partial), mute / unmute, list. Edits take effect '
+    + 'at the next injection (the next session half).',
+    {
+      action: z.enum(['create', 'update', 'mute', 'unmute', 'list']).describe('What to do'),
+      name: z.string().optional().describe('Pattern name, kebab-case, 3-32 chars. Unique; cannot be changed.'),
+      patternId: z.string().optional().describe('Pattern id, as an alternative to name for update/mute/unmute'),
+      description: z.string().optional().describe('One paragraph: what the pattern is. Required for create.'),
+      cues: z.array(z.string()).optional().describe(
+        '1-12 cues, 4-120 chars each. A phrase matches case-insensitively at word boundaries; '
+        + '"/regex/" or "/regex/i" is a regex (no other flags).',
+      ),
+      reaction: z.string().optional().describe('One line, at most 200 chars: what the signal tells the assistant to do'),
+      exemplars: z.array(z.string()).optional().describe('0-4 example utterances, at most 300 chars each (semantic tier)'),
+      links: z.array(z.string()).optional().describe('0-8 memory ids worth reading when the signal fires'),
+      project: z.string().optional().describe('Project tag. Omit — patterns are about the person, not a repo.'),
+      verbose: z.boolean().optional().describe('list only: include cues, reaction, exemplars and links'),
+    },
+    async ({ action, name, patternId, description, cues, reaction, exemplars, links, project, verbose }) => {
+      log.info('memory_pattern called', { action, name, patternId });
+      await ensureCollection();
+
+      const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
+      const refused = (t: string) => ({ content: [{ type: 'text' as const, text: t }], isError: true });
+      const label = (p: PatternRecord) => `"${p.name}" (${p.status}, id: ${p.id})`;
+
+      try {
+        if (action === 'list') {
+          const patterns = await listPatterns();
+          if (!patterns.length) return text('No patterns defined.');
+          // Fires from episode outcomes, when the capture pipeline has recorded
+          // any. A stats failure costs the counts, never the listing.
+          let stats: PatternStat[] = [];
+          try { stats = await recentPatternStats(7); } catch { /* listed without counts */ }
+          const lines = patterns.map((p) => {
+            const stat = stats.find((s) => s.name === p.name);
+            const fired = stat ? `, fired ${stat.fired}× this week (engaged ${stat.engaged}×)` : '';
+            const head = `- ${p.name} [${p.status}] — ${p.cues.length} cue${p.cues.length === 1 ? '' : 's'}, `
+              + `${p.exemplars.length} exemplar${p.exemplars.length === 1 ? '' : 's'}, `
+              + `${p.links.length} link${p.links.length === 1 ? '' : 's'}${fired} (id: ${p.id})`;
+            if (!verbose) return head;
+            return [
+              head,
+              `  description: ${p.description}`,
+              ...p.cues.map((c, i) => `  cue ${i + 1}: ${c}`),
+              `  reaction: ${p.reaction}`,
+              ...p.exemplars.map((e, i) => `  exemplar ${i + 1}: ${e}`),
+              ...(p.links.length ? [`  links: ${p.links.join(', ')}`] : []),
+            ].join('\n');
+          });
+          return text(`Patterns (${patterns.length}), in creation order — the tiebreak when two match:\n${lines.join('\n')}`);
+        }
+
+        if (action === 'create') {
+          const created = await createPattern({
+            name: name ?? '',
+            description: description ?? '',
+            cues: cues ?? [],
+            reaction: reaction ?? '',
+            exemplars,
+            links,
+            project,
+          });
+          return text(`Pattern created: ${label(created)} — ${created.cues.length} cue(s), `
+            + `${created.exemplars.length} exemplar(s). Active from the next injection.`);
+        }
+
+        if (!patternId && !name) return refused('memory_pattern: pass patternId or name');
+
+        if (action === 'update') {
+          const updated = await updatePattern({ patternId, name, description, cues, reaction, exemplars, links });
+          if (!updated) return refused(`memory_pattern: no pattern ${patternId ? `with id ${patternId}` : `named "${name}"`}`);
+          return text(`Pattern updated in place: ${label(updated)}. Takes effect at the next injection.`);
+        }
+
+        const status = action === 'mute' ? 'muted' : 'active';
+        const result = await setPatternStatus({ patternId, name }, status);
+        if (!result) return refused(`memory_pattern: no pattern ${patternId ? `with id ${patternId}` : `named "${name}"`}`);
+        return text(`Pattern ${action}d: ${label(result)}. All its data is kept. Takes effect at the next injection.`);
+      } catch (err) {
+        if (err instanceof PatternValidationError) return refused(`memory_pattern: ${err.message}`);
+        throw err;
+      }
+    },
+  );
+
+  return server;
+}

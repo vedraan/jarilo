@@ -1,0 +1,89 @@
+# Jarilo infrastructure.
+#
+# Every published port is bound to 127.0.0.1 deliberately. Docker's default
+# "6333:6333" binds 0.0.0.0, which publishes Qdrant, Redis and Ollama to the
+# docker bridge and the LAN — all three unauthenticated. Any sandbox container
+# on the bridge could read and write the entire personal memory collection, and
+# so could any other host on the network.
+#
+# Loopback binding leaves the host's own processes (the MCP server, the capture
+# pipeline, the gateway) working unchanged, while containers lose direct access.
+# Sandbox containers reach memory only through the authenticated HTTP gateway
+# (npm run gateway).
+#
+# Applying a change to these port bindings recreates the container, which is
+# safe — all state lives in the named volumes below, not in the containers.
+#
+# Image versions are pinned on purpose. `latest` means the next `docker compose
+# pull` can change the storage engine under the data without anyone deciding to;
+# upgrade by editing the tag, after taking a backup.
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.17.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+  redis:
+    image: redis:7.4.8-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+
+  ollama:
+    image: ollama/ollama:0.13.5
+    restart: unless-stopped
+    environment:
+      # Keep the embedding model resident (~595 MB). The default keep-alive
+      # unloads it after minutes of idleness, and a cold load after a long idle
+      # stretch can exceed the inject hook's whole 20 s budget — the 2026-10-31
+      # "timeout (embed)" incident class. -1 means never unload.
+      - OLLAMA_KEEP_ALIVE=-1
+    ports:
+      - "127.0.0.1:11435:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    # CPU-only by default: nomic-embed-text is a 137M-parameter model and embeds
+    # in roughly 50-200 ms on CPU. For GPU acceleration add the override file —
+    # see docker-compose.gpu.yml.
+
+  # Keeps the embedding model loaded. OLLAMA_KEEP_ALIVE=-1 stops the model being
+  # unloaded while idle, but an Ollama container that has just started has
+  # nothing loaded, and the first embed then pays a 10-20 s cold load — longer
+  # than the inject hook's whole budget. This sidecar pays that cost instead of
+  # the first prompt.
+  #
+  # It checks every 30 s rather than loading once at its own start: Ollama can be
+  # restarted or recreated on its own (an image change, `docker compose up -d`
+  # after an edit), and a load-once sidecar that is still running never notices.
+  # The check is a list call, so a loaded model costs nothing; only a missing one
+  # triggers an embed.
+  # If EMBED_MODEL is changed from the default, change the model name here too.
+  ollama-warmup:
+    image: curlimages/curl:8.11.1
+    restart: unless-stopped
+    depends_on:
+      - ollama
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          if ! curl -sf -m 5 http://ollama:11434/api/ps | grep -q '"nomic-embed-text'; then
+            if curl -sf -m 120 -o /dev/null http://ollama:11434/api/embed \
+                 -H 'Content-Type: application/json' \
+                 -d '{"model":"nomic-embed-text","input":"warm-up"}'; then
+              echo "embedding model loaded"
+            fi
+          fi
+          sleep 30
+        done
+
+volumes:
+  qdrant_storage:
+  redis_data:
+  ollama_data:

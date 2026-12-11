@@ -1,0 +1,205 @@
+// ─── Session Consolidation ──────────────────────────────────────────
+// Called by memory_consolidate (explicit end-of-session tool).
+//
+// Four-phase process:
+//   1. STORE: embed each memory, check for near-duplicates, store if unique
+//   2. EPISODE: if session summary provided, store an episode linking the facts
+//   3. PROMOTE: scan ALL memories ('*') and promote eligible ones
+//   4. PRUNE: delete memories whose importance has decayed below threshold
+//
+// Phases run sequentially — promote MUST complete before prune starts,
+// because the rescue path in shouldPromote() can save a decaying memory
+// by upgrading its tier (which changes its decay rate).
+//
+// This is also called automatically on every memory_load via inject.ts,
+// which runs the same promote→prune sequence (without the store phase).
+
+import { storeMemory, storeEpisode, promoteMemories, pruneMemories, findNearDuplicate, LOG_CONTENT_LIMIT } from './store.js';
+import { embed } from './embeddings.js';
+import { storeLink, pruneWeakLinks } from '../cache/redis.js';
+import { GOAL_TAGS, isGoalTagged, type MemoryOrigin, type MemoryTier, type SessionSentiment } from '../types/memory.js';
+import { createLogger } from '../logger.js';
+
+const log = createLogger('consolidation');
+
+/** A memory extracted from a session, ready to be stored. */
+export interface ExtractedMemory {
+  /** The memory text. */
+  content: string;
+  /** Target tier — caller (Claude) decides based on the tier guide. */
+  tier: MemoryTier;
+  /** Categorization tags for filtered retrieval. */
+  tags: string[];
+  /** Importance 0.0–1.0. Defaults to 0.7 if omitted, clamped to min 0.1. */
+  importance?: number;
+  /** IDs of older memories this one replaces (sets their confidence to 0). */
+  supersedes?: string[];
+  /** Where the content came from. Set by the capture pipeline, never from model output. */
+  origin?: MemoryOrigin;
+}
+
+export interface ConsolidationInput {
+  /** Session identifier — groups memories for potential scoped queries. */
+  sessionId: string;
+  /** Memories to store (each gets dedup-checked first). */
+  memories: ExtractedMemory[];
+  /** Optional session narrative — if provided, an episode is created. */
+  sessionSummary?: string;
+  /** Key decisions made during the session (stored on the episode). */
+  keyDecisions?: string[];
+  /** New facts discovered (stored on the episode). */
+  newFacts?: string[];
+  /** Overall emotional tone of the session. */
+  sentiment?: SessionSentiment;
+  /** Emotional arc / mood of the session (e.g. "eureka", "frustration→breakthrough"). */
+  mood?: string;
+  /** Moments where the session direction changed significantly. */
+  turningPoints?: string[];
+  /** Things that were unexpected or challenged prior assumptions. */
+  surprises?: string[];
+  /** Pattern signals in the session and whether they were engaged with (v0.4). */
+  patternOutcomes?: Array<{ name: string; engaged: boolean }>;
+}
+
+/**
+ * Run full end-of-session consolidation.
+ *
+ * For each memory:
+ *   1. Embed the content (one embedding call)
+ *   2. Check for near-duplicates using that embedding (cosine > 0.87 = skip)
+ *   3. Store if unique (reuses the same embedding — no double-embed)
+ *
+ * If a session summary is provided, an episode is created linking all stored facts.
+ *
+ * Then run promote (all sessions) → prune (all memories), sequentially.
+ *
+ * @returns Counts of stored, promoted, pruned, and whether an episode was created.
+ */
+export async function consolidateSession(input: ConsolidationInput): Promise<{
+  stored: number;
+  promoted: number;
+  pruned: number;
+  episodeId?: string;
+}> {
+  const { sessionId, memories } = input;
+  log.info('consolidation started', {
+    sessionId,
+    memoryCount: memories.length,
+    hasEpisode: !!input.sessionSummary,
+  });
+
+  // Phase 1: Store new memories (with dedup)
+  let stored = 0;
+  const storedMemoryIds: string[] = [];
+  const storedEmbeddings: Map<string, number[]> = new Map();
+
+  for (const mem of memories) {
+    // Embed once — reused for both the dedup check and the store call
+    const embedding = await embed(mem.content, 'document');
+
+    // A memory carrying `supersedes` is an UPDATE, not a new fact: it is a
+    // corrected version of the memories it names, so it is *expected* to be
+    // highly similar to them. Running dedup on it lets the target veto its own
+    // replacement, which made corrections impossible to record.
+    if (!mem.supersedes?.length) {
+      // A fact is not a duplicate of a goal, however alike they read: "the
+      // exporter shipped on Friday" scores 0.94 against "Ship the exporter", and
+      // dropping it loses the only record of that. A memory that is itself
+      // goal-tagged, which memory_consolidate permits, keeps deduping against
+      // goals so that it cannot mint a twin.
+      const duplicate = await findNearDuplicate(
+        embedding,
+        undefined,
+        isGoalTagged(mem.tags) ? undefined : { excludeTags: GOAL_TAGS },
+      );
+      if (duplicate) {
+        log.debug('skipping near-duplicate', { content: mem.content.slice(0, LOG_CONTENT_LIMIT), score: duplicate.score });
+        continue;
+      }
+    }
+
+    const memory = await storeMemory({
+      content: mem.content,
+      tier: mem.tier,
+      tags: mem.tags,
+      sessionId,
+      importance: mem.importance,
+      supersedes: mem.supersedes,
+      origin: mem.origin,
+      embedding, // pass through to avoid re-embedding
+    });
+    storedMemoryIds.push(memory.id);
+    storedEmbeddings.set(memory.id, embedding);
+    stored++;
+  }
+
+  // Phase 2a: Auto-link related memories within this batch.
+  // If two stored memories have cosine similarity > 0.7, create a related_to link.
+  // Uses already-computed embeddings — no extra embedding calls.
+  let autoLinked = 0;
+  const ids = [...storedEmbeddings.keys()];
+  for (let i = 0; i < ids.length; i++) {
+    for (let j = i + 1; j < ids.length; j++) {
+      const sim = cosineSimilarity(storedEmbeddings.get(ids[i])!, storedEmbeddings.get(ids[j])!);
+      if (sim > 0.7) {
+        await storeLink({
+          sourceId: ids[i],
+          targetId: ids[j],
+          linkType: 'related_to',
+          strength: sim,
+        });
+        autoLinked++;
+      }
+    }
+  }
+  if (autoLinked) {
+    log.info('auto-linked related memories', { autoLinked });
+  }
+
+  // Phase 2b: Create episode if session summary was provided.
+  // The episode links to all fact-memories via part_of links (created in storeEpisode).
+  let episodeId: string | undefined;
+
+  if (input.sessionSummary) {
+    const episode = await storeEpisode({
+      sessionId,
+      summary: input.sessionSummary,
+      keyDecisions: input.keyDecisions ?? [],
+      newFacts: input.newFacts ?? [],
+      memoryIds: storedMemoryIds,
+      sentiment: input.sentiment ?? 'neutral',
+      mood: input.mood,
+      turningPoints: input.turningPoints,
+      surprises: input.surprises,
+      patternOutcomes: input.patternOutcomes,
+    });
+    episodeId = episode.id;
+  }
+
+  // Phase 3: Promote eligible memories across ALL sessions.
+  // Uses '*' instead of sessionId because memories from older sessions
+  // may now meet promotion criteria (e.g., accumulated enough accesses).
+  const promoted = await promoteMemories('*');
+
+  // Phase 4: Prune dead memories and weak links. MUST run after promote —
+  // the rescue path can save a memory by promoting it to a slower-decay tier.
+  const pruned = await pruneMemories();
+  await pruneWeakLinks();
+
+  log.info('consolidation complete', { sessionId, stored, promoted, pruned, autoLinked, episodeId });
+  return { stored, promoted, pruned, episodeId };
+}
+
+/** Cosine similarity between two vectors. Used for auto-linking related memories. */
+function cosineSimilarity(a: number[], b: number[]): number {
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom === 0 ? 0 : dot / denom;
+}

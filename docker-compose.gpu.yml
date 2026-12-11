@@ -1,0 +1,19 @@
+# GPU override for the embedding service (NVIDIA, needs the NVIDIA Container
+# Toolkit on the host). The base docker-compose.yml runs CPU-only.
+#
+# Use it together with the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#
+# or make it permanent on one machine by putting this line in a local `.env`
+# next to the compose files (`.env` is git-ignored), after which a plain
+# `docker compose up -d` includes the override:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

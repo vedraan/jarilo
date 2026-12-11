@@ -1,0 +1,348 @@
+// ─── MCP Server (HTTP entry — sandbox gateway) ───────────────────────
+// Lets the existing per-project sandbox containers reach Jarilo
+// over the docker bridge, without rebuilding the sandbox image or recreating
+// those containers. Integration is host-side: run this, then one
+// `claude mcp add` per container (see README).
+//
+// The memory model, and why this is a separate entry point rather than a port
+// on the personal server:
+//
+//   - One shared memory universe. The gateway serves the PERSONAL collection
+//     (jarilo_memories) and the personal Redis namespace, exactly like the
+//     stdio entry. Sandboxes are the operator's own projects running in danger mode;
+//     the sandboxing exists to stop accidental writes outside the workspace,
+//     not to contain a hostile agent. Separation between sandboxes is by
+//     `project:` tag, the same mechanism host sessions already use.
+//   - That shared universe is the point, not a compromise: host sessions get to
+//     nag about sandbox projects' stalled goals, and sandbox sessions see
+//     cross-project context. A per-sandbox collection would wall off both.
+//   - The trust boundary is the bearer token plus the 127.0.0.1 port lockdown
+//     in docker-compose.yml. Anyone on the docker bridge holding the token can
+//     read and write personal memory. That is accepted, and stated plainly in
+//     the README rather than papered over.
+//   - Isolation mode remains one env var away: set QDRANT_COLLECTION and
+//     REDIS_PREFIX before starting the gateway and it serves a universe of its
+//     own again. It is not the default.
+//
+// Two routes, both POST, both behind the same bearer token:
+//
+//   /mcp     — MCP requests, stateless, one server per request, 1 MB body cap.
+//   /ingest  — a container's session transcript, queued for the same extractor
+//              host sessions use, 25 MB body cap. This is what makes sandbox
+//              work visible to host-side accountability. See gateway-ingest.ts.
+
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { openSync, closeSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { buildServer } from './server-core.js';
+import {
+  ingestTranscript,
+  sanitizeProject,
+  sanitizeSessionId,
+  MAX_MCP_BODY_BYTES,
+  MAX_INGEST_BODY_BYTES,
+} from './gateway-ingest.js';
+import { createLogger } from '../logger.js';
+
+const log = createLogger('gateway');
+
+/** Default docker bridge gateway address — reachable from containers as the host. */
+const HOST = process.env.JARILO_GATEWAY_HOST ?? '172.17.0.1';
+const PORT = Number(process.env.JARILO_GATEWAY_PORT ?? 8801);
+const TOKEN = process.env.JARILO_GATEWAY_TOKEN;
+
+const JARILO_HOME = process.env.JARILO_HOME ?? `${process.env.HOME}/.jarilo`;
+
+/**
+ * Resolved against this module's own location so it works from `dist/`, which
+ * is where the gateway runs. Running the gateway in dev mode (`tsx src/...`)
+ * will not resolve it — there is no `src/pipeline/extract.js` — and that is
+ * accepted: ingest is a production path.
+ */
+const EXTRACTOR = fileURLToPath(new URL('../pipeline/extract.js', import.meta.url));
+
+function readBody(req: import('node:http').IncomingMessage, limit: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/**
+ * Constant-time-ish token comparison. Not a serious side-channel defence — this
+ * listens on a docker bridge, not the internet — but length-independent
+ * comparison costs nothing and avoids the obvious early-exit leak.
+ */
+function tokenMatches(provided: string, expected: string): boolean {
+  if (provided.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < provided.length; i++) {
+    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function jsonRpcError(code: number, message: string): string {
+  return JSON.stringify({ jsonrpc: '2.0', error: { code, message }, id: null });
+}
+
+/** /ingest speaks plain JSON, not JSON-RPC — its caller is a shell hook, not an MCP client. */
+function plainError(res: import('node:http').ServerResponse, status: number, message: string): void {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: message }));
+}
+
+/**
+ * Hand a queued session to the extractor, detached.
+ *
+ * Failure is logged and otherwise ignored: the queue entry is already on disk,
+ * so `--sweep` retries it on the next run. That is the same failure policy the
+ * host-side capture hook uses, and the reason the endpoint can answer 202
+ * before the extractor has done anything.
+ */
+function spawnExtractor(sessionId: string): void {
+  let logFd: number | undefined;
+  try {
+    mkdirSync(JARILO_HOME, { recursive: true });
+    logFd = openSync(join(JARILO_HOME, 'pipeline.log'), 'a');
+    const child = spawn(process.execPath, [EXTRACTOR, '--session', sessionId], {
+      detached: true,
+      stdio: ['ignore', logFd, logFd],
+    });
+
+    // spawn() reports EAGAIN, EMFILE, ENOMEM and ENOENT ASYNCHRONOUSLY on the
+    // 'error' event, not by throwing — the try/catch below never sees them.
+    // Without a listener, EventEmitter rethrows into an uncaught exception and
+    // the whole gateway dies, taking MCP down for every container because one
+    // of them posted a transcript while the host was under process pressure.
+    child.on('error', (err) => {
+      log.error('extractor failed to spawn; queue entry left for --sweep', {
+        sessionId,
+        error: err.message,
+      });
+    });
+
+    child.unref();
+  } catch (err) {
+    log.error('could not spawn extractor; queue entry left for --sweep', {
+      sessionId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    // The child has its own duplicate of the descriptor once spawn() returns,
+    // so the parent's copy is dead weight. Node does not close it for us, and a
+    // long-lived gateway would otherwise leak one descriptor per ingest until
+    // it hit its file limit and stopped being able to serve anything.
+    if (logFd !== undefined) {
+      try { closeSync(logFd); } catch { /* already gone */ }
+    }
+  }
+}
+
+/**
+ * POST /ingest?session=<id> — a container uploading its session transcript.
+ *
+ * Auth has already been checked by the caller: /ingest gets no exemption, since
+ * it is a write path into the same memory the MCP route serves.
+ */
+async function handleIngest(
+  req: import('node:http').IncomingMessage,
+  res: import('node:http').ServerResponse,
+  url: URL,
+): Promise<void> {
+  const sessionId = sanitizeSessionId(url.searchParams.get('session'));
+  if (!sessionId) {
+    plainError(res, 400, 'Missing or invalid `session` query param (expected [A-Za-z0-9-]{8,64})');
+    return;
+  }
+
+  // The header is the container's own identity, set once at registration. The
+  // query param exists for curl and for a hook that cannot set headers.
+  const project = sanitizeProject(req.headers['x-jarilo-project'])
+    ?? sanitizeProject(url.searchParams.get('project'));
+  if (!project) {
+    plainError(res, 400, 'Missing or invalid project (X-Jarilo-Project header or `project` query param)');
+    return;
+  }
+
+  // Reject on the announced size before reading a single byte. Without this a
+  // client can make the gateway buffer the full 25 MB before being cut off.
+  const announced = Number(req.headers['content-length']);
+  if (Number.isFinite(announced) && announced > MAX_INGEST_BODY_BYTES) {
+    plainError(res, 413, `Transcript too large (${announced} bytes; limit ${MAX_INGEST_BODY_BYTES})`);
+    return;
+  }
+
+  const body = await readBody(req, MAX_INGEST_BODY_BYTES);
+  if (!body.length) {
+    plainError(res, 400, 'Empty transcript body');
+    return;
+  }
+
+  // Past this point a failure is the HOST's, not the caller's: a full disk, a
+  // read-only $JARILO_HOME, a broken permission. Answering 400 would tell a
+  // container to stop retrying something that is not its fault, and the raw
+  // errno text hands it the host's absolute filesystem layout.
+  try {
+    ingestTranscript(sessionId, project, body);
+  } catch (err) {
+    log.error('could not land ingested transcript', {
+      sessionId,
+      project,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    plainError(res, 500, 'Could not store the transcript; see the gateway log');
+    return;
+  }
+
+  spawnExtractor(sessionId);
+
+  log.info('transcript ingested', { sessionId, project, bytes: Buffer.byteLength(body) });
+  res.writeHead(202, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({
+    status: 'queued',
+    sessionId,
+    project,
+    bytes: Buffer.byteLength(body),
+  }));
+}
+
+async function main(): Promise<void> {
+  // Refuse to start unauthenticated. An open gateway is worse than no gateway:
+  // it is a write path into memory reachable by every container on the bridge.
+  if (!TOKEN) {
+    console.error(
+      'JARILO_GATEWAY_TOKEN is not set. Refusing to start an unauthenticated gateway.\n' +
+      'Generate one with:  export JARILO_GATEWAY_TOKEN=$(openssl rand -hex 16)',
+    );
+    process.exit(1);
+  }
+
+  const httpServer = createServer(async (req, res) => {
+    const auth = req.headers.authorization ?? '';
+    const presented = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
+
+    if (!presented || !tokenMatches(presented, TOKEN)) {
+      log.warn('rejected unauthenticated request', {
+        method: req.method,
+        url: req.url,
+        remote: req.socket.remoteAddress,
+      });
+      res.writeHead(401, { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer' });
+      res.end(jsonRpcError(-32001, 'Unauthorized: valid bearer token required'));
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      // Stateless mode has no server-initiated messages, so there is no SSE
+      // stream to GET and no session to DELETE. /ingest is POST-only too.
+      res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST' });
+      res.end(jsonRpcError(-32000, 'Only POST is supported in stateless mode'));
+      return;
+    }
+
+    // A base is required to parse a request-target, which is path-only. The
+    // host part is never read.
+    const url = new URL(req.url ?? '/', 'http://x');
+
+    if (url.pathname === '/ingest') {
+      try {
+        await handleIngest(req, res, url);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.error('ingest failed', { error: message });
+        if (!res.headersSent) plainError(res, 400, `Bad request: ${message}`);
+        else res.end();
+      }
+      return;
+    }
+
+    // Which project this container is. Node lowercases incoming header names.
+    // An absent or malformed header is not an error — it just leaves the
+    // gateway at its old behavior, where only an explicit `project` param on
+    // the tool call attributes the write.
+    const defaultProject = sanitizeProject(req.headers['x-jarilo-project']) ?? undefined;
+
+    // A fresh server and transport per request: stateless mode, so nothing is
+    // shared between concurrent callers.
+    const server = buildServer({ defaultProject });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+
+    // Tear both down when the response finishes, or a long-lived gateway leaks
+    // one server per request.
+    res.on('close', () => {
+      void transport.close();
+      void server.close();
+    });
+
+    try {
+      const raw = await readBody(req, MAX_MCP_BODY_BYTES);
+      const body = raw.length ? JSON.parse(raw) : undefined;
+      await server.connect(transport);
+      await transport.handleRequest(req, res, body);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log.error('request failed', { error: message });
+      if (!res.headersSent) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(jsonRpcError(-32700, `Bad request: ${message}`));
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRNOTAVAIL' || err.code === 'EADDRINUSE') {
+      console.error(
+        `Cannot bind ${HOST}:${PORT} (${err.code}).\n` +
+        'Set JARILO_GATEWAY_HOST to an address this machine actually has — the docker bridge ' +
+        'is 172.17.0.1 on Linux, host.docker.internal on Docker Desktop — and ' +
+        'JARILO_GATEWAY_PORT if 8801 is taken.',
+      );
+      process.exit(1);
+    }
+    console.error('gateway error:', err.message);
+    process.exit(1);
+  });
+
+  httpServer.listen(PORT, HOST, () => {
+    // Mirror the module-level defaults in store.ts / redis.ts so the operator
+    // sees what the gateway will actually talk to, not an empty env var.
+    const collection = process.env.QDRANT_COLLECTION ?? 'jarilo_memories';
+    const redisPrefix = process.env.REDIS_PREFIX ?? 'jarilo';
+    log.info('gateway listening', { host: HOST, port: PORT, collection, redisPrefix });
+    console.error(`Jarilo sandbox gateway on http://${HOST}:${PORT}/mcp`);
+    // The defaults ARE the intended configuration now — shared personal
+    // universe — so these print the effective values, not a warning.
+    console.error(`  collection: ${collection}`);
+    console.error(`  redis prefix: ${redisPrefix}`);
+  });
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => {
+      log.info('gateway shutting down', { signal });
+      httpServer.close(() => process.exit(0));
+    });
+  }
+}
+
+main().catch((err) => {
+  log.error('gateway fatal', err instanceof Error ? err.message : err);
+  console.error('gateway fatal:', err instanceof Error ? err.message : err);
+  process.exit(1);
+});

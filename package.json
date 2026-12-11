@@ -1,0 +1,49 @@
+{
+  "name": "jarilo",
+  "version": "0.1.0",
+  "description": "AI persistent memory system with semantic search, auto-consolidation, and MCP interface",
+  "type": "module",
+  "main": "dist/mcp/server.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx watch src/mcp/server.ts",
+    "start": "node dist/mcp/server.js",
+    "infra:up": "docker compose up -d",
+    "infra:down": "docker compose down",
+    "infra:pull-model": "docker compose exec ollama ollama pull nomic-embed-text",
+    "migrate:embeddings": "JARILO_LOG_SOURCE=migrate npx tsx src/tests/migrate-embeddings.ts",
+    "test:scaling": "JARILO_LOG_SOURCE=test npx tsx src/tests/scaling.test.ts",
+    "test:stress": "JARILO_LOG_SOURCE=test npx tsx src/tests/stress.test.ts",
+    "gateway": "JARILO_GATEWAY=${JARILO_GATEWAY:-1} JARILO_LOG_SOURCE=gateway node dist/mcp/http-server.js",
+    "install:host": "bash src/hooks/install-host.sh",
+    "backup": "JARILO_LOG_SOURCE=backup node dist/ops/backup.js",
+    "restore:drill": "JARILO_LOG_SOURCE=backup node dist/ops/backup.js --drill",
+    "doctor": "JARILO_LOG_SOURCE=doctor node dist/ops/doctor.js",
+    "purge": "JARILO_LOG_SOURCE=purge node dist/ops/purge.js",
+    "test:pipeline": "JARILO_LOG_SOURCE=test npx tsx src/tests/pipeline.test.ts",
+    "test:e2e": "JARILO_LOG_SOURCE=test npx tsx src/tests/e2e.test.ts"
+  },
+  "keywords": [
+    "ai",
+    "memory",
+    "mcp",
+    "semantic-search",
+    "vector-db"
+  ],
+  "author": "Vedran Opacic",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "@qdrant/js-client-rest": "^1.17.0",
+    "ioredis": "^5.10.1",
+    "uuid": "^13.0.0",
+    "zod": "^4.3.6",
+    "zod-to-json-schema": "^3.25.1"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "@types/uuid": "^10.0.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  }
+}
