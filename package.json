@@ -20,6 +20,7 @@
     "restore:drill": "JARILO_LOG_SOURCE=backup node dist/ops/backup.js --drill",
     "doctor": "JARILO_LOG_SOURCE=doctor node dist/ops/doctor.js",
     "purge": "JARILO_LOG_SOURCE=purge node dist/ops/purge.js",
+    "user": "JARILO_LOG_SOURCE=users node dist/ops/users.js",
     "test:pipeline": "JARILO_LOG_SOURCE=test npx tsx src/tests/pipeline.test.ts",
     "test:e2e": "JARILO_LOG_SOURCE=test npx tsx src/tests/e2e.test.ts"
   },

@@ -74,6 +74,16 @@ function processOwner(): string {
   return cached.owner;
 }
 
+/**
+ * The owner this installation is configured as — whatever scope the caller is
+ * in, and whether or not strict mode is on. For code that has to NAME the
+ * operator (the gateway mapping its own token, the sweep); never for a memory
+ * operation, which goes through currentOwner().
+ */
+export function configuredOwner(): string {
+  return processOwner();
+}
+
 /** The owner every read is filtered by and every write is stamped with. */
 export function currentOwner(): string {
   const scoped = scope.getStore();

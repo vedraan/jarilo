@@ -5914,6 +5914,92 @@ async function testToolWrites() {
   assert(again.saved === 2 && again.demoted === 0, `repeating it changes nothing more (saved ${again.saved}, demoted ${again.demoted})`);
 }
 
+// ── Identities: a token says who is calling ─────────────────────────
+
+async function testIdentities() {
+  console.log('\n[identity] Identities: per-user tokens, hashed, each mapped to an owner');
+
+  const identity = await import('../identity.js');
+  const { configuredOwner } = await import('../owner.js');
+  const home = mkdtempSync(join(tmpdir(), 'jarilo-users-'));
+  const file = identity.usersFile(home);
+  const savedOperator = process.env.JARILO_GATEWAY_TOKEN;
+  process.env.JARILO_GATEWAY_TOKEN = 'operator-token-for-this-test';
+  const throws = (fn: () => unknown): string => {
+    try { fn(); return ''; } catch (err) { return err instanceof Error ? err.message : String(err); }
+  };
+
+  try {
+    // ── nobody on record: the single-user case ──
+    assert(identity.loadUsers(home).length === 0 && !identity.multiUser(home), 'no users file means no users');
+    const operator = identity.authenticate('operator-token-for-this-test', home);
+    assert(operator?.owner === configuredOwner() && operator.admin && operator.via === 'operator',
+      `the operator's token is the configured owner, and an admin (got ${JSON.stringify(operator)})`);
+    assert(identity.authenticate('', home) === null && identity.authenticate('not-a-token', home) === null,
+      'an empty or unknown token is nobody');
+
+    // ── issuing a token ──
+    const ann = identity.addUser('ann', {}, home);
+    assert(/^jrl_[0-9a-f]{48}$/.test(ann.token), `a token is 192 random bits behind a prefix (got ${ann.token.slice(0, 8)}…)`);
+    const onDisk = readFileSync(file, 'utf8');
+    assert(!onDisk.includes(ann.token) && onDisk.includes(createHash('sha256').update(ann.token).digest('hex')),
+      'the file holds the hash of the token, never the token');
+    assert((statSync(file).mode & 0o777) === 0o600, `the users file is readable by its owner only (mode ${(statSync(file).mode & 0o777).toString(8)})`);
+    assert(identity.multiUser(home), 'with a user on record this is a gateway for several people');
+
+    const asAnn = identity.authenticate(ann.token, home);
+    assert(asAnn?.owner === 'ann' && asAnn.admin === false && asAnn.via === 'user', "a user's token is that user, and not an admin");
+    const bob = identity.addUser('bob@example.com', { admin: true }, home);
+    assert(identity.authenticate(bob.token, home)?.admin === true && identity.authenticate(bob.token, home)?.owner === 'bob@example.com',
+      'an admin is marked as one');
+    assert(identity.authenticate('operator-token-for-this-test', home)?.via === 'operator',
+      "the operator's token still works beside user tokens");
+
+    // ── ids that may not be users ──
+    assert(throws(() => identity.addUser('ann', {}, home)).includes('already exists'), 'an id is issued once');
+    assert(throws(() => identity.addUser('@team', {}, home)) !== '' && throws(() => identity.addUser('two words', {}, home)) !== ''
+      && throws(() => identity.addUser('', {}, home)) !== '', 'a reserved, malformed or empty id is refused');
+    assert(throws(() => identity.addUser(configuredOwner(), {}, home)).includes("operator's memory"),
+      "the operator's own owner id cannot be issued to a user");
+
+    // ── rotating and revoking ──
+    const rotated = identity.rotateUser('ann', home);
+    assert(identity.authenticate(ann.token, home) === null && identity.authenticate(rotated, home)?.owner === 'ann',
+      'after a rotation the old token is nobody and the new one is the user');
+    assert(identity.revokeUser('ann', home) && identity.authenticate(rotated, home) === null && !identity.revokeUser('ann', home),
+      'a revoked user is nobody; revoking twice reports there was nobody to revoke');
+
+    // ── a change made by another process is seen without a restart ──
+    const carol = createHash('sha256').update('carol-token').digest('hex');
+    const now = JSON.parse(readFileSync(file, 'utf8')) as { users: unknown[] };
+    writeFileSync(file, JSON.stringify({ users: [...now.users, { id: 'carol', tokenHash: carol, admin: false, createdAt: '2026-01-01T00:00:00.000Z' }] }));
+    assert(identity.authenticate('carol-token', home)?.owner === 'carol', 'a user added by another process is recognised at once');
+
+    // ── a broken file locks users out, and not the operator ──
+    writeFileSync(file, '{ not json');
+    assert(identity.authenticate(bob.token, home) === null && identity.authenticate('operator-token-for-this-test', home)?.via === 'operator',
+      "an unreadable users file lets no user in, and still lets the operator in");
+    assert(throws(() => identity.loadUsers(home)).includes('not valid JSON'), 'and reading it is an error, not an empty list');
+
+    // ── the command ──
+    rmSync(file, { force: true });
+    const env = { ...process.env, JARILO_HOME: home };
+    const added = spawnSync('node', ['dist/ops/users.js', 'add', 'dana', '--admin'], { encoding: 'utf8', env });
+    const issued = /jrl_[0-9a-f]{48}/.exec(added.stdout)?.[0] ?? '';
+    assert(added.status === 0 && !!issued && identity.authenticate(issued, home)?.owner === 'dana' && identity.authenticate(issued, home)?.admin === true,
+      `npm run user -- add issues a working token (exit ${added.status})`);
+    const listed = spawnSync('node', ['dist/ops/users.js', 'list'], { encoding: 'utf8', env });
+    assert(listed.stdout.includes('dana') && listed.stdout.includes('(admin)') && !listed.stdout.includes(issued),
+      'list names the users and never shows a token');
+    const refused = spawnSync('node', ['dist/ops/users.js', 'add', '@team'], { encoding: 'utf8', env });
+    assert(refused.status === 1 && refused.stderr.includes('not a valid user id'), 'a refused id exits 1 and says why');
+  } finally {
+    if (savedOperator === undefined) delete process.env.JARILO_GATEWAY_TOKEN;
+    else process.env.JARILO_GATEWAY_TOKEN = savedOperator;
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
 // ── Purge: what one session left behind ─────────────────────────────
 
 async function testPurge() {
@@ -6285,6 +6371,7 @@ async function main() {
     await testOriginPipeline();
     await testOriginRendering();
     await testToolWrites();
+    await testIdentities();
     await testPurge();
     await testWholeStoreReads();
     await testDoctor();
