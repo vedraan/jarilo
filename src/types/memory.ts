@@ -50,6 +50,14 @@ export const originMark = (m: { origin?: MemoryOrigin; publishedBy?: string }): 
   `${m.publishedBy ? `(team: ${m.publishedBy}) ` : ''}${m.origin === 'external' ? EXTERNAL_MARK : ''}`;
 
 /**
+ * The date a state fact was written (UTC), shown after its origin mark and
+ * before its text: how things stood is only true as of then. Nothing for any
+ * other memory. It is not an origin mark, so it does not flatten the text.
+ */
+export const stateMark = (m: { state?: boolean; createdAt: string }): string =>
+  (m.state ? `(as of ${m.createdAt.slice(0, 10)}) ` : '');
+
+/**
  * One line, whatever the text was. Every run of whitespace AND control
  * characters becomes one space — `\s` alone misses NEL (U+0085), escape and the
  * other C0/C1 controls — and the characters that reorder the text after them
@@ -240,6 +248,14 @@ export interface Memory {
    * not external itself.
    */
   origin?: MemoryOrigin;
+
+  /**
+   * Set on a fact about how things STAND right now, which stops being true by
+   * itself. Such a memory is short-tier, is never promoted, is not kept alive
+   * by being shown, and is replaced by the next state. Absent otherwise; never
+   * set on an external memory, a goal or a pattern.
+   */
+  state?: boolean;
 
   /**
    * Set on a record in the team space: who published it, and the id of the

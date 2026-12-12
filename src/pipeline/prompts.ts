@@ -18,6 +18,8 @@ export interface ExtractionOutput {
     importance: number;
     sentiment?: 'positive' | 'neutral' | 'negative' | 'mixed';
     temporalRef?: string | null;
+    /** About how things stand right now. Only the boolean `true` counts. */
+    state?: boolean;
   }>;
   episode: {
     summary: string;
@@ -124,7 +126,8 @@ Return ONLY a JSON object, no prose before or after, in exactly this shape:
       "tags": ["project:${input.project}", "..."],
       "importance": 0.0,
       "sentiment": "positive" | "neutral" | "negative" | "mixed",
-      "temporalRef": "YYYY-MM-DD" or null
+      "temporalRef": "YYYY-MM-DD" or null,
+      "state": true (optional)
     }
   ],
   "episode": {
@@ -146,10 +149,12 @@ Rules for facts:
 - At most 2 sentences each. Prefer specific over comprehensive: 5 facts that will matter in a month beat 20 that restate the session.
 - Deduplicate within your own list. Do not emit two facts that say the same thing at different lengths.
 - Do NOT record: what files you read, routine tool usage, transient command output, or anything a reader could recover from the repository or git history. Record decisions, constraints, preferences, causes, and conclusions.
+- If the session itself later corrected or reversed something, record only where it ended — never the version that was abandoned.
 - tier: "short" = task context that stops mattering this week; "mid" = project knowledge, architecture, active decisions, open problems; "long" = durable facts about the user, their preferences, their way of working. Bias to "mid". Use "long" only for user-level facts that will still be true next year.
 - importance: 0.3 routine, 0.5 useful, 0.7 notable decision, 0.9 changes how the project or the user is understood.
 - temporalRef: the date the fact is ABOUT, if it differs from today. Otherwise null.
 - Always include "project:${input.project}" in tags, plus a few topical tags.
+- state: set "state": true for a fact about how things STAND right now that will stop being true by itself — work in progress, something waiting for a review or a decision, a branch not merged yet, a test that is failing at the moment, a count or a version that moves. Decisions, constraints, preferences, causes and how something works are NOT state, however recent. Omit the key otherwise.
 
 Rules for the episode:
 - One narrative paragraph: what was attempted, what happened, where it ended. Write it so a future session can orient from it alone.
@@ -222,19 +227,28 @@ export function buildArbitrationPrompt(input: {
   candidates: Array<{
     index: number;
     content: string;
-    neighbors: Array<{ id: string; content: string; createdAt: string; tier: string; score: number }>;
+    state?: boolean;
+    neighbors: Array<{ id: string; content: string; createdAt: string; tier: string; score: number; state?: boolean }>;
   }>;
 }): string {
+  // The rule about [state] is said only where a label is there to read it on:
+  // a prompt with none is exactly what it was before state facts.
+  const labelled = input.candidates.some((c) => c.state || c.neighbors.some((n) => n.state));
+  const stateRule = labelled
+    ? '\n- A [state] memory says how something stood when it was written. When a candidate shows that state has moved on, UPDATE the [state] neighbour with the candidate\'s statement alone (the old state is over; do not merge it in), or DELETE it when the candidate only shows that it is over. A [state] candidate never updates a neighbour that is not [state].'
+    : '';
+
   const blocks = input.candidates.map((c) => {
     const neighbors = c.neighbors.length
       ? c.neighbors
           .map(
             (n) =>
-              `    - id: ${n.id}\n      created: ${n.createdAt}  tier: ${n.tier}  similarity: ${n.score.toFixed(3)}\n      content: ${n.content}`,
+              // Ahead of `id:`, so that the label cannot be copied into a targetId.
+              `    - ${n.state ? '[state] ' : ''}id: ${n.id}\n      created: ${n.createdAt}  tier: ${n.tier}  similarity: ${n.score.toFixed(3)}\n      content: ${n.content}`,
           )
           .join('\n')
       : '    (nothing similar is stored)';
-    return `CANDIDATE ${c.index}\n  new fact: ${c.content}\n  already stored, most similar first:\n${neighbors}`;
+    return `CANDIDATE ${c.index}\n  new fact: ${c.state ? '[state] ' : ''}${c.content}\n  already stored, most similar first:\n${neighbors}`;
   });
 
   return `You are the write-arbitration step of a persistent memory system. For each candidate fact extracted from a finished session, decide how it should change what is already stored.
@@ -261,7 +275,7 @@ Judgement:
 - Prefer UPDATE over ADD whenever a neighbour is about the same subject. Two memories on one subject is the failure mode being avoided; a single current memory is the goal.
 - Prefer NOOP over ADD when the candidate adds no information a neighbour lacks, even if worded differently.
 - Only UPDATE or DELETE when you are confident the neighbour is really the same subject. High similarity is not the same thing: two different preferences, two different bugs, or two different dates can score alike. When in doubt, ADD.
-- Never use a targetId that does not appear in that candidate's neighbour list.
+- Never use a targetId that does not appear in that candidate's neighbour list.${stateRule}
 
 ${blocks.join('\n\n')}
 

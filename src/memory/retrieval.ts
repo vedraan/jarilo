@@ -136,6 +136,7 @@ export async function multiHopRetrieve(
         publishedBy: (p.publishedBy as string | null) ?? undefined,
         publishedFrom: (p.publishedFrom as string | null) ?? undefined,
         project: typeof p.project === 'string' ? p.project : undefined,
+        ...(p.state === true ? { state: true } : {}),
       };
       if (hiddenFrom(filters?.visibleTo, memory, hidden)) continue;
       linkedMemories.push(asSeenBy(filters?.visibleTo, memory, hidden));

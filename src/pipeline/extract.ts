@@ -374,6 +374,13 @@ export async function runArbitrationViaClaude(prompt: string): Promise<Arbitrati
 
 // ─── Arbitration ────────────────────────────────────────────────────
 
+/**
+ * Whether a candidate is about how things stand right now. Read strictly: only
+ * the boolean `true` counts, and outside content is never state.
+ */
+const isStateFact = (fact: { state?: unknown; external?: boolean }): boolean =>
+  fact.state === true && fact.external !== true;
+
 export interface ArbitrationCounts {
   add: number;
   update: number;
@@ -453,6 +460,7 @@ export async function arbitrate(
         score: n.score,
         external: n.memory.origin === 'external',
         tags: n.memory.tags,
+        state: n.memory.state === true,
       })),
       // The external memories a candidate in the session's own words reads
       // almost exactly like. It is not shown them above; see step 4.
@@ -494,7 +502,12 @@ export async function arbitrate(
     try {
       answered = await runArbitration(buildArbitrationPrompt({
         today,
-        candidates: group.map((c, position) => ({ index: position, content: c.fact.content, neighbors: c.neighbors })),
+        candidates: group.map((c, position) => ({
+          index: position,
+          content: c.fact.content,
+          state: isStateFact(c.fact),
+          neighbors: c.neighbors,
+        })),
       }));
     } catch (err) {
       // The outside call failing must not cost the session its own facts, any
@@ -535,6 +548,8 @@ export async function arbitrate(
     // of — never by anything a model returned.
     const origin: MemoryOrigin = candidate.fact.external === true ? 'external' : 'session';
     const externalTargets = new Set(candidate.neighbors.filter((n) => n.external).map((n) => n.id));
+    const state = isStateFact(candidate.fact);
+    const stateTargets = new Set(candidate.neighbors.filter((n) => n.state).map((n) => n.id));
 
     const base = {
       content: candidate.fact.content,
@@ -542,6 +557,7 @@ export async function arbitrate(
       tags: candidate.fact.tags,
       importance: candidate.fact.importance,
       origin,
+      ...(state ? { state } : {}),
     };
     stored.set(candidate.index, base);
 
@@ -555,6 +571,20 @@ export async function arbitrate(
       && !!verdict?.targetId && validTargets.has(verdict.targetId) && !externalTargets.has(verdict.targetId)
     ) {
       log.warn('external fact may not change a trusted memory, treating as ADD', { action, targetId: verdict.targetId });
+      memories.push(base);
+      counts.add++;
+      continue;
+    }
+
+    // How things stand may replace or end how things stood, and nothing else:
+    // "the branch is merged now" must not overwrite or retire a decision about
+    // that branch. Refused the same way — the fact is stored beside its target,
+    // still state.
+    if (
+      state && (action === 'UPDATE' || action === 'DELETE')
+      && !!verdict?.targetId && validTargets.has(verdict.targetId) && !stateTargets.has(verdict.targetId)
+    ) {
+      log.warn('state fact may not change a memory that is not state, treating as ADD', { action, targetId: verdict.targetId });
       memories.push(base);
       counts.add++;
       continue;
@@ -651,7 +681,12 @@ export async function arbitrate(
     try {
       answered = await runArbitration(buildArbitrationPrompt({
         today,
-        candidates: asked.map((c, position) => ({ index: position, content: c.fact.content, neighbors: c.restated })),
+        candidates: asked.map((c, position) => ({
+          index: position,
+          content: c.fact.content,
+          state: isStateFact(c.fact),
+          neighbors: c.restated,
+        })),
       }));
     } catch (err) {
       log.warn('the already-stored question failed; storing the facts as before', {
@@ -891,6 +926,8 @@ export interface ProcessResult {
   saved: number;
   /** Of those, how many were saved after an outside read and became external. */
   demoted: number;
+  /** State facts this run stored. */
+  state: number;
 }
 
 /**
@@ -942,7 +979,7 @@ export async function processSession(
     // two-message increments, three "trivial" runs, nothing stored). Left
     // pending, the next run slices them together with whatever came after.
     // Re-slicing a short tail is a file read; it costs no model call.
-    return { status: 'trivial', extracted: 0, counts: empty, goalsUpdated: 0, patternOutcomes: 0, external: 0, saved, demoted };
+    return { status: 'trivial', extracted: 0, counts: empty, goalsUpdated: 0, patternOutcomes: 0, external: 0, saved, demoted, state: 0 };
   }
 
   await ensureCollection();
@@ -1002,7 +1039,7 @@ export async function processSession(
   // `external` is set here, false, whatever the model returned under that name.
   const trustedFacts = (Array.isArray(extraction.facts) ? extraction.facts : [])
     .filter((f) => f?.content)
-    .map((f) => ({ ...f, external: false }));
+    .map((f) => ({ ...f, external: false, state: f.state === true }));
 
   // Outside content gets its own pass, and everything that pass returns is
   // stored as external. Trust is decided by WHICH CALL a fact came out of — the
@@ -1022,7 +1059,8 @@ export async function processSession(
       );
       outsideFacts = (Array.isArray(outside.facts) ? outside.facts : [])
         .filter((f) => f?.content)
-        .map((f) => ({ ...f, external: true }));
+        // Whatever the model returned under `state`: outside content is never state.
+        .map((f) => ({ ...f, external: true, state: false }));
     } catch (err) {
       outsideFailed = true;
       log.warn('external extraction failed; storing the session without it', {
@@ -1071,7 +1109,7 @@ export async function processSession(
       log.info('pattern outcomes not recorded: no episode', { signals: patternOutcomes.length });
     }
     writeState(entry.sessionId, slice.lastLine);
-    return { status: 'empty', extracted: facts.length, counts, goalsUpdated, patternOutcomes: 0, external, ...toolWrites };
+    return { status: 'empty', extracted: facts.length, counts, goalsUpdated, patternOutcomes: 0, external, ...toolWrites, state: 0 };
   }
 
   const episode = extraction.episode;
@@ -1101,6 +1139,7 @@ export async function processSession(
     patternOutcomes: result.episodeId ? patternOutcomes.length : 0,
     external,
     ...toolWrites,
+    state: result.stateStored,
   };
 }
 
@@ -1403,7 +1442,7 @@ async function runEntry(
     logLine(
       `${label} session=${entry.sessionId} status=${result.status} extracted=${result.extracted} ` +
       `add=${result.counts.add} update=${result.counts.update} delete=${result.counts.delete} ` +
-      `noop=${result.counts.noop} goals=${result.goalsUpdated} patterns=${result.patternOutcomes} external=${result.external} saved=${result.saved} demoted=${result.demoted} ` +
+      `noop=${result.counts.noop} goals=${result.goalsUpdated} patterns=${result.patternOutcomes} external=${result.external} saved=${result.saved} demoted=${result.demoted} state=${result.state} ` +
       `episode=${result.episodeId ?? 'none'} project=${entry.project}${entry.owner ? ` owner=${entry.owner}` : ''}`,
     );
 

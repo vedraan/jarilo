@@ -14,7 +14,7 @@
 // This is also called automatically on every memory_load via inject.ts,
 // which runs the same promote→prune sequence (without the store phase).
 
-import { storeMemory, storeEpisode, promoteMemories, pruneMemories, findNearDuplicate, LOG_CONTENT_LIMIT } from './store.js';
+import { storeMemory, storeEpisode, promoteMemories, pruneMemories, findNearDuplicate, touchMemory, LOG_CONTENT_LIMIT } from './store.js';
 import { embed } from './embeddings.js';
 import { storeLink, pruneWeakLinks } from '../cache/redis.js';
 import { hiddenProjectTags } from '../scope.js';
@@ -43,6 +43,8 @@ export interface ExtractedMemory {
    * could be replaced. It is not then dropped as a duplicate.
    */
   declaresUpdate?: boolean;
+  /** About how things stand right now. See Memory.state. */
+  state?: boolean;
 }
 
 export interface ConsolidationInput {
@@ -90,10 +92,12 @@ export interface ConsolidationInput {
  *
  * Then run promote (all sessions) → prune (all memories), sequentially.
  *
- * @returns Counts of stored, promoted, pruned, and whether an episode was created.
+ * @returns Counts of stored (and of those, state facts), promoted, pruned, and
+ * whether an episode was created.
  */
 export async function consolidateSession(input: ConsolidationInput): Promise<{
   stored: number;
+  stateStored: number;
   promoted: number;
   pruned: number;
   episodeId?: string;
@@ -107,6 +111,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
 
   // Phase 1: Store new memories (with dedup)
   let stored = 0;
+  let stateStored = 0;
   const storedMemoryIds: string[] = [];
   const storedEmbeddings: Map<string, number[]> = new Map();
   const foreign = input.visibleTo === undefined ? [] : hiddenProjectTags(input.visibleTo);
@@ -144,6 +149,12 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       );
       if (duplicate) {
         log.debug('skipping near-duplicate', { content: mem.content.slice(0, LOG_CONTENT_LIMIT), score: duplicate.score });
+        // Saying again how things stand keeps the stored statement of it alive:
+        // its decay clock starts over, and nothing else about it changes. Only
+        // state restating state — a record that is not state is left alone.
+        if (mem.state === true && mem.origin !== 'external' && duplicate.memory.state) {
+          await touchMemory(duplicate.memory.id, { countAccess: false });
+        }
         continue;
       }
 
@@ -189,6 +200,8 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       importance: replaced ? Math.max(mem.importance ?? 0.7, replaced.importance) : mem.importance,
       supersedes,
       origin,
+      // storeMemory drops it from what ended up external, a goal or a pattern.
+      state: mem.state,
       ...(replaced?.snippet ? { snippet: replaced.snippet } : {}),
       ...(replaced?.sentiment ? { sentiment: replaced.sentiment } : {}),
       embedding, // pass through to avoid re-embedding
@@ -196,6 +209,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     storedMemoryIds.push(memory.id);
     storedEmbeddings.set(memory.id, embedding);
     stored++;
+    if (memory.state) stateStored++;
   }
 
   // Phase 2a: Auto-link related memories within this batch.
@@ -253,7 +267,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
   await pruneWeakLinks();
 
   log.info('consolidation complete', { sessionId, stored, promoted, pruned, autoLinked, episodeId });
-  return { stored, promoted, pruned, episodeId };
+  return { stored, stateStored, promoted, pruned, episodeId };
 }
 
 /** Cosine similarity between two vectors. Used for auto-linking related memories. */

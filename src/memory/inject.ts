@@ -38,7 +38,7 @@ import type { RetrievalResult } from './retrieval.js';
 import { computeIntuitionSignals, formatIntuitionSignals } from './intuition.js';
 import type { IntuitionSignals } from './intuition.js';
 import type { Memory } from '../types/memory.js';
-import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, oneLine, originMark, shownContent, shownTags } from '../types/memory.js';
+import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, oneLine, originMark, shownContent, shownTags, stateMark } from '../types/memory.js';
 import { recordShown } from './team.js';
 import { asSeenBy, hiddenFrom, hiddenProjectTags, sameDomain } from '../scope.js';
 import type { Episode } from '../types/memory.js';
@@ -107,7 +107,7 @@ function formatMemory(m: Memory, score?: number): string {
   const tags = shown.length ? ` [${shown.join(', ')}]` : '';
   const scoreStr = score !== undefined ? ` (relevance: ${score.toFixed(2)})` : '';
   const sentimentStr = m.sentiment && m.sentiment !== 'neutral' ? ` [${m.sentiment}]` : '';
-  let line = `- ${originMark(m)}${shownContent(m)}${tags}${sentimentStr}${scoreStr}`;
+  let line = `- ${originMark(m)}${stateMark(m)}${shownContent(m)}${tags}${sentimentStr}${scoreStr}`;
   if (m.snippet) {
     // The excerpt follows the rule of the text it belongs to: one line when marked.
     line += `\n  > ${(originMark(m) ? oneLine(m.snippet) : m.snippet).slice(0, 200)}`;
@@ -653,13 +653,19 @@ export async function gatherContext(
   // drives promotion at >= 5. Counting display as access meant a memory shown
   // in five sessions promoted itself to long-tier regardless of whether it was
   // ever used — injection manufacturing its own justification.
+  //
+  // State facts are left out: being shown must not keep "how things stand" alive
+  // past the days it was true for. Restating it does (consolidateSession).
+  const shownMemories: Memory[] = [
+    ...pinned,
+    ...uniqueDirect.map((r) => r.memory),
+    ...uniqueLinked.map((r) => r.memory),
+    ...crossProjectDirect.map((r) => r.memory),
+    ...crossProjectLinked.map((r) => r.memory),
+  ];
   const allShownIds = [
-    ...pinned.map((m: Memory) => m.id),
     ...episodes.map((e: Episode) => e.id),
-    ...uniqueDirect.map((r) => r.memory.id),
-    ...uniqueLinked.map((r) => r.memory.id),
-    ...crossProjectDirect.map((r) => r.memory.id),
-    ...crossProjectLinked.map((r) => r.memory.id),
+    ...shownMemories.filter((m) => !m.state).map((m) => m.id),
   ];
   await touchDisplayed(allShownIds);
 
@@ -1064,7 +1070,7 @@ function renderCompact(parts: ContextParts, budgetBytes: number): string {
   for (const { header, items } of buckets) {
     const lines: string[] = [];
     for (const r of items) {
-      const line = `- ${originMark(r.memory)}${clip(shownContent(r.memory), COMPACT_RELEVANT_CHARS)}`;
+      const line = `- ${originMark(r.memory)}${stateMark(r.memory)}${clip(shownContent(r.memory), COMPACT_RELEVANT_CHARS)}`;
       const headerCost = lines.length ? 0 : Buffer.byteLength(`${header}\n`) + separator;
       const cost = Buffer.byteLength(line) + (lines.length ? 1 : 0) + headerCost;
       if (used + cost > budgetBytes) break;

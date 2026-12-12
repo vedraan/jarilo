@@ -9,7 +9,7 @@
 
 import { v4 as uuid } from 'uuid';
 import type { Memory, MemoryTier, MemorySearchResult, SearchFilters, Episode, MemoryKind, MemoryOrigin, SessionSentiment } from '../types/memory.js';
-import { EMBEDDING_DIM, MAX_ACTIVE_MEMORIES, MEMORY_CAP_WARNING_THRESHOLD, PATTERN_TAGS, PAYLOAD_INDEXES, isPatternTagged } from '../types/memory.js';
+import { EMBEDDING_DIM, MAX_ACTIVE_MEMORIES, MEMORY_CAP_WARNING_THRESHOLD, PATTERN_TAGS, PAYLOAD_INDEXES, isGoalTagged, isPatternTagged } from '../types/memory.js';
 import { embed, EMBED_VERSION } from './embeddings.js';
 import { calculateImportance, shouldPrune, shouldPromote, nextTier } from './decay.js';
 import { cacheMemory, recacheMemory, storeLink, getEmbedVersion, setEmbedVersion } from '../cache/redis.js';
@@ -59,6 +59,7 @@ function pointToMemory(point: { id: string | number; payload?: Record<string, un
     publishedBy: (p.publishedBy as string | null) ?? undefined,
     publishedFrom: (p.publishedFrom as string | null) ?? undefined,
     project: typeof p.project === 'string' ? p.project : undefined,
+    ...(p.state === true ? { state: true } : {}),
   };
 }
 
@@ -328,6 +329,8 @@ export async function storeMemory(input: {
   extraPayload?: Record<string, unknown>;
   /** Keep the content out of the log line. Patterns are personal data. */
   redactLog?: boolean;
+  /** About how things stand right now. See Memory.state. */
+  state?: boolean;
 }): Promise<Memory> {
   const now = new Date().toISOString();
 
@@ -372,6 +375,13 @@ export async function storeMemory(input: {
     input = { ...input, tier: 'mid' };
   }
 
+  // How things stand right now is short-tier whatever the caller asked for, so
+  // that it fades in days. Outside content is never state, and neither is a
+  // goal or a pattern, which have lifecycles of their own.
+  const state = input.state === true && input.origin !== 'external'
+    && !isGoalTagged(input.tags) && !isPatternTagged(input.tags);
+  if (state) input = { ...input, tier: 'short' };
+
   const embedding = input.embedding ?? await embed(input.content, 'document');
 
   const memory: Memory = {
@@ -397,6 +407,7 @@ export async function storeMemory(input: {
     snippet: input.snippet?.slice(0, 500),
     progressAt: input.progressAt,
     origin: input.origin,
+    ...(state ? { state } : {}),
   };
 
   await db.upsert({
@@ -423,6 +434,8 @@ export async function storeMemory(input: {
           invalidatedAt: memory.invalidatedAt ?? null,
           progressAt: memory.progressAt ?? null,
           origin: memory.origin ?? null,
+          // Present only on a state fact.
+          ...(memory.state ? { state: true } : {}),
           ...(input.extraPayload ?? {}),
         },
       },
@@ -1085,7 +1098,9 @@ export async function promoteMemories(sessionId: string): Promise<number> {
 
       // Outside content can earn its way from short to mid by being used. It
       // never earns long: being retrieved often is not the same as being true.
-      if (shouldPromote(mem) && !(mem.origin === 'external' && nextTier(mem.tier) === 'long')) {
+      // A state fact is never promoted by either path: however often it was
+      // asked about or however important, it stops being true by itself.
+      if (!mem.state && shouldPromote(mem) && !(mem.origin === 'external' && nextTier(mem.tier) === 'long')) {
         const newTier = nextTier(mem.tier);
         await db.setPayload({
           points: [mem.id],
