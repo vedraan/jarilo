@@ -60,10 +60,11 @@ async function startGateway(kit: TestKit, home: string, extra: Record<string, st
   const log = join(home, 'jarilo.log');
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...kit.gatewayEnv(),
     JARILO_HOME: home,
     JARILO_LOG: log,
     JARILO_LOG_LEVEL: 'debug',
-    JARILO_LOG_SOURCE: 'gateway-follow-ups-test',
+    JARILO_LOG_SOURCE: `${kit.LOG_TAG}.gateway-follow-ups-test`,
     JARILO_GATEWAY_HOST: '127.0.0.1',
     JARILO_GATEWAY_PORT: String(port),
     JARILO_GATEWAY_TOKEN: token,
@@ -379,7 +380,7 @@ async function testCaptureRetry(kit: TestKit, dir: string, tmp: string): Promise
     const began = Date.now();
     const run = await new Promise<{ status: number | null; stderr: string }>((resolve) => {
       const child = spawn(process.execPath, [CAPTURE], {
-        env: { ...process.env, HOME: home, TMPDIR: tmp, JARILO_PROJECT: '', JARILO_PIPELINE: '' },
+        env: { ...process.env, ...kit.hookEnv(), HOME: home, TMPDIR: tmp, JARILO_PROJECT: '', JARILO_PIPELINE: '' },
         stdio: ['pipe', 'ignore', 'pipe'],
       });
       let stderr = '';

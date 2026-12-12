@@ -21,12 +21,13 @@ let SIGNAL_PREFIX: TestKit['SIGNAL_PREFIX'];
 let startStubGateway: TestKit['startStubGateway'];
 let makeGatewayHome: TestKit['makeGatewayHome'];
 let INJECT_HOOK: TestKit['INJECT_HOOK'];
+let hookEnv: TestKit['hookEnv'];
 
 export default async function (kit: TestKit): Promise<void> {
   ({
     fixtureDir, assert, CORPUS, inBatches, runDetect, signalledName, CAPTURE_HOOK_SH,
     makeStubDist, runInjectHook, FRAMING_OK_PREFIX, SIGNAL_PREFIX, startStubGateway,
-    makeGatewayHome, INJECT_HOOK,
+    makeGatewayHome, INJECT_HOOK, hookEnv,
   } = kit);
 
   await testTier1Detection();
@@ -161,7 +162,7 @@ async function testTier1Detection() {
   // A new half: the capture hook releases .fired with the marker.
   spawnSync('bash', [CAPTURE_HOOK_SH], {
     input: JSON.stringify({ session_id: sid }), encoding: 'utf8', timeout: 20_000,
-    env: { ...process.env, TMPDIR: tmp, JARILO_HOME: home, JARILO_EXTRACTOR: '/nonexistent' },
+    env: { ...process.env, ...hookEnv(), TMPDIR: tmp, JARILO_HOME: home, JARILO_EXTRACTOR: '/nonexistent' },
   });
   assert(!existsSync(firedPath), 'PreCompact/SessionEnd releases .fired');
   const nextHalf = await runDetect('local', 'one more tweak', { tmp, snapshot: CORPUS.patterns, sessionId: sid, env });
@@ -297,7 +298,7 @@ async function testTier1Detection() {
       const started = process.hrtime.bigint();
       spawnSync('node', [INJECT_HOOK, '--mode', 'local'], {
         input: JSON.stringify({ session_id: id, prompt: longPrompt, cwd: '/w' }),
-        env: { ...process.env, TMPDIR: tmp, JARILO_HOME: home },
+        env: { ...process.env, ...hookEnv(), TMPDIR: tmp, JARILO_HOME: home },
       });
       timing[kind].push(Number(process.hrtime.bigint() - started) / 1e6);
     }

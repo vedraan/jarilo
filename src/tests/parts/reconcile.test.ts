@@ -122,6 +122,7 @@ process.stdout.write(JSON.parse(readFileSync(${JSON.stringify(planFile)}, 'utf8'
 `);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      ...kit.childEnv(),
       JARILO_HOME: home,
       JARILO_LOG: log,
       JARILO_LOG_LEVEL: 'debug',

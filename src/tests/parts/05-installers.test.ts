@@ -15,9 +15,10 @@ let MERGE_SCRIPT: TestKit['MERGE_SCRIPT'];
 let HOST_INSTALLER: TestKit['HOST_INSTALLER'];
 let DIRECTIVE: TestKit['DIRECTIVE'];
 let fixtureDir: TestKit['fixtureDir'];
+let childEnv: TestKit['childEnv'];
 
 export default async function (kit: TestKit): Promise<void> {
-  ({ INSTALLER, assert, MERGE_SCRIPT, HOST_INSTALLER, DIRECTIVE, fixtureDir } = kit);
+  ({ INSTALLER, assert, MERGE_SCRIPT, HOST_INSTALLER, DIRECTIVE, fixtureDir, childEnv } = kit);
 
   testInstallerMerge();
   testHostInstaller();
@@ -62,7 +63,7 @@ function testInstallerMerge() {
       encoding: 'utf8',
       timeout: 20_000,
       env: {
-        ...process.env,
+        ...process.env, ...childEnv(),
         JARILO_CLAUDE_DIR: dir,
         JARILO_CAPTURE_COMMAND: commands.capture,
         JARILO_INJECT_COMMAND: commands.inject,
@@ -240,7 +241,7 @@ function testHostInstaller() {
       encoding: 'utf8',
       timeout: 30_000,
       env: {
-        ...process.env,
+        ...process.env, ...childEnv(),
         HOME: home,
         CLAUDE_CONFIG_DIR: join(dir, 'claude'),
         JARILO_HOME: join(dir, 'jarilo-home'),
@@ -334,7 +335,7 @@ function testHostInstaller() {
     const bare = spawnSync('node', [MERGE_SCRIPT], {
       encoding: 'utf8',
       timeout: 20_000,
-      env: { ...process.env, JARILO_CLAUDE_DIR: noCommands, JARILO_CAPTURE_COMMAND: '', JARILO_INJECT_COMMAND: '' },
+      env: { ...process.env, ...childEnv(), JARILO_CLAUDE_DIR: noCommands, JARILO_CAPTURE_COMMAND: '', JARILO_INJECT_COMMAND: '' },
     });
     assert(bare.status === 1 && !existsSync(join(noCommands, 'settings.json')),
       'the merge refuses to run without both commands rather than writing an entry with none');

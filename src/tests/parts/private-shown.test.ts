@@ -389,7 +389,7 @@ export default async function (kit: TestKit): Promise<void> {
 
     // ── what was stored under another spelling before ──
     const list = () => spawnSync('node', [SCOPE_CLI, 'list', 'example-private', '--owner', OWNER], {
-      encoding: 'utf8', timeout: 60_000, env: { ...process.env, JARILO_PRIVATE_PROJECTS: 'example-private' },
+      encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...kit.childEnv(), JARILO_PRIVATE_PROJECTS: 'example-private' },
     });
     const clean = list();
     await mk('The avocet weather station reports hourly.', ['project:Example-Private']);

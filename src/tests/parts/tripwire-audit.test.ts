@@ -91,7 +91,7 @@ export default async function (kit: TestKit): Promise<void> {
       writeFileSync(marker(id), '');
       writeFileSync(`${marker(id)}.patterns`, JSON.stringify(snapshot));
     }
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    const env: NodeJS.ProcessEnv = { ...process.env, ...kit.hookEnv() };
     for (const name of ['JARILO_PATTERN_SEMANTIC', 'JARILO_PATTERN_THRESHOLD', 'JARILO_PATTERN_NAG', 'JARILO_COMPACT_BUDGET']) {
       delete env[name];
     }
@@ -227,7 +227,7 @@ export default async function (kit: TestKit): Promise<void> {
 
   // ── patterns:report ────────────────────────────────────────────────
   const report = (home: string, args: string[] = []) => spawnSync('node', [REPORT, ...args], {
-    encoding: 'utf8', timeout: 30_000, env: { ...process.env, JARILO_HOME: home },
+    encoding: 'utf8', timeout: 30_000, env: { ...process.env, ...kit.childEnv(), JARILO_HOME: home },
   });
 
   const reportHome = makeHome();

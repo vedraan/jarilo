@@ -277,7 +277,7 @@ export default async function (kit: TestKit): Promise<void> {
       cwd: `/tmp/stf/${PROJECT}`, project: PROJECT, enqueuedAt: new Date().toISOString(), owner: OWNER,
     }));
     spawnSync('npx', ['tsx', 'src/pipeline/extract.ts', '--session', 'stf-run'], {
-      env: { ...process.env, JARILO_EXTRACT_CMD: `${process.execPath} ${fake}`, JARILO_LOG_LEVEL: 'error' },
+      env: { ...process.env, ...kit.childEnv(), JARILO_EXTRACT_CMD: `${process.execPath} ${fake}`, JARILO_LOG_LEVEL: 'error' },
       encoding: 'utf8', timeout: 60_000,
     });
     const line = lineWith(readFileSync(join(home, 'pipeline.log'), 'utf8'), 'session=stf-run');

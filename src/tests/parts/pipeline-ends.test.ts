@@ -83,9 +83,10 @@ export default async function (kit: TestKit): Promise<void> {
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...kit.childEnv(),
     JARILO_HOME: home,
     JARILO_LOG: join(home, 'jarilo.log'),
-    JARILO_LOG_SOURCE: 'pipeline-ends-test',
+    JARILO_LOG_SOURCE: `${kit.LOG_TAG}.pipeline-ends-test`,
     JARILO_EXTRACT_CMD: stub,
     JARILO_BACKUP: '0',
     TMPDIR: tmp,

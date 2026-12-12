@@ -15,9 +15,11 @@ let TEST_COLLECTION: TestKit['TEST_COLLECTION'];
 let callTool: TestKit['callTool'];
 let assert: TestKit['assert'];
 let writeFixture: TestKit['writeFixture'];
+let childEnv: TestKit['childEnv'];
+let LOG_TAG: TestKit['LOG_TAG'];
 
 export default async function (kit: TestKit): Promise<void> {
-  ({ qdrant, TEST_COLLECTION, callTool, assert, writeFixture } = kit);
+  ({ qdrant, TEST_COLLECTION, callTool, assert, writeFixture, childEnv, LOG_TAG } = kit);
 
   await testOwnershipLooseEnds();
   await testGoalDoor();
@@ -50,7 +52,7 @@ async function testOwnershipLooseEnds() {
   const savedIdOf = (text: string) => /^Memory saved: ([0-9a-f-]{36})/.exec(text)?.[1] ?? '';
   const home = mkdtempSync(join(tmpdir(), 'jarilo-loose-'));
   const users = (args: string[]) =>
-    spawnSync('node', ['dist/ops/users.js', ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, JARILO_HOME: home } });
+    spawnSync('node', ['dist/ops/users.js', ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...childEnv(), JARILO_HOME: home } });
 
   try {
     // ── supersedes: only the caller's own is replaced, and only it is linked ──
@@ -216,8 +218,9 @@ async function testPipelineOwners() {
     encoding: 'utf8',
     timeout: 120_000,
     env: {
-      ...process.env, JARILO_HOME: home, JARILO_EXTRACT_CMD: fakeModel,
-      JARILO_REQUIRE_OWNER_CONTEXT: '1', JARILO_LOG_SOURCE: 'pipeowners-test',
+      ...process.env,
+      ...childEnv(), JARILO_HOME: home, JARILO_EXTRACT_CMD: fakeModel,
+      JARILO_REQUIRE_OWNER_CONTEXT: '1', JARILO_LOG_SOURCE: `${LOG_TAG}.pipeowners-test`,
     },
   });
   const runLog = (): string => {
@@ -343,7 +346,7 @@ async function testIdentities() {
 
     // ── the command ──
     rmSync(file, { force: true });
-    const env = { ...process.env, JARILO_HOME: home };
+    const env = { ...process.env, ...childEnv(), JARILO_HOME: home };
     const added = spawnSync('node', ['dist/ops/users.js', 'add', 'dana', '--admin'], { encoding: 'utf8', env });
     const issued = /jrl_[0-9a-f]{48}/.exec(added.stdout)?.[0] ?? '';
     assert(added.status === 0 && !!issued && identity.authenticate(issued, home)?.owner === 'dana' && identity.authenticate(issued, home)?.admin === true,
@@ -370,7 +373,7 @@ async function testSharedHost() {
   const shared = mkdtempSync(join(tmpdir(), 'jarilo-shared-'));
   const single = mkdtempSync(join(tmpdir(), 'jarilo-single-'));
   const run = (script: string, args: string[], env: Record<string, string> = {}) =>
-    spawnSync('node', [script, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env } });
+    spawnSync('node', [script, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...childEnv(), ...env } });
   const ownerOf = async (id: string) =>
     ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.owner;
   const usersOn = (home: string) => identity.loadUsers(home).map((u) => u.id).join(',');
@@ -394,10 +397,10 @@ async function testSharedHost() {
         },
       }],
     });
-    const strictSweep = run('dist/pipeline/extract.js', ['--sweep'], { JARILO_HOME: shared, JARILO_LOG_SOURCE: 'sharedhost-test' });
+    const strictSweep = run('dist/pipeline/extract.js', ['--sweep'], { JARILO_HOME: shared, JARILO_LOG_SOURCE: `${LOG_TAG}.sharedhost` });
     assert(strictSweep.status === 0 && (await ownerOf(unownedId)) === undefined,
       `with users on record, a sweep with no gateway above it is strict by itself: a record with no owner is not handed to the operator (exit ${strictSweep.status})`);
-    const plainSweep = run('dist/pipeline/extract.js', ['--sweep'], { JARILO_HOME: single, JARILO_LOG_SOURCE: 'sharedhost-test' });
+    const plainSweep = run('dist/pipeline/extract.js', ['--sweep'], { JARILO_HOME: single, JARILO_LOG_SOURCE: `${LOG_TAG}.sharedhost` });
     assert(plainSweep.status === 0 && (await ownerOf(unownedId)) === configuredOwner(),
       `and with none it is what it was: the same record becomes the operator's (exit ${plainSweep.status}, owner ${String(await ownerOf(unownedId))})`);
 

@@ -48,11 +48,14 @@ const read = (path: string): string => {
   try { return readFileSync(path, 'utf8'); } catch { return ''; }
 };
 
+/** kit.hookEnv(), for the helper below; set when the part runs. */
+let hookDefaults: Record<string, string> = {};
+
 /** Run one hook file as Claude Code does. Asynchronous: the stub gateway is in this process. */
 function runHook(file: string, args: string[], payload: unknown, env: Record<string, string>): Promise<number | null> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [file, ...args], {
-      env: { ...process.env, ...env }, stdio: ['pipe', 'ignore', 'ignore'],
+      env: { ...process.env, ...hookDefaults, ...env }, stdio: ['pipe', 'ignore', 'ignore'],
     });
     const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
     child.on('close', (status) => { clearTimeout(timer); resolve(status); });
@@ -96,7 +99,7 @@ function testWrites(kit: TestKit, dir: string): void {
       encoding: 'utf8',
       timeout: 20_000,
       env: {
-        ...process.env,
+        ...process.env, ...kit.childEnv(),
         JARILO_CLAUDE_DIR: claudeDir,
         JARILO_CAPTURE_COMMAND: 'node jarilo-capture.mjs',
         JARILO_INJECT_COMMAND: 'node jarilo-inject.mjs --mode gateway',
@@ -245,7 +248,7 @@ async function testHookVersions(kit: TestKit, dir: string): Promise<void> {
     encoding: 'utf8',
     timeout: 60_000,
     env: {
-      ...process.env,
+      ...process.env, ...kit.childEnv(),
       PATH: `${bin}:${process.env.PATH}`,
       HOME: join(base, 'host-home'),
       CLAUDE_CONFIG_DIR: join(base, 'host-claude'),
@@ -315,9 +318,10 @@ async function testGateway(kit: TestKit, dir: string): Promise<void> {
 
   const gatewayEnv: NodeJS.ProcessEnv = {
     ...process.env,
+    ...kit.gatewayEnv(),
     JARILO_HOME: gatewayHome,
     JARILO_LOG: join(base, 'gateway.log'),
-    JARILO_LOG_SOURCE: 'installers-test',
+    JARILO_LOG_SOURCE: `${kit.LOG_TAG}.installers-test`,
     JARILO_GATEWAY: '1',
     JARILO_GATEWAY_HOST: '127.0.0.1',
     JARILO_GATEWAY_PORT: String(port),
@@ -735,7 +739,7 @@ async function testMarker(kit: TestKit, dir: string): Promise<void> {
       encoding: 'utf8',
       timeout: 30_000,
       env: {
-        ...process.env, HOME: client, CLAUDE_CONFIG_DIR: join(client, '.claude'), JARILO_HOME: join(client, '.jarilo'),
+        ...process.env, ...kit.childEnv(), HOME: client, CLAUDE_CONFIG_DIR: join(client, '.claude'), JARILO_HOME: join(client, '.jarilo'),
         JARILO_OPERATOR_NAME: '',
       },
     });
@@ -763,6 +767,7 @@ export default async function (kit: TestKit): Promise<void> {
 
   const dir = join(kit.fixtureDir, 'installers');
   mkdirSync(dir, { recursive: true });
+  hookDefaults = kit.hookEnv();
   testWrites(kit, dir);
   await testHookVersions(kit, dir);
   await testGateway(kit, dir);

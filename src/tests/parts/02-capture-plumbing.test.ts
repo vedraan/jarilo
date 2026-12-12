@@ -23,9 +23,14 @@ let writeFixture: TestKit['writeFixture'];
 let qdrant: TestKit['qdrant'];
 let TEST_COLLECTION: TestKit['TEST_COLLECTION'];
 let suiteUrl: TestKit['suiteUrl'];
+let hookEnv: TestKit['hookEnv'];
+let childEnv: TestKit['childEnv'];
 
 export default async function (kit: TestKit): Promise<void> {
-  ({ CAPTURE_HOOK_SH, fixtureDir, assert, writeFixture, qdrant, TEST_COLLECTION, suiteUrl } = kit);
+  ({
+    CAPTURE_HOOK_SH, fixtureDir, assert, writeFixture, qdrant, TEST_COLLECTION, suiteUrl,
+    hookEnv, childEnv,
+  } = kit);
 
   testCaptureHookNoTranscript();
   testResolveProject();
@@ -52,7 +57,7 @@ function testCaptureHookNoTranscript() {
     }),
     encoding: 'utf8',
     timeout: 20_000,
-    env: { ...process.env, JARILO_EXTRACTOR: '/nonexistent/extract.js' },
+    env: { ...process.env, ...hookEnv(), JARILO_EXTRACTOR: '/nonexistent/extract.js' },
   });
   assert(run.status === 0, `the hook exits 0 (got ${run.status})`);
   assert(!existsSync(join(home, 'queue', 'notranscript-0001.json')),
@@ -108,7 +113,7 @@ function testResolveProject() {
     // Those are lazy today so it exits on its own; the day one of them opens a
     // connection at module load, this must fail rather than hang the suite.
     timeout: 60_000,
-    env: { ...process.env, JARILO_GATEWAY: '1', JARILO_LOG_SOURCE: 'test' },
+    env: { ...process.env, ...childEnv(), JARILO_GATEWAY: '1' },
   });
 
   if (run.status !== 0) {
@@ -161,6 +166,7 @@ function testExtractTimeout() {
   const run = spawnSync('npx', ['tsx', 'src/pipeline/extract.ts', '--session', sessionId], {
     env: {
       ...process.env,
+      ...childEnv(),
       JARILO_EXTRACT_CMD: 'sleep 30',
       JARILO_EXTRACT_TIMEOUT_MS: '800',
       JARILO_LOG_LEVEL: 'error',
@@ -218,6 +224,7 @@ function testHeadlessCwd() {
   const run = spawnSync('npx', ['tsx', 'src/pipeline/extract.ts', '--session', sessionId], {
     env: {
       ...process.env,
+      ...childEnv(),
       JARILO_EXTRACT_CMD: fake,
       JARILO_CWD_PROBE: probe,
       // What an extractor started by the gateway inherits.
@@ -389,7 +396,7 @@ function testStatePruning() {
 
   // --sweep with an empty queue does nothing but housekeeping.
   const run = spawnSync('npx', ['tsx', 'src/pipeline/extract.ts', '--sweep'], {
-    env: { ...process.env, JARILO_LOG_LEVEL: 'error' },
+    env: { ...process.env, ...childEnv(), JARILO_LOG_LEVEL: 'error' },
     encoding: 'utf8',
     timeout: 60_000,
   });

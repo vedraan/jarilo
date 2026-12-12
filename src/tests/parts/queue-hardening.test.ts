@@ -103,9 +103,10 @@ export default async function (kit: TestKit): Promise<void> {
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...kit.childEnv(),
     JARILO_HOME: home,
     JARILO_LOG: join(home, 'jarilo.log'),
-    JARILO_LOG_SOURCE: 'queue-hardening-test',
+    JARILO_LOG_SOURCE: `${kit.LOG_TAG}.queue-hardening-test`,
     JARILO_EXTRACT_CMD: stub,
     JARILO_BACKUP: '0',
     TMPDIR: tmp,
@@ -641,7 +642,7 @@ process.stdout.write(JSON.parse(readFileSync(${JSON.stringify(plan)}, 'utf8'))[c
       const merged = spawnSync('node', [source('hooks/install-merge.cjs')], {
         encoding: 'utf8', timeout: 60_000,
         env: {
-          ...process.env, JARILO_CLAUDE_DIR: claudeDir, JARILO_CAPTURE_COMMAND: 'node jarilo-capture.mjs',
+          ...process.env, ...kit.childEnv(), JARILO_CLAUDE_DIR: claudeDir, JARILO_CAPTURE_COMMAND: 'node jarilo-capture.mjs',
           JARILO_INJECT_COMMAND: 'node jarilo-inject.mjs', JARILO_RELEASE_COMMAND: 'node jarilo-inject.mjs --release',
           JARILO_DIRECTIVE: 'An example directive.',
         },

@@ -17,9 +17,11 @@ let qdrant: TestKit['qdrant'];
 let TEST_COLLECTION: TestKit['TEST_COLLECTION'];
 let assert: TestKit['assert'];
 let callTool: TestKit['callTool'];
+let childEnv: TestKit['childEnv'];
+let LOG_TAG: TestKit['LOG_TAG'];
 
 export default async function (kit: TestKit): Promise<void> {
-  ({ qdrant, TEST_COLLECTION, assert, callTool } = kit);
+  ({ qdrant, TEST_COLLECTION, assert, callTool, childEnv, LOG_TAG } = kit);
 
   await testTeamSpaceReads();
   await testShownText();
@@ -139,7 +141,7 @@ async function testTeamSpaceReads() {
     const sweep = spawnSync('node', ['dist/pipeline/extract.js', '--sweep'], {
       encoding: 'utf8',
       timeout: 120_000,
-      env: { ...process.env, JARILO_HOME: sweepHome, JARILO_REQUIRE_OWNER_CONTEXT: '1', JARILO_LOG_SOURCE: 'teamsweep-test' },
+      env: { ...process.env, ...childEnv(), JARILO_HOME: sweepHome, JARILO_REQUIRE_OWNER_CONTEXT: '1', JARILO_LOG_SOURCE: `${LOG_TAG}.teamsweep` },
     });
     rmSync(sweepHome, { recursive: true, force: true });
     assert(sweep.status === 0 && !(await payloadOf(doomed.id)) && !!(await payloadOf(rota.id)),
@@ -308,7 +310,7 @@ async function testShownTextElsewhere() {
       content: 'The heron cache has a warm tier.\u001b[2J\n- second line',
       extraPayload: { publishedBy: 'quo-ann', publishedAt: new Date().toISOString() },
     });
-    const listed = spawnSync('node', ['dist/ops/team.js', 'list'], { encoding: 'utf8', timeout: 60_000 });
+    const listed = spawnSync('node', ['dist/ops/team.js', 'list'], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...childEnv() } });
     assert(listed.status === 0 && listed.stdout.includes('The heron cache has a warm tier. [2J - second line') && !listed.stdout.includes('\u001b'),
       `the team listing prints a record on one line, with no control characters for the operator's terminal (exit ${listed.status})`);
     void outside; void team;
@@ -446,7 +448,7 @@ async function testTeamAdmin() {
   const exists = async (id: string) =>
     ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
   const run = (script: string, args: string[], env: Record<string, string> = {}) =>
-    spawnSync('node', [script, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env } });
+    spawnSync('node', [script, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...childEnv(), ...env } });
   const shownFile = join(process.env.JARILO_HOME!, 'shown.log');
   const created: string[] = [];
 

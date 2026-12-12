@@ -17,9 +17,10 @@ let qdrant: TestKit['qdrant'];
 let TEST_COLLECTION: TestKit['TEST_COLLECTION'];
 let writeFixture: TestKit['writeFixture'];
 let callTool: TestKit['callTool'];
+let childEnv: TestKit['childEnv'];
 
 export default async function (kit: TestKit): Promise<void> {
-  ({ assert, qdrant, TEST_COLLECTION, writeFixture, callTool } = kit);
+  ({ assert, qdrant, TEST_COLLECTION, writeFixture, callTool, childEnv } = kit);
 
   await testPrivateProjects();
   await testPrivateProjectWrites();
@@ -351,7 +352,7 @@ async function testPrivateProjectOperator() {
   const tagsOf = async (id: string) =>
     (((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.tags as string[] | undefined) ?? [];
   const run = (args: string[]) => spawnSync('node', ['dist/ops/scope.js', ...args], {
-    encoding: 'utf8', timeout: 60_000, env: { ...process.env, JARILO_PRIVATE_PROJECTS: 'example-private' },
+    encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...childEnv(), JARILO_PRIVATE_PROJECTS: 'example-private' },
   });
   const errorOf = async (fn: () => Promise<unknown>): Promise<string> => {
     try { await fn(); return ''; } catch (err) { return err instanceof Error ? err.message : String(err); }

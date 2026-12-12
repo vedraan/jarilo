@@ -27,13 +27,14 @@ let FRAMING_OK_PREFIX: TestKit['FRAMING_OK_PREFIX'];
 let CAPTURE_HOOK_SH: TestKit['CAPTURE_HOOK_SH'];
 let SANDBOX_HOOK: TestKit['SANDBOX_HOOK'];
 let makeStubDist: TestKit['makeStubDist'];
+let hookEnv: TestKit['hookEnv'];
 
 export default async function (kit: TestKit): Promise<void> {
   ({
     deleteAllPatterns, callTool, EXAMPLE_PATTERN, assert, patternPoints, qdrant,
     TEST_COLLECTION, PATTERN_SECRET, fixtureDir, runInjectHook, startStubGateway,
     callToolParts, makeGatewayHome, FRAMING_OK_PREFIX, CAPTURE_HOOK_SH, SANDBOX_HOOK,
-    makeStubDist,
+    makeStubDist, hookEnv,
   } = kit);
 
   await testPatternLifecycle();
@@ -281,7 +282,7 @@ async function testPatternsSnapshot() {
 
   // ── released by both capture hooks, with the marker ──
   const captureEnv = {
-    ...process.env, TMPDIR: tmp, JARILO_HOME: join(fixtureDir, 'snapshot-home'), JARILO_EXTRACTOR: '/nonexistent/extract.js',
+    ...process.env, ...hookEnv(), TMPDIR: tmp, JARILO_HOME: join(fixtureDir, 'snapshot-home'), JARILO_EXTRACTOR: '/nonexistent/extract.js',
   };
   for (const [label, cmd, args, id] of [
     ['capture-session.sh', 'bash', [CAPTURE_HOOK_SH], 'snap-local-0001'],

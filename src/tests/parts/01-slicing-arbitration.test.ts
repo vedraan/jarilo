@@ -28,11 +28,12 @@ let qdrant: TestKit['qdrant'];
 let TEST_COLLECTION: TestKit['TEST_COLLECTION'];
 let PROJECT_PATH_CASES: TestKit['PROJECT_PATH_CASES'];
 let CAPTURE_HOOK_SH: TestKit['CAPTURE_HOOK_SH'];
+let hookEnv: TestKit['hookEnv'];
 
 export default async function (kit: TestKit): Promise<void> {
   ({
     writeFixture, assert, fixtureDir, qdrant, TEST_COLLECTION, PROJECT_PATH_CASES,
-    CAPTURE_HOOK_SH,
+    CAPTURE_HOOK_SH, hookEnv,
   } = kit);
 
   testTranscriptSlicing();
@@ -766,7 +767,7 @@ function testHookProjectParity() {
     // this test is about the project name, not about spawning anything.
     execFileSync('bash', [hook], {
       input: payload,
-      env: { ...process.env, JARILO_EXTRACTOR: '/nonexistent/extract.js' },
+      env: { ...process.env, ...hookEnv(), JARILO_EXTRACTOR: '/nonexistent/extract.js' },
     });
 
     const entry = JSON.parse(readFileSync(join(queueDir, `${sessionId}.json`), 'utf8')) as { project: string };
@@ -794,7 +795,7 @@ async function testCaptureHookCwd() {
   execFileSync('bash', [CAPTURE_HOOK_SH], {
     cwd: doomed,
     input: JSON.stringify({ session_id: 'hookcwd-0001', transcript_path: join(fixtureDir, 'transcript.jsonl'), cwd: doomed }),
-    env: { ...process.env, JARILO_EXTRACTOR: fakeExtractor, JARILO_CWD_PROBE: probe },
+    env: { ...process.env, ...hookEnv(), JARILO_EXTRACTOR: fakeExtractor, JARILO_CWD_PROBE: probe },
   });
   rmSync(doomed, { recursive: true, force: true });
 

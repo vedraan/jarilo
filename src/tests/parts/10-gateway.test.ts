@@ -20,11 +20,14 @@ let writeFixture: TestKit['writeFixture'];
 let SANDBOX_HOOK: TestKit['SANDBOX_HOOK'];
 let qdrant: TestKit['qdrant'];
 let TEST_COLLECTION: TestKit['TEST_COLLECTION'];
+let gatewayEnv: TestKit['gatewayEnv'];
+let hookEnv: TestKit['hookEnv'];
+let LOG_TAG: TestKit['LOG_TAG'];
 
 export default async function (kit: TestKit): Promise<void> {
   ({
     fixtureDir, assert, makeGatewayHome, runInjectHook, writeFixture, SANDBOX_HOOK, qdrant,
-    TEST_COLLECTION,
+    TEST_COLLECTION, gatewayEnv, hookEnv, LOG_TAG,
   } = kit);
 
   await testRealGateway();
@@ -70,13 +73,14 @@ async function testRealGateway() {
   const gateway = spawn('node', [new URL('../../../dist/mcp/http-server.js', import.meta.url).pathname], {
     env: {
       ...process.env,
+      ...gatewayEnv(),
       JARILO_HOME: gatewayHome,
       JARILO_GATEWAY: '1',
       JARILO_GATEWAY_HOST: '127.0.0.1',
       JARILO_GATEWAY_PORT: String(port),
       JARILO_GATEWAY_TOKEN: token,
       JARILO_EXTRACT_CMD: fakeModel,
-      JARILO_LOG_SOURCE: 'gateway-test',
+      JARILO_LOG_SOURCE: `${LOG_TAG}.gateway`,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -145,7 +149,7 @@ async function testRealGateway() {
       }),
       encoding: 'utf8',
       timeout: 20_000,
-      env: { ...process.env, HOME: containerHome, JARILO_PROJECT: 'gwproj', TMPDIR: tmp },
+      env: { ...process.env, ...hookEnv(), HOME: containerHome, JARILO_PROJECT: 'gwproj', TMPDIR: tmp },
     });
     assert(capture.status === 0 && /ingest session=gwreal-capture-01 project=gwproj/.test(gatewayLog()),
       `the container capture hook uploaded the transcript and the gateway recorded it (stderr: ${JSON.stringify(capture.stderr.slice(-160))})`);
@@ -222,13 +226,14 @@ async function testGatewayIdentities() {
   const gateway = spawn('node', [new URL('../../../dist/mcp/http-server.js', import.meta.url).pathname], {
     env: {
       ...process.env,
+      ...gatewayEnv(),
       JARILO_HOME: gatewayHome,
       JARILO_GATEWAY: '1',
       JARILO_GATEWAY_HOST: '127.0.0.1',
       JARILO_GATEWAY_PORT: String(port),
       JARILO_GATEWAY_TOKEN: operatorToken,
       JARILO_EXTRACT_CMD: fakeModel,
-      JARILO_LOG_SOURCE: 'gateway-id-test',
+      JARILO_LOG_SOURCE: `${LOG_TAG}.gateway-id`,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -288,7 +293,7 @@ async function testGatewayIdentities() {
     input: JSON.stringify({ session_id: sessionId, transcript_path: transcript, cwd: '/workspace/gwteam', hook_event_name: 'SessionEnd' }),
     encoding: 'utf8',
     timeout: 20_000,
-    env: { ...process.env, HOME: home, JARILO_PROJECT: 'gwteam', TMPDIR: tmp },
+    env: { ...process.env, ...hookEnv(), HOME: home, JARILO_PROJECT: 'gwteam', TMPDIR: tmp },
   });
   const records = async () => (await qdrant.scroll(TEST_COLLECTION, {
     filter: { must: [{ key: 'tags', match: { value: 'project:gwteam' } }] }, with_payload: true, limit: 50,
@@ -422,6 +427,7 @@ async function testGatewayRobustness() {
   const gateway = spawn('node', [new URL('../../../dist/mcp/http-server.js', import.meta.url).pathname], {
     env: {
       ...process.env,
+      ...gatewayEnv(),
       JARILO_HOME: gatewayHome,
       JARILO_LOG: gatewayLogFile,
       JARILO_GATEWAY: '1',
@@ -431,7 +437,7 @@ async function testGatewayRobustness() {
       JARILO_INGEST_LIMIT: '2',
       // The uploads below are two lines long: the extractor skips them as trivial.
       JARILO_EXTRACT_CMD: '/bin/false',
-      JARILO_LOG_SOURCE: 'gateway-safe-test',
+      JARILO_LOG_SOURCE: `${LOG_TAG}.gateway-safe`,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   });

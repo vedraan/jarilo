@@ -157,7 +157,7 @@ export default async function (kit: TestKit): Promise<void> {
       wideDirs(home, ['queue', 'state']);
       const run = spawnSync(process.execPath, [EXTRACT, '--sweep'], {
         encoding: 'utf8', timeout: 60_000,
-        env: { ...process.env, JARILO_HOME: home, TMPDIR: tmp, JARILO_EXTRACT_CMD: 'false' },
+        env: { ...process.env, ...kit.childEnv(), JARILO_HOME: home, TMPDIR: tmp, JARILO_EXTRACT_CMD: 'false' },
       });
       assert(run.status === 0 && mode(join(home, 'queue')) === '700' && mode(join(home, 'state')) === '700',
         `the extractor's start-up tightens queue/ and state/ (exit ${run.status}, ${mode(join(home, 'queue'))} ${mode(join(home, 'state'))})`);
@@ -184,9 +184,10 @@ export default async function (kit: TestKit): Promise<void> {
       const child = spawn(process.execPath, [SERVER], {
         env: {
           ...process.env,
+          ...kit.gatewayEnv(),
           JARILO_HOME: home,
           JARILO_LOG: join(base, 'gateway.log'),
-          JARILO_LOG_SOURCE: 'ops-ends-test',
+          JARILO_LOG_SOURCE: `${kit.LOG_TAG}.ops-ends-test`,
           JARILO_GATEWAY: '1',
           JARILO_GATEWAY_HOST: '127.0.0.1',
           JARILO_GATEWAY_PORT: String(port),
@@ -264,7 +265,7 @@ export default async function (kit: TestKit): Promise<void> {
       const nobodys = enqueue('pt85-queued-nobody', join(ingest, 'pt85-queued-nobody.jsonl'));
       const all = [theirs, elsewhere, others, nobodys].flatMap((q) => [q.entry, q.transcript]);
       const run = (args: string[]) => spawnSync(process.execPath, [PURGE, '--owner', x, '--all', ...args],
-        { encoding: 'utf8', timeout: 60_000, env: { ...process.env, JARILO_HOME: home } });
+        { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...kit.childEnv(), JARILO_HOME: home } });
 
       const listed = run([]);
       assert(listed.status === 0 && /queued +2\n/.test(listed.stdout) && all.every((file) => existsSync(file)),

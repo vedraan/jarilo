@@ -49,9 +49,10 @@ export default async function (kit: TestKit): Promise<void> {
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...kit.childEnv(),
     JARILO_HOME: home,
     JARILO_LOG: join(home, 'jarilo.log'),
-    JARILO_LOG_SOURCE: 'queue-claims-test',
+    JARILO_LOG_SOURCE: `${kit.LOG_TAG}.queue-claims-test`,
     JARILO_EXTRACT_CMD: fake,
     JARILO_BACKUP: '0',
     TMPDIR: tmp,
@@ -339,6 +340,7 @@ export default async function (kit: TestKit): Promise<void> {
   const gateway = spawn('node', [new URL('../../../dist/mcp/http-server.js', import.meta.url).pathname], {
     env: {
       ...env,
+      ...kit.NO_GATEWAY_TLS,
       JARILO_GATEWAY: '1',
       JARILO_GATEWAY_HOST: '127.0.0.1',
       JARILO_GATEWAY_PORT: String(port),

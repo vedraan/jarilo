@@ -44,6 +44,16 @@ process.env.JARILO_HOME = join(fixtureDir, 'home');
 // so the privacy assertions below read a file only this run writes to. Hook
 // children inherit it.
 process.env.JARILO_LOG = join(fixtureDir, 'jarilo.log');
+const FIXTURE_HOME = join(fixtureDir, 'home');
+const FIXTURE_LOG = join(fixtureDir, 'jarilo.log');
+// Where a spawned hook keeps its markers, unless its test gives it another.
+const HOOK_TMP = join(fixtureDir, 'tmp');
+mkdirSync(HOOK_TMP, { recursive: true });
+// A tag no other run has, on every line this run logs, here and in its children:
+// a line in the real logs is then ours whatever process wrote it. Set before
+// anything that reads it is imported.
+const LOG_TAG = `${process.env.JARILO_LOG_SOURCE || 'test'}-${SUFFIX ? `${SUFFIX}-` : ''}${randomUUID().slice(0, 8)}`;
+process.env.JARILO_LOG_SOURCE = LOG_TAG;
 // Automatic backups off for the whole run: the pipeline would otherwise snapshot
 // the test collection at its first sweep. testBackup() calls the module directly.
 process.env.JARILO_BACKUP = '0';
@@ -90,6 +100,25 @@ function assert(condition: boolean, message: string) {
   }
 }
 
+// What every child is started with, said at the spawn and not left to
+// inheritance: a child given an environment object of its own would otherwise
+// fall back to the real ~/.jarilo.
+function childEnv() {
+  return { JARILO_LOG: FIXTURE_LOG, JARILO_HOME: FIXTURE_HOME, JARILO_LOG_SOURCE: LOG_TAG };
+}
+
+/** A hook's: a temporary directory inside the fixture too. A test with its own says so after this. */
+function hookEnv() {
+  return { ...childEnv(), TMPDIR: HOOK_TMP };
+}
+
+/** No TLS files from whoever runs the suite. A test that serves HTTPS sets them after this. */
+const NO_GATEWAY_TLS = { JARILO_GATEWAY_TLS_CERT: undefined, JARILO_GATEWAY_TLS_KEY: undefined };
+
+function gatewayEnv() {
+  return { ...childEnv(), ...NO_GATEWAY_TLS };
+}
+
 async function setup() {
   console.log('\n--- Setup ---');
   try {
@@ -132,18 +161,17 @@ function assertRealHomeUntouched() {
     return;
   }
 
-  const leaked = lines.filter((l) => l.includes(fixtureDir) || l.includes(TEST_COLLECTION));
+  const leaked = lines.filter((l) => l.includes(fixtureDir) || l.includes(TEST_COLLECTION) || l.includes(LOG_TAG));
   assert(leaked.length === 0,
     `nothing from this suite reached the real ~/.jarilo/pipeline.log (${leaked.length} leaked line(s)`
     + `${leaked.length ? `: ${JSON.stringify(leaked[0].slice(0, 160))}` : ''})`);
 
-  // jarilo.log too (v0.4): every line this process writes carries its pid.
+  // jarilo.log too: every line this run writes, from any of its processes, carries its tag.
   let jariloLines: string[] = [];
   try { jariloLines = readFileSync(join(homedir(), '.jarilo', 'jarilo.log'), 'utf8').split('\n'); } catch { /* none */ }
-  const ownTag = `:${process.pid}]`;
-  // By pid, not by collection name: runs from before this sentinel existed
-  // logged there legitimately, and their lines are history, not leaks.
-  const ours = jariloLines.filter((l) => l.includes(`[test${ownTag}`));
+  // By the run's tag, not by collection name: runs from before this sentinel
+  // existed logged there legitimately, and their lines are history, not leaks.
+  const ours = jariloLines.filter((l) => l.includes(`[${LOG_TAG}`));
   assert(ours.length === 0, `nothing from this suite reached the real ~/.jarilo/jarilo.log (${ours.length} line(s))`);
 }
 
@@ -331,7 +359,7 @@ function runInjectHook(
       // Pinned so a developer's own settings cannot leak into assertions: no operator
       // name, and one fixed checkout path — which is also what keeps the local and
       // gateway markers byte-identical here (local would otherwise derive its own).
-      env: { ...process.env, JARILO_OPERATOR_NAME: '', JARILO_REPO: '~/jarilo', ...env },
+      env: { ...process.env, ...hookEnv(), JARILO_OPERATOR_NAME: '', JARILO_REPO: '~/jarilo', ...env },
     });
 
     let stdout = '';
@@ -736,7 +764,7 @@ async function runDetect(
 
   const run = await new Promise<HookRun>((resolve) => {
     const child = spawn('node', [...(opts.nodeArgs ?? []), INJECT_HOOK, '--mode', mode], {
-      env: { ...process.env, TMPDIR: opts.tmp, ...(opts.env ?? {}) },
+      env: { ...process.env, ...hookEnv(), TMPDIR: opts.tmp, ...(opts.env ?? {}) },
     });
     let stdout = '';
     let stderr = '';
@@ -1044,6 +1072,7 @@ const kit = {
   callToolParts, callTool, warmStoreClients, hookAttachment, inBatches,
   get mcpClient() { return mcpClient; },
   qdrant, suiteUrl: import.meta.url,
+  LOG_TAG, childEnv, hookEnv, gatewayEnv, NO_GATEWAY_TLS,
   PROJECT_PATH_CASES, INJECT_HOOK, CAPTURE_HOOK_SH, SANDBOX_HOOK, INSTALLER, HOST_INSTALLER, MERGE_SCRIPT, DIRECTIVE,
   FRAMING_PREFIX, FRAMING_OK_PREFIX, ALLOWED_CATEGORIES,
   EXAMPLE_PATTERN, PATTERN_SECRET, patternPoints, deleteAllPatterns,

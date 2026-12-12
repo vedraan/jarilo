@@ -199,11 +199,12 @@ process.stdout.write(prompt.includes('came from OUTSIDE the conversation') ? ans
   const env = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
     const merged: NodeJS.ProcessEnv = {
       ...process.env,
+      ...kit.childEnv(),
       JARILO_HOME: home,
       JARILO_OWNER: OWNER,
       JARILO_PRIVATE_PROJECTS: PRIVATE,
       JARILO_LOG: join(home, 'jarilo.log'),
-      JARILO_LOG_SOURCE: 'eval',
+      JARILO_LOG_SOURCE: `${kit.LOG_TAG}.eval`,
       JARILO_LOG_LEVEL: 'info',
       JARILO_EXTRACT_CMD: standIn,
       ...extra,

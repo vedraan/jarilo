@@ -124,9 +124,10 @@ export default async function (kit: TestKit): Promise<void> {
     const child = spawn(process.execPath, [SERVER], {
       env: {
         ...process.env,
+        ...kit.gatewayEnv(),
         JARILO_HOME: gatewayHome,
         JARILO_LOG: gatewayLog,
-        JARILO_LOG_SOURCE: 'gateway-tls-test',
+        JARILO_LOG_SOURCE: `${kit.LOG_TAG}.gateway-tls-test`,
         JARILO_GATEWAY: '1',
         JARILO_GATEWAY_HOST: '127.0.0.1',
         JARILO_GATEWAY_PORT: String(port),

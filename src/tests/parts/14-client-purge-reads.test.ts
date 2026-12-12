@@ -20,9 +20,14 @@ let makeGatewayHome: TestKit['makeGatewayHome'];
 let writeFixture: TestKit['writeFixture'];
 let qdrant: TestKit['qdrant'];
 let TEST_COLLECTION: TestKit['TEST_COLLECTION'];
+let childEnv: TestKit['childEnv'];
+let hookEnv: TestKit['hookEnv'];
 
 export default async function (kit: TestKit): Promise<void> {
-  ({ startStubGateway, assert, makeGatewayHome, writeFixture, qdrant, TEST_COLLECTION } = kit);
+  ({
+    startStubGateway, assert, makeGatewayHome, writeFixture, qdrant, TEST_COLLECTION, childEnv,
+    hookEnv,
+  } = kit);
 
   await testClientInstaller();
   await testPurge();
@@ -43,7 +48,7 @@ async function testClientInstaller() {
   const install = (home: string, args: string[] = []) => spawnSync('bash', [installer, ...args], {
     encoding: 'utf8',
     timeout: 30_000,
-    env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), JARILO_OPERATOR_NAME: '' },
+    env: { ...process.env, ...childEnv(), HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), JARILO_OPERATOR_NAME: '' },
   });
   type Settings = { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
   const commandsFor = (home: string, event: string) =>
@@ -53,7 +58,7 @@ async function testClientInstaller() {
   // synchronous spawn would stop it answering the hook it is waiting on.
   const runHook = (home: string, command: string, payload: Record<string, unknown>) =>
     new Promise<{ status: number | null; stdout: string }>((resolve) => {
-      const child = spawn('bash', ['-c', command], { env: { ...process.env, HOME: home, TMPDIR: tmp, JARILO_PROJECT: '' } });
+      const child = spawn('bash', ['-c', command], { env: { ...process.env, ...hookEnv(), HOME: home, TMPDIR: tmp, JARILO_PROJECT: '' } });
       let stdout = '';
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (d) => { stdout += d; });

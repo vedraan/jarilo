@@ -41,8 +41,8 @@ export default async function (kit: TestKit): Promise<void> {
 
   const run = (args: string[], into?: { collection: string; prefix: string }, more: Record<string, string> = {}) => {
     const env = into
-      ? { ...process.env, ...more, QDRANT_COLLECTION: into.collection, REDIS_PREFIX: into.prefix }
-      : { ...process.env, ...more };
+      ? { ...process.env, ...kit.childEnv(), ...more, QDRANT_COLLECTION: into.collection, REDIS_PREFIX: into.prefix }
+      : { ...process.env, ...kit.childEnv(), ...more };
     const result = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 180_000 });
     return { code: result.status, out: `${result.stdout}${result.stderr}` };
   };

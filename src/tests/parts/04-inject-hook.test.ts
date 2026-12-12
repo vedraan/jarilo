@@ -25,12 +25,13 @@ let FRAMING_OK_PREFIX: TestKit['FRAMING_OK_PREFIX'];
 let ALLOWED_CATEGORIES: TestKit['ALLOWED_CATEGORIES'];
 let CAPTURE_HOOK_SH: TestKit['CAPTURE_HOOK_SH'];
 let SANDBOX_HOOK: TestKit['SANDBOX_HOOK'];
+let hookEnv: TestKit['hookEnv'];
 
 export default async function (kit: TestKit): Promise<void> {
   ({
     INJECT_HOOK, runInjectHook, assert, fixtureDir, makeStubDist, startStubGateway,
     makeGatewayHome, FRAMING_PREFIX, FRAMING_OK_PREFIX, ALLOWED_CATEGORIES, CAPTURE_HOOK_SH,
-    SANDBOX_HOOK,
+    SANDBOX_HOOK, hookEnv,
   } = kit);
 
   await testRepoLocation();
@@ -66,7 +67,7 @@ async function testRepoLocation() {
     const run = spawnSync('node', [hookCopy, '--mode', 'local'], {
       input: JSON.stringify(payload()),
       encoding: 'utf8',
-      env: { ...process.env, TMPDIR: tmp, JARILO_OPERATOR_NAME: '', JARILO_REPO: '', JARILO_DIST: '' },
+      env: { ...process.env, ...hookEnv(), TMPDIR: tmp, JARILO_OPERATOR_NAME: '', JARILO_REPO: '', JARILO_DIST: '' },
     });
     return {
       run,
@@ -586,7 +587,7 @@ async function testInjectHook() {
 
   // The realistic mis-registration is not a wrong mode but a forgotten flag.
   const noMode = await new Promise<HookRun>((resolve) => {
-    const child = spawn('node', [INJECT_HOOK], { env: { ...process.env, TMPDIR: tmp } });
+    const child = spawn('node', [INJECT_HOOK], { env: { ...process.env, ...hookEnv(), TMPDIR: tmp } });
     let out = '';
     let err = '';
     child.stdout.on('data', (d) => { out += d; });
@@ -786,7 +787,7 @@ async function testPipelineSelfExclusion() {
     prompt: 'extract facts from the following transcript',
   });
 
-  const env = { ...process.env, JARILO_PIPELINE: '1', JARILO_HOME: home, TMPDIR: tmp };
+  const env = { ...process.env, ...hookEnv(), JARILO_PIPELINE: '1', JARILO_HOME: home, TMPDIR: tmp };
 
   // The host capture hook.
   const capture = spawnSync('bash', [CAPTURE_HOOK_SH], { input: payload, encoding: 'utf8', env, timeout: 20_000 });
@@ -846,6 +847,7 @@ async function testPipelineSelfExclusion() {
     timeout: 20_000,
     env: {
       ...process.env,
+      ...hookEnv(),
       JARILO_HOME: home,
       TMPDIR: tmp,
       JARILO_DIST: makeStubDist('stub-dist-unguarded', 'ok').dist,

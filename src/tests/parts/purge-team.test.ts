@@ -29,7 +29,7 @@ export default async function (kit: TestKit): Promise<void> {
   const redis = getRedis();
   const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
   const run = (script: string, args: string[], env: Record<string, string> = {}) =>
-    spawnSync('node', [script, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env } });
+    spawnSync('node', [script, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...kit.childEnv(), ...env } });
   const payloadOf = async (id: string) =>
     ((await qdrant.retrieve(kit.TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
   const countWhere = async (key: string, value: string) =>

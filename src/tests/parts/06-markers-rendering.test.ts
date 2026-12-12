@@ -22,11 +22,13 @@ let TEST_COLLECTION: TestKit['TEST_COLLECTION'];
 let INJECT_HOOK: TestKit['INJECT_HOOK'];
 let startStubGateway: TestKit['startStubGateway'];
 let makeGatewayHome: TestKit['makeGatewayHome'];
+let hookEnv: TestKit['hookEnv'];
+let childEnv: TestKit['childEnv'];
 
 export default async function (kit: TestKit): Promise<void> {
   ({
     fixtureDir, makeStubDist, CAPTURE_HOOK_SH, SANDBOX_HOOK, assert, runInjectHook, qdrant,
-    TEST_COLLECTION, INJECT_HOOK, startStubGateway, makeGatewayHome,
+    TEST_COLLECTION, INJECT_HOOK, startStubGateway, makeGatewayHome, hookEnv, childEnv,
   } = kit);
 
   await testMarkerLifecycle();
@@ -57,6 +59,7 @@ async function testMarkerLifecycle() {
 
   const okStub = makeStubDist('stub-dist-lifecycle', 'ok');
   const env = {
+    ...hookEnv(),
     TMPDIR: tmp,
     JARILO_HOME: home,
     JARILO_DIST: okStub.dist,
@@ -244,7 +247,7 @@ async function testMarkerLifecycle() {
   const sweepRun = spawnSync('npx', ['tsx', 'src/pipeline/extract.ts', '--sweep'], {
     encoding: 'utf8',
     timeout: 120_000,
-    env: { ...process.env, JARILO_HOME: join(fixtureDir, 'sweep-home'), TMPDIR: sweepTmp, JARILO_LOG_LEVEL: 'error' },
+    env: { ...process.env, ...childEnv(), JARILO_HOME: join(fixtureDir, 'sweep-home'), TMPDIR: sweepTmp, JARILO_LOG_LEVEL: 'error' },
   });
   assert(sweepRun.status === 0, `--sweep exits 0 (${sweepRun.stderr?.slice(0, 200)})`);
   assert(!existsSync(drop), 'sweep prunes a marker past the retention window');
@@ -496,7 +499,7 @@ async function testCompactRendering() {
   const run = spawnSync('npx', ['tsx', envProbe], {
     encoding: 'utf8',
     timeout: 120_000,
-    env: { ...process.env, JARILO_COMPACT_BUDGET: '2500', JARILO_LOG_LEVEL: 'error' },
+    env: { ...process.env, ...childEnv(), JARILO_COMPACT_BUDGET: '2500', JARILO_LOG_LEVEL: 'error' },
   });
   if (run.status === 0) {
     const { bytes } = JSON.parse(run.stdout.trim().split('\n').pop()!) as { bytes: number };

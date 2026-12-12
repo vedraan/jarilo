@@ -30,7 +30,7 @@ export default async function (kit: TestKit): Promise<void> {
   for (const dir of [tmp, join(home, 'queue'), userHome]) mkdirSync(dir, { recursive: true });
 
   const env = {
-    ...process.env, TMPDIR: tmp, HOME: userHome, JARILO_HOME: home, JARILO_EXTRACTOR: '/nonexistent/extract.js',
+    ...process.env, ...kit.hookEnv(), TMPDIR: tmp, HOME: userHome, JARILO_HOME: home, JARILO_EXTRACTOR: '/nonexistent/extract.js',
   };
   const marker = (id: string) => join(tmp, `jarilo-injected-${id}`);
   const plant = (id: string, suffixes: string[] = SUFFIXES) => {

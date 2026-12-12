@@ -112,9 +112,10 @@ async function startGateway(
   const log = join(home, 'gateway.log');
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...kit.gatewayEnv(),
     JARILO_HOME: home,
     JARILO_LOG: log,
-    JARILO_LOG_SOURCE: 'gateway-hardening-test',
+    JARILO_LOG_SOURCE: `${kit.LOG_TAG}.gateway-hardening-test`,
     JARILO_GATEWAY_HOST: '127.0.0.1',
     JARILO_GATEWAY_PORT: String(port),
     JARILO_GATEWAY_TOKEN: token,
@@ -300,7 +301,7 @@ function testArguments(kit: TestKit, dir: string): void {
   }));
   const run = (args: string[], runHome: string = home) => spawnSync(process.execPath, [EXTRACT, ...args], {
     encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, JARILO_HOME: runHome, JARILO_LOG: join(dir, 'args.log'), QDRANT_URL: NO_STORE },
+    env: { ...process.env, ...kit.childEnv(), JARILO_HOME: runHome, JARILO_LOG: join(dir, 'args.log'), QDRANT_URL: NO_STORE },
   });
   const aside = () => existsSync(join(failed, 'gwhard-aside-01.json')) && !existsSync(join(home, 'queue', 'gwhard-aside-01.json'));
 
@@ -348,7 +349,7 @@ function testCaptureHook(kit: TestKit, dir: string, tmp: string): void {
     input: JSON.stringify({ session_id: sessionId, transcript_path: transcript, cwd: root, hook_event_name: 'SessionEnd' }),
     encoding: 'utf8', timeout: 30_000,
     env: {
-      ...process.env, HOME: root, TMPDIR: tmp, JARILO_HOME: home, JARILO_PIPELINE: '',
+      ...process.env, ...kit.hookEnv(), HOME: root, TMPDIR: tmp, JARILO_HOME: home, JARILO_PIPELINE: '',
       JARILO_EXTRACTOR: join(dir, 'no-extractor.js'),
     },
   });
@@ -374,7 +375,7 @@ function testCaptureHook(kit: TestKit, dir: string, tmp: string): void {
   writeFileSync(marker, '');
   spawnSync(process.execPath, [join(HOOKS, 'inject-context.mjs'), '--release'], {
     input: JSON.stringify({ session_id: '-abcdefgh' }), timeout: 30_000,
-    env: { ...process.env, TMPDIR: tmp, JARILO_PIPELINE: '' },
+    env: { ...process.env, ...kit.hookEnv(), TMPDIR: tmp, JARILO_PIPELINE: '' },
   });
   kit.assert(existsSync(marker), 'the release takes no id that begins with a dash');
 }
@@ -681,7 +682,7 @@ async function testClientHooks(kit: TestKit, dir: string, tmp: string): Promise<
   // spawn, not spawnSync: the stub answers from this process.
   const capture = (containerHome: string, session: string) => new Promise<{ status: number | null; stderr: string }>((resolve) => {
     const child = spawn(process.execPath, [join(HOOKS, 'sandbox-capture.mjs')], {
-      env: { ...process.env, HOME: containerHome, TMPDIR: tmp, JARILO_PROJECT: '', JARILO_PIPELINE: '' },
+      env: { ...process.env, ...kit.hookEnv(), HOME: containerHome, TMPDIR: tmp, JARILO_PROJECT: '', JARILO_PIPELINE: '' },
       stdio: ['pipe', 'ignore', 'pipe'],
     });
     let stderr = '';

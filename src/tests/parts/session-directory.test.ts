@@ -123,9 +123,10 @@ export default async function (kit: TestKit): Promise<void> {
   const gateway = spawn(process.execPath, [SERVER], {
     env: {
       ...process.env,
+      ...kit.gatewayEnv(),
       JARILO_HOME: gatewayHome,
       JARILO_LOG: join(dir, 'gateway.log'),
-      JARILO_LOG_SOURCE: 'session-directory-test',
+      JARILO_LOG_SOURCE: `${kit.LOG_TAG}.session-directory-test`,
       JARILO_GATEWAY: '1',
       JARILO_GATEWAY_HOST: '127.0.0.1',
       JARILO_GATEWAY_PORT: String(port),
@@ -322,7 +323,7 @@ export default async function (kit: TestKit): Promise<void> {
       }),
       encoding: 'utf8',
       timeout: 20_000,
-      env: { ...process.env, HOME: bare, TMPDIR: tmp, JARILO_PROJECT: '' },
+      env: { ...process.env, ...kit.hookEnv(), HOME: bare, TMPDIR: tmp, JARILO_PROJECT: '' },
     });
     kit.assert(upload.status === 0 && /ingest session=sessiondir-private-01 project=example-private /.test(pipelineLog()),
       `a container with no project header uploads under the project of its directory (stderr: ${JSON.stringify(upload.stderr.slice(-160))})`);
@@ -415,7 +416,7 @@ export default async function (kit: TestKit): Promise<void> {
         const session = `sessiondir-capture-${n}`;
         await new Promise<void>((resolve) => {
           const child = spawn(process.execPath, [CAPTURE], {
-            env: { ...process.env, HOME: home, TMPDIR: tmp, JARILO_PROJECT: project }, stdio: ['pipe', 'ignore', 'ignore'],
+            env: { ...process.env, ...kit.hookEnv(), HOME: home, TMPDIR: tmp, JARILO_PROJECT: project }, stdio: ['pipe', 'ignore', 'ignore'],
           });
           child.on('close', () => resolve());
           child.stdin.end(JSON.stringify({ session_id: session, transcript_path: transcript('choir'), ...payload }));
@@ -463,7 +464,7 @@ export default async function (kit: TestKit): Promise<void> {
       encoding: 'utf8',
       timeout: 30_000,
       env: {
-        ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), JARILO_HOME: join(home, '.jarilo'),
+        ...process.env, ...kit.childEnv(), HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), JARILO_HOME: join(home, '.jarilo'),
         JARILO_OPERATOR_NAME: '',
       },
     });

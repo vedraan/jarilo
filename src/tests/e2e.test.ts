@@ -248,7 +248,10 @@ async function main() {
 
   // ── 3. A session resumed for one exchange at a time is still extracted ──
   console.log('\n[3] Short increments add up');
-  const shortOne = await ask('For nimbus: the on-call rotation changes every Monday at 09:00. Acknowledge in one sentence.');
+  // A decision with its reason, a name and a number: a single plain fact here was
+  // left out of the resumed conversation's extraction about one run in three.
+  const shortOne = await ask('I have decided that the nimbus on-call rotation changes every Monday at 09:00, with Dana Kolar taking the '
+    + 'first week, because Friday handovers lost 2 incidents over a weekend. Acknowledge in one sentence.');
   sessionIds.push(shortOne.sessionId);
   await waitFor(() => runLines(shortOne.sessionId).length >= 1, 120_000);
   const shortRun = runLines(shortOne.sessionId).pop() ?? '(no run line)';
