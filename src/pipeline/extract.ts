@@ -215,7 +215,7 @@ function logLine(line: string): void {
  * and not somewhere more convenient: the env var crossing the process boundary
  * IS the exclusion mechanism.
  */
-function runHeadless(prompt: string): Promise<string> {
+export function runHeadless(prompt: string): Promise<string> {
   const [cmd, ...args] = EXTRACT_CMD
     ? EXTRACT_CMD.split(/\s+/)
     // --no-session-persistence: without it every extraction and arbitration call
@@ -336,7 +336,7 @@ export function firstJsonObject(text: string): unknown {
  * inside the model's own answer. Falls back to treating the whole output as the
  * answer when the override command emits bare text.
  */
-function parseModelJson(raw: string): unknown {
+export function parseModelJson(raw: string): unknown {
   let answer = raw;
   try {
     const envelope = firstJsonObject(raw) as Record<string, unknown>;

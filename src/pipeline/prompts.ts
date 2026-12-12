@@ -100,6 +100,9 @@ function renderActiveGoals(goals: Array<{ id: string; content: string; project?:
   return `\nACTIVE GOALS — the ONLY goalIds that exist. Copy an id verbatim or omit it:\n${lines}\n`;
 }
 
+/** What state is. One definition: the extraction prompt and `npm run reconcile` both say it. */
+export const STATE_DEFINITION = 'how things STAND right now that will stop being true by itself — work in progress, something waiting for a review or a decision, a branch not merged yet, a test that is failing at the moment, a count or a version that moves. Decisions, constraints, preferences, causes and how something works are NOT state, however recent.';
+
 export function buildExtractionPrompt(input: {
   project: string;
   today: string;
@@ -154,7 +157,7 @@ Rules for facts:
 - importance: 0.3 routine, 0.5 useful, 0.7 notable decision, 0.9 changes how the project or the user is understood.
 - temporalRef: the date the fact is ABOUT, if it differs from today. Otherwise null.
 - Always include "project:${input.project}" in tags, plus a few topical tags.
-- state: set "state": true for a fact about how things STAND right now that will stop being true by itself — work in progress, something waiting for a review or a decision, a branch not merged yet, a test that is failing at the moment, a count or a version that moves. Decisions, constraints, preferences, causes and how something works are NOT state, however recent. Omit the key otherwise.
+- state: set "state": true for a fact about ${STATE_DEFINITION} Omit the key otherwise.
 
 Rules for the episode:
 - One narrative paragraph: what was attempted, what happened, where it ended. Write it so a future session can orient from it alone.

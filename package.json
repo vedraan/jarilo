@@ -23,6 +23,7 @@
     "import": "JARILO_LOG_SOURCE=export node dist/ops/export.js --import",
     "doctor": "JARILO_LOG_SOURCE=doctor node dist/ops/doctor.js",
     "purge": "JARILO_LOG_SOURCE=purge node dist/ops/purge.js",
+    "reconcile": "JARILO_LOG_SOURCE=reconcile node dist/ops/reconcile.js",
     "user": "JARILO_LOG_SOURCE=users node dist/ops/users.js",
     "team": "JARILO_LOG_SOURCE=team node dist/ops/team.js",
     "patterns:report": "JARILO_LOG_SOURCE=patterns node dist/ops/patterns-report.js",
