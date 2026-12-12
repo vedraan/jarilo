@@ -349,9 +349,17 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       ),
     },
     async ({ content, tier, tags, importance, sessionId, sentiment, temporalRef, snippet, supersedes }) => {
-      const resolvedTags = ensureProjectTag(tags, undefined, defaultProject);
+      // Goals have one door. A `goal:*` tag here made a goal without
+      // memory_goal's match against the goals that exist — a twin of one already
+      // on the board — and one the pipeline could later mark as outside content.
+      // The memory is saved as the fact it is; the answer says how to make it a goal.
+      const goalTagged = tags.some((t) => t.startsWith('goal:'));
+      const resolvedTags = ensureProjectTag(tags.filter((t) => !t.startsWith('goal:')), undefined, defaultProject);
       log.info('memory_save called', { tier, tags: resolvedTags, importance, sentiment, supersedes });
       await ensureCollection();
+      // Which of the named ids are the caller's own: only those are replaced, and
+      // only those are reported as replaced.
+      const replaced = supersedes?.length ? (await db.ownedIds([...new Set(supersedes)])).map(String) : [];
 
       // Refused before anything is embedded or written: a pattern changes only
       // through memory_pattern, and a half-applied call would still have stored
@@ -431,11 +439,14 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         // later, from the transcript, whether it followed an outside read.
         origin: 'tool',
       });
-      const supersededMsg = supersedes?.length ? `, superseded: ${supersedes.join(', ')}` : '';
+      const passedBy = supersedes?.length ? new Set(supersedes).size - replaced.length : 0;
+      const supersededMsg = (replaced.length ? `, superseded: ${replaced.join(', ')}` : '')
+        + (passedBy ? `; ${passedBy} named id(s) were not yours to replace and were left as they are` : '');
       return {
         content: [{
           type: 'text' as const,
-          text: `Memory saved: ${memory.id} (tier: ${memory.tier}, importance: ${memory.importance}${supersededMsg})`,
+          text: `Memory saved: ${memory.id} (tier: ${memory.tier}, importance: ${memory.importance}${supersededMsg})`
+            + (goalTagged ? ' The goal tag was left off: a goal is set with memory_goal, which updates the one that already exists.' : ''),
         }],
       };
     },
@@ -596,7 +607,10 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       }
       const result = await consolidateSession({
         sessionId,
-        memories: memories.map((m) => ({ ...m, tags: keepInPrivateProject(m.tags, defaultProject), origin: 'tool' as const })) as ExtractedMemory[],
+        // No goal tags here either: goals have one door, memory_goal.
+        memories: memories.map((m) => ({
+          ...m, tags: keepInPrivateProject(m.tags.filter((t) => !t.startsWith('goal:')), defaultProject), origin: 'tool' as const,
+        })) as ExtractedMemory[],
         project: sessionProjectOf(defaultProject),
         sessionSummary,
         keyDecisions,

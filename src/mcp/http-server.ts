@@ -361,6 +361,15 @@ async function serve(
   });
 
   try {
+    // Refused on the announced size, with a status. Reading first and cutting
+    // the socket once the limit was passed gave the client a connection error
+    // and nothing to tell it why.
+    const announced = Number(req.headers['content-length']);
+    if (Number.isFinite(announced) && announced > MAX_MCP_BODY_BYTES) {
+      res.writeHead(413, { 'Content-Type': 'application/json' });
+      res.end(jsonRpcError(-32600, `Request too large (${announced} bytes; limit ${MAX_MCP_BODY_BYTES})`));
+      return;
+    }
     const raw = await readBody(req, MAX_MCP_BODY_BYTES);
     const body = raw.length ? JSON.parse(raw) : undefined;
     await server.connect(transport);

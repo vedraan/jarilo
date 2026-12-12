@@ -13,7 +13,7 @@
 // CommonJS on purpose (.cjs, `require`): fed on stdin it must not depend on the
 // module type of whatever package.json the working directory sits under.
 
-const { readFileSync, writeFileSync, mkdirSync } = require("node:fs");
+const { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync, realpathSync, statSync, chmodSync } = require("node:fs");
 
 // The installer always passes this explicitly, pinned to the container path, so
 // a stray JARILO_CLAUDE_DIR in the containers own environment cannot redirect
@@ -159,8 +159,33 @@ if (existing === null) {
 // entries are already correct would differ from our pretty-printed form every
 // time, and reformatting a file to change nothing in it is not this scripts
 // business. Everything outside the hook entries belongs to the user.
-if (added || updated) writeFileSync(settingsPath, settingsAfter);
-if (mdAfter !== null) writeFileSync(claudeMdPath, mdAfter);
+//
+// Written whole, then renamed into place: a crash half way through a plain
+// write would leave the user's settings.json or CLAUDE.md truncated, and those
+// are not this script's to lose. Through a symlink to the file it names — a
+// dotfiles checkout must not be replaced by a copy — and with the mode the
+// file had.
+function writeWhole(path, text) {
+  let target = path;
+  let mode;
+  try {
+    target = realpathSync(path);
+    mode = statSync(target).mode & 0o777;
+  } catch {
+    // Not there yet: a new file, with the default mode.
+  }
+  const tmp = target + ".jarilo-" + process.pid + ".tmp";
+  try {
+    writeFileSync(tmp, text, mode === undefined ? undefined : { mode });
+    if (mode !== undefined) chmodSync(tmp, mode);
+    renameSync(tmp, target);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* never created */ }
+    throw err;
+  }
+}
+if (added || updated) writeWhole(settingsPath, settingsAfter);
+if (mdAfter !== null) writeWhole(claudeMdPath, mdAfter);
 
 const parts = [];
 if (added) parts.push("added " + added);

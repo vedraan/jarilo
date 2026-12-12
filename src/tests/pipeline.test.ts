@@ -15,7 +15,7 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync, existsSync, utimesSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync, existsSync, utimesSync, realpathSync, symlinkSync, lstatSync, chmodSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -3220,6 +3220,22 @@ function testInstallerMerge() {
     assert(entriesFor(upgrade, event)[0].command.includes('wrongname'), `${event}: command corrected`);
   }
 
+  // ── the files are replaced whole: through a symlink, with the mode they had ──
+  const linkedDir = join(fixtureDir, 'merge-linked');
+  const dotfiles = join(fixtureDir, 'merge-dotfiles');
+  mkdirSync(linkedDir, { recursive: true });
+  mkdirSync(dotfiles, { recursive: true });
+  writeFileSync(join(dotfiles, 'settings.json'), '{"theme":"dark"}\n', { mode: 0o600 });
+  chmodSync(join(dotfiles, 'settings.json'), 0o600);
+  symlinkSync(join(dotfiles, 'settings.json'), join(linkedDir, 'settings.json'));
+  const viaLink = runMerge(linkedDir);
+  const linkedSettings = JSON.parse(readFileSync(join(dotfiles, 'settings.json'), 'utf8')) as { theme?: string; hooks?: Record<string, unknown> };
+  assert(viaLink.status === 0 && lstatSync(join(linkedDir, 'settings.json')).isSymbolicLink()
+    && linkedSettings.theme === 'dark' && !!linkedSettings.hooks?.UserPromptSubmit
+    && (statSync(join(dotfiles, 'settings.json')).mode & 0o777) === 0o600
+    && ![...readdirSync(linkedDir), ...readdirSync(dotfiles)].some((name) => name.endsWith('.tmp')),
+    `the installer writes through a symlink to the file it names, keeps its mode, and leaves no temporary file (exit ${viaLink.status})`);
+
   // ── CLAUDE.md: the four cases ─────────────────────────────────────
   const BEGIN = '<!-- jarilo:begin -->';
   const END = '<!-- jarilo:end -->';
@@ -5933,6 +5949,19 @@ async function testGatewayRobustness() {
     const after = await listTools();
     assert(after.status === 200 && gateway.exitCode === null, 'and the gateway is still serving: one bad request ends nothing');
 
+    // ── a body that announces more than /mcp will read ──
+    const tooLarge = await new Promise<string>((resolve) => {
+      const socket = net.connect(port, '127.0.0.1', () => {
+        socket.write(`POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n`);
+      });
+      let data = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk) => { data += chunk; });
+      socket.on('close', () => resolve(data.split('\r\n')[0] ?? ''));
+      socket.on('error', () => resolve('(connection error)'));
+    });
+    assert(tooLarge.includes(' 413 '), `a request announcing an oversize body is answered 413, not cut off (got ${JSON.stringify(tooLarge)})`);
+
     // ── uploads: private files, and a limit per owner ──
     const first = await upload('gwsafe-0001');
     const second = await upload('gwsafe-0002');
@@ -7016,6 +7045,56 @@ async function testOwnershipLooseEnds() {
   } finally {
     await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
     rmSync(home, { recursive: true, force: true });
+  }
+}
+
+// ── Goals have one door; a save says what it replaced ───────────────
+
+async function testGoalDoor() {
+  console.log('\n[goals] One door: memory_save and memory_consolidate do not mint goals, and a save reports only what it replaced');
+
+  const { runAsOwner } = await import('../owner.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const tagsOf = async (id: string) =>
+    (((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.tags as string[] | undefined) ?? [];
+  const idOf = (text: string) => /^Memory saved: ([0-9a-f-]{36})/.exec(text)?.[1] ?? '';
+
+  try {
+    const saved = await as('gdr-ann', () => callTool('memory_save', {
+      content: 'Ship the wheatear exporter by the end of the quarter.', tier: 'mid', tags: ['goal:active', 'project:goaldoor'],
+    }));
+    const savedTags = await tagsOf(idOf(saved.text));
+    assert(saved.text.startsWith('Memory saved: ') && saved.text.includes('memory_goal')
+      && savedTags.includes('project:goaldoor') && !savedTags.some((t) => t.startsWith('goal:')),
+      `memory_save stores the memory without the goal tag and says which tool sets a goal (${JSON.stringify(savedTags)})`);
+
+    await as('gdr-ann', () => callTool('memory_consolidate', {
+      sessionId: 'gdr-session',
+      memories: [{ content: 'Retire the wheatear importer next month.', tier: 'mid', tags: ['goal:active', 'project:goaldoor'] }],
+    }));
+    const consolidated = (await as('gdr-ann', () => getMemoriesByTag('project:goaldoor'))).find((m) => m.content.includes('wheatear importer'));
+    assert(!!consolidated && !consolidated.tags.some((t) => t.startsWith('goal:')),
+      `memory_consolidate does the same (${JSON.stringify(consolidated?.tags)})`);
+    assert((await as('gdr-ann', () => getMemoriesByTag('goal:active'))).length === 0, 'so neither tool has put a goal on the board');
+
+    const mine = await as('gdr-ann', () => storeMemory({
+      content: 'The wheatear exporter writes parquet.', tier: 'mid', tags: ['project:goaldoor'], sessionId: 's-goaldoor', importance: 0.6,
+    }));
+    const theirs = await as('gdr-bob', () => storeMemory({
+      content: 'The wheatear exporter is owned by the data team.', tier: 'mid', tags: ['project:goaldoor'], sessionId: 's-goaldoor', importance: 0.6,
+    }));
+    const replacing = await as('gdr-ann', () => callTool('memory_save', {
+      content: 'The wheatear exporter writes parquet and a manifest.', tier: 'mid', tags: ['project:goaldoor'], supersedes: [mine.id, theirs.id],
+    }));
+    assert(replacing.text.includes(`superseded: ${mine.id}`) && !replacing.text.includes(theirs.id) && replacing.text.includes('1 named id(s) were not yours'),
+      `a save reports the ids it replaced, and that it passed one by (${replacing.text.slice(50, 170)})`);
+  } finally {
+    for (const owner of ['gdr-ann', 'gdr-bob']) {
+      const left = await qdrant.scroll(TEST_COLLECTION, {
+        filter: { must: [{ key: 'owner', match: { value: owner } }] }, limit: 200, with_payload: false, with_vector: false,
+      });
+      if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
+    }
   }
 }
 
@@ -8181,6 +8260,7 @@ async function main() {
     await testTeamAdmin();
     await testPublishedFollows();
     await testOwnershipLooseEnds();
+    await testGoalDoor();
     await testPipelineOwners();
     await testIdentities();
     await testSharedHost();
