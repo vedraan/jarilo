@@ -7375,9 +7375,15 @@ async function main() {
     await testClientInstaller();
     await testPurge();
     await testWholeStoreReads();
-    await testPayloadIndexes();
     await testDoctor();
     await testBackup();
+    // After every test that takes a snapshot. This one DROPS two payload indexes,
+    // and Qdrant 1.17.0 can refuse the next snapshot when an index is dropped
+    // while writes are still waiting for a background flush (HTTP 500, "last
+    // background flush failed"; gone a quarter of a second later). Measured on a
+    // scratch collection: refused 1 time in 14 after a drop, 0 in 30 after index
+    // creation only — which is all the store itself ever does.
+    await testPayloadIndexes();
     // Last: recreates the collection.
     await testEmbedVersionOnCreate();
   } finally {
