@@ -23,6 +23,7 @@
     "purge": "JARILO_LOG_SOURCE=purge node dist/ops/purge.js",
     "user": "JARILO_LOG_SOURCE=users node dist/ops/users.js",
     "team": "JARILO_LOG_SOURCE=team node dist/ops/team.js",
+    "scope": "JARILO_LOG_SOURCE=scope node dist/ops/scope.js",
     "test:pipeline": "JARILO_LOG_SOURCE=test npx tsx src/tests/pipeline.test.ts",
     "test:e2e": "JARILO_LOG_SOURCE=test npx tsx src/tests/e2e.test.ts"
   },

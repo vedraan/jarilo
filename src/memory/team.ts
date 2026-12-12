@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { db } from './db.js';
 import { findNearDuplicate, storeMemory } from './store.js';
 import { currentOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
+import { hiddenFrom } from '../scope.js';
 import { isGoalTagged, isPatternTagged, isPlainTag, oneLine, type MemoryOrigin, type MemoryTier } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 
@@ -154,6 +155,12 @@ export async function shareMemory(
   if (Number(p.confidence ?? 0) <= 0) throw new TeamError('that memory has been superseded; share the one that replaced it');
   if (p.kind === 'episode') throw new TeamError('an episode is the story of your session and stays yours; share a fact instead');
   if (isGoalTagged(tags) || isPatternTagged(tags)) throw new TeamError('goals and patterns are yours alone and are never shared');
+  // A record of a private project is kept to that project's own sessions, and
+  // the team space is every session there is. A released one may go: releasing
+  // it was the decision that it can be seen anywhere.
+  if (hiddenFrom(null, { tags })) {
+    throw new TeamError('that memory belongs to a private project; release it first (npm run scope -- release <id>)');
+  }
 
   if (typeof p.sharedAs === 'string') {
     const existing = await teamRecord(p.sharedAs);

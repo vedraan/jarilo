@@ -19,6 +19,7 @@ import { isMain } from '../is-main.js';
 import { EMBED_VERSION } from '../memory/embeddings.js';
 import { currentOwner } from '../owner.js';
 import { PAYLOAD_INDEXES } from '../types/memory.js';
+import { privateProjects } from '../scope.js';
 
 export type Level = 'ok' | 'warn' | 'fail';
 
@@ -338,6 +339,22 @@ export async function checkOwner(): Promise<Finding> {
   return ok(check, `this process runs as "${owner}"`);
 }
 
+/**
+ * Private projects: can the declaration be read? Which projects it names is
+ * the operator's business and is not printed — a count is.
+ */
+export function checkPrivateProjects(): Finding {
+  const check = 'private projects';
+  try {
+    const names = privateProjects();
+    return ok(check, names.length
+      ? `${names.length} declared; their records are kept to their own sessions (npm run scope)`
+      : 'none declared');
+  } catch (err) {
+    return fail(check, reason(err), 'fix `privateProjects` in config.json (a list of project names), or JARILO_PRIVATE_PROJECTS');
+  }
+}
+
 export function checkClaudeCli(): Finding {
   const run = spawnSync('claude', ['--version'], { encoding: 'utf8', timeout: 15_000 });
   return run.status === 0
@@ -364,6 +381,7 @@ export async function runDoctor(now: number = Date.now()): Promise<Finding[]> {
     checkDirective(root, claudeDir, configuredOperator(jariloHome)),
     checkMcpRegistration(root, home, claudeDir),
     await checkOwner(),
+    checkPrivateProjects(),
     checkPipeline(jariloHome, now),
     checkBackups(jariloHome, now, interval),
   ];

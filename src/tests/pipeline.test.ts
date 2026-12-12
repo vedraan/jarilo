@@ -7825,6 +7825,83 @@ async function testPrivateProjectTools() {
   }
 }
 
+// ── Private projects: the operator's side ───────────────────────────
+
+async function testPrivateProjectOperator() {
+  console.log('\n[scope] Private projects: the operator releases a record, nothing unreleased is published, and the doctor reads the declaration');
+
+  const { shareMemory } = await import('../memory/team.js');
+  const scope = await import('../scope.js');
+  const doctor = await import('../ops/doctor.js');
+  const savedDeclared = process.env.JARILO_PRIVATE_PROJECTS;
+  const created: string[] = [];
+  const mk = async (content: string, tier: 'mid' | 'long', tags: string[]) => {
+    const memory = await storeMemory({ content, tier, tags, sessionId: 's-proptest', importance: 0.7 });
+    created.push(memory.id);
+    return memory;
+  };
+  const tagsOf = async (id: string) =>
+    (((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.tags as string[] | undefined) ?? [];
+  const run = (args: string[]) => spawnSync('node', ['dist/ops/scope.js', ...args], {
+    encoding: 'utf8', timeout: 60_000, env: { ...process.env, JARILO_PRIVATE_PROJECTS: 'example-private' },
+  });
+  const errorOf = async (fn: () => Promise<unknown>): Promise<string> => {
+    try { await fn(); return ''; } catch (err) { return err instanceof Error ? err.message : String(err); }
+  };
+
+  try {
+    process.env.JARILO_PRIVATE_PROJECTS = 'example-private';
+    const habit = await mk('The stonechat prefers reviews in the morning.', 'long', ['project:example-private']);
+    const secret = await mk('The stonechat vault opens with the brass key.', 'mid', ['project:example-private']);
+    const open = await mk('The stonechat feeder is filled on Sundays.', 'mid', ['project:example-open']);
+
+    const summary = run([]);
+    const listed = run(['list', 'example-private']);
+    assert(summary.status === 0 && /example-private\s+2 record\(s\) and 0 episode\(s\) kept to its own sessions; 0 record\(s\) released/.test(summary.stdout),
+      `npm run scope says what each private project keeps in (${summary.stdout.trim().slice(0, 90)})`);
+    assert(listed.status === 0 && listed.stdout.indexOf(habit.id) !== -1 && listed.stdout.indexOf(habit.id) < listed.stdout.indexOf(secret.id)
+      && !listed.stdout.includes(open.id),
+      "and lists a project's records with their ids, long-tier first");
+
+    // ── release, and take it back ──
+    const released = run(['release', habit.id]);
+    const query = await embed('when does the stonechat prefer reviews', 'query');
+    const seenElsewhere = async () => (await searchByEmbedding(query, 10, 0, { visibleTo: 'example-open' })).some((r) => r.memory.id === habit.id);
+    assert(released.status === 0 && (await tagsOf(habit.id)).includes(scope.RELEASED_TAG) && (await seenElsewhere()),
+      `a released record is shown in another project's sessions (${released.stdout.trim().slice(0, 60)})`);
+    const again = run(['release', habit.id]);
+    const held = run(['hold', habit.id]);
+    assert(again.stdout.includes('already released') && held.status === 0 && !(await tagsOf(habit.id)).includes(scope.RELEASED_TAG) && !(await seenElsewhere()),
+      'releasing twice changes nothing, and hold takes it back');
+    const notPrivate = run(['release', open.id]);
+    const unknown = run(['release', randomUUID()]);
+    assert(notPrivate.status === 1 && notPrivate.stderr.includes('not in a private project') && !(await tagsOf(open.id)).includes(scope.RELEASED_TAG)
+      && unknown.status === 1 && unknown.stderr.includes('no record of yours'),
+      'a record that is not in a private project is not tagged, and an id that is not a record is an error');
+
+    // ── the team space is as far outside as a record can go ──
+    const refused = await errorOf(() => shareMemory(secret.id));
+    assert(refused.includes('private project') && !(await tagsOf(secret.id)).includes('sharedAs'),
+      `an unreleased record of a private project is not published (${refused.slice(0, 50)})`);
+    run(['release', secret.id]);
+    const published = await shareMemory(secret.id);
+    created.push(published.id);
+    assert(published.status === 'published', 'once released it may be published like any other');
+
+    // ── the doctor ──
+    const readable = doctor.checkPrivateProjects();
+    process.env.JARILO_PRIVATE_PROJECTS = 'not a project name!';
+    const broken = doctor.checkPrivateProjects();
+    assert(readable.level === 'ok' && readable.detail.startsWith('1 declared') && !readable.detail.includes('example-private')
+      && broken.level === 'fail' && !!broken.remedy,
+      'the doctor says how many are declared without naming them, and fails on a declaration it cannot read');
+  } finally {
+    if (savedDeclared === undefined) delete process.env.JARILO_PRIVATE_PROJECTS;
+    else process.env.JARILO_PRIVATE_PROJECTS = savedDeclared;
+    await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
+  }
+}
+
 // ── One version ─────────────────────────────────────────────────────
 
 async function testVersion() {
@@ -8115,6 +8192,7 @@ async function main() {
     await testPrivateProjectWrites();
     await testPrivateProjectInjection();
     await testPrivateProjectTools();
+    await testPrivateProjectOperator();
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,
