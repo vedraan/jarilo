@@ -86,6 +86,48 @@ async function teamRecord(id: string) {
 }
 
 /**
+ * The team's copy of one of the caller's own memories — if there is one and it
+ * really is theirs: the source points at it (`sharedAs`), and the copy points
+ * back (`publishedFrom`) and names the caller as its publisher. Anything less
+ * is not followed. A pointer is a payload field, and one field on a memory of
+ * mine must not be enough to reach a record somebody else published.
+ */
+async function ownCopyOf(sourceId: string) {
+  const [source] = await db.retrieve({ ids: [sourceId], with_payload: true });
+  const sharedAs = payloadOf(source).sharedAs;
+  if (typeof sharedAs !== 'string') return undefined;
+  const copy = await teamRecord(sharedAs);
+  const p = payloadOf(copy);
+  return copy && p.publishedFrom === sourceId && p.publishedBy === currentOwner() ? copy : undefined;
+}
+
+/**
+ * What happens to a memory happens to the team's copy of it.
+ *
+ *   external — the source turned out to have been saved after an outside read;
+ *              the copy is the same text for more readers, and takes the mark
+ *   withdraw — the source is being purged; the copy goes with it
+ *
+ * @returns how many copies were changed.
+ */
+export async function followPublished(sourceIds: string[], change: 'external' | 'withdraw'): Promise<number> {
+  let changed = 0;
+  for (const sourceId of sourceIds) {
+    const copy = await ownCopyOf(sourceId);
+    if (!copy) continue;
+    const id = copy.id;
+    if (change === 'external') {
+      await runAsOwner(TEAM_OWNER, () => db.setPayload({ points: [id], payload: { origin: 'external' }, wait: true }));
+    } else {
+      await runAsOwner(TEAM_OWNER, () => db.delete({ points: [id], wait: true }));
+    }
+    changed++;
+  }
+  if (changed) log.info('published copies followed their sources', { change, copies: changed });
+  return changed;
+}
+
+/**
  * Publish a copy of one of the caller's own facts.
  *
  * The copy carries who published it and which memory it came from; the
@@ -129,7 +171,9 @@ export async function shareMemory(
     content: oneLine(String(p.content ?? '')),
     tier: (p.tier as MemoryTier | undefined) ?? 'mid',
     tags: tags.filter(isPlainTag),
-    sessionId: String(p.sessionId ?? ''),
+    // Not the publisher's session id. Nothing that reads the copy needs it, and
+    // a session id is what addresses that person's pending transcript.
+    sessionId: 'published',
     importance: typeof p.importance === 'number' ? p.importance : undefined,
     embedding: vector,
     origin: (p.origin as MemoryOrigin | null | undefined) ?? undefined,

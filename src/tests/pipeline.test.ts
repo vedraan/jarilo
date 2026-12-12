@@ -6604,6 +6604,79 @@ async function testTeamAdmin() {
   }
 }
 
+// ── A published copy follows its source; links stay inside one owner ──
+
+async function testPublishedFollows() {
+  console.log('\n[team] A published copy follows its source, and a link joins only a caller\'s own memories');
+
+  const { runAsOwner } = await import('../owner.js');
+  const { shareMemory } = await import('../memory/team.js');
+  const { purgeSession } = await import('../ops/purge.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const payloadOf = async (id: string) =>
+    ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
+  const created: string[] = [];
+  const store = async (owner: string, content: string, extra: Record<string, unknown> = {}) => {
+    const memory = await as(owner, () => storeMemory({
+      content, tier: 'mid', tags: ['project:followtest'], sessionId: 's-followtest', importance: 0.7, ...extra,
+    } as Parameters<typeof storeMemory>[0]));
+    created.push(memory.id);
+    return memory;
+  };
+  const publish = async (owner: string, id: string) => {
+    const published = await as(owner, () => shareMemory(id));
+    created.push(published.id);
+    return published;
+  };
+
+  try {
+    // ── saved after an outside read, and published before the pipeline looked ──
+    const saved = await store('fol-ann', 'A forum thread says the wren scheduler skips leap seconds.', { origin: 'tool' });
+    const savedCopy = await publish('fol-ann', saved.id);
+    assert((await payloadOf(savedCopy.id))?.origin === 'tool' && (await payloadOf(savedCopy.id))?.sessionId === 'published',
+      "a copy starts with its source's origin, and does not carry the publisher's session id");
+    const attributed = await as('fol-ann', () => attributeToolWrites('fol-session-1', [{ id: saved.id, external: true }]));
+    assert(attributed.demoted === 1 && (await payloadOf(saved.id))?.origin === 'external' && (await payloadOf(savedCopy.id))?.origin === 'external',
+      "when the pipeline marks the source external, the team's copy is marked too");
+
+    // ── a purge takes the published copy with it ──
+    const session = `fol-session-${Date.now()}`;
+    const doomed = await store('fol-ann', 'The wren scheduler config lives in wren.yaml.', { sessionId: session });
+    const doomedCopy = await publish('fol-ann', doomed.id);
+    const kept = await store('fol-bob', 'The wren scheduler is owned by the batch team.');
+    const keptCopy = await publish('fol-bob', kept.id);
+    const purged = await as('fol-ann', () => purgeSession(session));
+    assert(purged.deleted === 1 && purged.withdrawn === 1 && !(await payloadOf(doomed.id)) && !(await payloadOf(doomedCopy.id)),
+      `purging a session withdraws what it had published (deleted ${purged.deleted}, withdrawn ${purged.withdrawn})`);
+    assert(!!(await payloadOf(keptCopy.id)), "and leaves another person's publication alone");
+
+    // ── a pointer alone reaches nothing ──
+    const forgedSession = `fol-forged-${Date.now()}`;
+    const forged = await store('fol-carol', 'A note of mine that claims to be published.',
+      { sessionId: forgedSession, origin: 'tool', extraPayload: { sharedAs: keptCopy.id } });
+    await as('fol-carol', () => attributeToolWrites('fol-session-2', [{ id: forged.id, external: true }]));
+    assert((await payloadOf(keptCopy.id))?.origin !== 'external',
+      "a memory that merely points at somebody else's publication cannot mark it external");
+    const forgedPurge = await as('fol-carol', () => purgeSession('fol-session-2'));
+    assert(forgedPurge.deleted === 1 && forgedPurge.withdrawn === 0 && !!(await payloadOf(keptCopy.id)),
+      `nor take it down by being purged (withdrawn ${forgedPurge.withdrawn})`);
+
+    // ── links ──
+    const a = await store('fol-ann', 'The wren scheduler runs on the batch cluster.');
+    const b = await store('fol-ann', 'The batch cluster is drained on Sundays.');
+    const linked = await as('fol-ann', () => callTool('memory_link', { sourceId: a.id, targetId: b.id, linkType: 'related_to' }));
+    assert(!linked.isError && linked.text.startsWith('Link created:'), `a caller links two of their own memories (${linked.text.slice(0, 50)})`);
+    const ontoTeam = await as('fol-ann', () => callTool('memory_link', { sourceId: a.id, targetId: keptCopy.id, linkType: 'related_to' }));
+    const others = await as('fol-bob', () => callTool('memory_link', { sourceId: a.id, targetId: b.id, linkType: 'related_to' }));
+    assert(ontoTeam.isError && ontoTeam.text.includes('must exist and be your own') && others.isError,
+      "a link onto a team record, or between somebody else's memories, is refused");
+    const nonsense = await as('fol-ann', () => callTool('memory_link', { sourceId: 'not-an-id', targetId: b.id, linkType: 'related_to' }));
+    assert(nonsense.isError && nonsense.text.includes('must exist and be your own'), 'and an id that is not one is refused, not a crash');
+  } finally {
+    await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
+  }
+}
+
 // ── The pipeline runs each session as its owner ─────────────────────
 
 async function testPipelineOwners() {
@@ -7296,6 +7369,7 @@ async function main() {
     await testShownText();
     await testTeamSpacePublish();
     await testTeamAdmin();
+    await testPublishedFollows();
     await testPipelineOwners();
     await testIdentities();
     await testClientInstaller();

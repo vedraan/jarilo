@@ -41,6 +41,7 @@ import { createLogger } from '../logger.js';
 import { maybeBackup } from '../ops/backup.js';
 import { isMain } from '../is-main.js';
 import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
+import { followPublished } from '../memory/team.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
 import {
@@ -674,7 +675,10 @@ export async function attributeToolWrites(
   const demote = tool.filter((id) => marked.has(String(id)));
   if (demote.length) {
     await db.setPayload({ points: demote, payload: { origin: 'external' } });
-    log.info('tool writes made after an outside read marked external', { sessionId, demoted: demote.length });
+    // A memory saved after an outside read may have been published in the same
+    // session, before this ran. The team's copy takes the mark too.
+    const copies = await followPublished(demote.map(String), 'external');
+    log.info('tool writes made after an outside read marked external', { sessionId, demoted: demote.length, copies });
   }
   return { saved: tool.length, demoted: demote.length };
 }

@@ -42,6 +42,7 @@ import { computeIntuitionSignals, formatIntuitionSignals } from '../memory/intui
 import { consolidateSession, type ExtractedMemory } from '../memory/consolidation.js';
 import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/team.js';
 import { callerIsAdmin } from '../owner.js';
+import { db } from '../memory/db.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { originMark, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
@@ -679,6 +680,23 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     },
     async ({ sourceId, targetId, linkType, strength }) => {
       log.info('memory_link called', { sourceId, targetId, linkType, strength });
+      // Both ends must be the caller's own. The link graph is one namespace for
+      // everyone who uses the store, and retrieval follows links: a link onto a
+      // record other people are shown puts the linked text in front of them
+      // too, and a hundred thousand links are walked at every injection.
+      await ensureCollection();
+      let own = new Set<string>();
+      try {
+        own = new Set((await db.ownedIds([sourceId, targetId])).map(String));
+      } catch {
+        // An id the store will not even look up is not the caller's either.
+      }
+      if (!own.has(sourceId) || !own.has(targetId)) {
+        return {
+          content: [{ type: 'text' as const, text: 'memory_link: both memories must exist and be your own. Nothing was linked.' }],
+          isError: true,
+        };
+      }
       const link = await storeLink({
         sourceId,
         targetId,

@@ -27,6 +27,7 @@ import { isMain } from '../is-main.js';
 import { db } from '../memory/db.js';
 import { isGoalTagged, isPatternTagged, type MemoryOrigin } from '../types/memory.js';
 import { isValidOwner, runAsOwner } from '../owner.js';
+import { followPublished } from '../memory/team.js';
 
 export interface SessionMemory {
   id: string;
@@ -132,10 +133,10 @@ function logLine(line: string): void {
 export async function purgeSession(
   sessionId: string,
   opts: { externalOnly?: boolean } = {},
-): Promise<{ deleted: number; restored: number; kept: number }> {
+): Promise<{ deleted: number; restored: number; kept: number; withdrawn: number }> {
   const all = await memoriesOfSession(sessionId);
   const doomed = all.filter((m) => !m.protected && (!opts.externalOnly || m.origin === 'external'));
-  if (!doomed.length) return { deleted: 0, restored: 0, kept: all.length };
+  if (!doomed.length) return { deleted: 0, restored: 0, kept: all.length, withdrawn: 0 };
 
   const doomedIds = new Set(doomed.map((m) => m.id));
   const replaced = [...new Set(doomed.filter((m) => m.active).flatMap((m) => m.supersedes))]
@@ -153,9 +154,13 @@ export async function purgeSession(
     }
   }
 
+  // What a purged memory had published goes with it: the team's copy is the
+  // same text shown to more people, and a search by session does not find it.
+  const withdrawn = await followPublished([...doomedIds], 'withdraw');
+
   await db.delete({ points: [...doomedIds], wait: true });
-  logLine(`purge session=${sessionId} deleted=${doomed.length} restored=${restored} external_only=${opts.externalOnly ? 1 : 0}`);
-  return { deleted: doomed.length, restored, kept: all.length - doomed.length };
+  logLine(`purge session=${sessionId} deleted=${doomed.length} restored=${restored} external_only=${opts.externalOnly ? 1 : 0} withdrawn=${withdrawn}`);
+  return { deleted: doomed.length, restored, kept: all.length - doomed.length, withdrawn };
 }
 
 function describe(memory: SessionMemory): string {
@@ -214,6 +219,7 @@ if (isMain(import.meta.url)) {
     const result = await scoped(() => purgeSession(sessionId, { externalOnly }));
     console.log(`Deleted ${result.deleted} record(s) of session ${sessionId}${externalOnly ? ' (external only)' : ''}; `
       + `${result.restored} memory(ies) they had replaced are active again; ${result.kept} record(s) of that session remain.`);
+    if (result.withdrawn) console.log(`${result.withdrawn} of them had been published: the team's copy was withdrawn too.`);
   }
   process.exit(0);
 }
