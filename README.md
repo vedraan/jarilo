@@ -537,7 +537,7 @@ stale build or an old gateway left detection off.
 | `memory_search` | Semantic search with optional link-following for multi-hop discovery |
 | `memory_consolidate` | End-of-session: store memories, create episode (with mood/surprises), promote, prune |
 | `memory_episodes` | Search session episodes (narrative summaries of past sessions) |
-| `memory_link` | Create an explicit typed link between two memories |
+| `memory_link` | Create an explicit typed link between two of the caller's own memories |
 | `memory_timeline` | Time-range queries: "what happened last week?" |
 | `memory_reflect` | Analyze memory health: contradictions, stale clusters, orphans |
 | `memory_intuition` | Check intuition signals: confidence, familiarity, patterns, and pattern tripwires that fired, by name |
@@ -873,6 +873,7 @@ extractor, the queue entry survives and the next `--sweep` retries it.
 | `JARILO_GATEWAY_HOST` | `172.17.0.1` | Bind address (the docker bridge) |
 | `JARILO_GATEWAY_PORT` | `8801` | Bind port |
 | `JARILO_GATEWAY` | `1` via `npm run gateway` | Disables CWD-based project tagging |
+| `JARILO_INGEST_LIMIT` | `60` | Transcript uploads one caller may make in ten minutes; past it the gateway answers 429 with `Retry-After` |
 | `JARILO_HOME` | `~/.jarilo` | Where `/ingest` writes transcripts and queue entries |
 | `QDRANT_COLLECTION` | `jarilo_memories` | Set explicitly to opt into isolation mode |
 | `REDIS_PREFIX` | `jarilo` | Set explicitly to opt into isolation mode |
@@ -901,6 +902,11 @@ npm run user -- revoke ann         # the token stops working; ann's memories sta
 Tokens are stored as SHA-256 hashes in `~/.jarilo/users.json` (mode 0600): a copy of that file
 lets nobody in. A user id is letters, digits and `. _ @ -`; it may not begin with `@`, and it
 may not be the operator's own owner id.
+
+An id is all that ties a memory to a person, and removing a user leaves their memories in the
+store. So `add` asks the store first and refuses an id that already owns memories — the new
+person would be handed all of them — unless you add `--inherit`. It also refuses when the
+store cannot be asked; `--inherit` skips the question.
 
 The operator's token (`JARILO_GATEWAY_TOKEN`) keeps working. It is the owner the installation
 is configured as — a team of one — with admin rights. A running gateway picks up a change to
@@ -937,7 +943,12 @@ would capture every session twice.
 
 From the moment a user is on record the gateway runs in strict mode: an operation outside
 somebody's scope is an error rather than a fall-back to the operator, and a record with no
-owner is shown to no one.
+owner is shown to no one. The extractor and `npm run purge` decide the same way, from the users
+file, wherever they are started — the host's own hooks start an extractor too.
+
+A memory that carries a mark — `(team: name)` or `(external)` — is always shown as ONE line,
+with only plain tags. Its text was written by somebody else, or drawn from a page, and a line
+break in it could otherwise pass for a separate, unmarked entry or a heading of the context.
 
 ### Publishing and withdrawing
 
@@ -957,6 +968,11 @@ never see it, so a session cannot merge into, replace or delete a team record. D
 detection ignores it, so saving privately what the team also knows is allowed. It is never
 promoted or pruned: a record stays until it is withdrawn.
 
+A published copy follows its source in two cases. If the pipeline later finds that the source
+was saved after an outside read and marks it `(external)`, the copy takes the mark. If the
+session that wrote the source is purged, the copy is withdrawn with it. Links (`memory_link`)
+join only a caller's own memories: a link onto a team record or somebody else's is refused.
+
 ### For the operator
 
 ```bash
@@ -974,7 +990,16 @@ tell who had already been told it.
 ### What to know before relying on it
 
 - Transcripts are extracted **on the gateway host**, under its own Claude login. Whoever
-  operates that host can read an uploaded transcript until it is pruned.
+  operates that host can read an uploaded transcript until it is pruned. The extraction call
+  itself gets no tools, starts no MCP server and does not inherit the gateway's token.
+- The gateway speaks **plain HTTP**. Its default address is the docker bridge of one machine.
+  For people on other machines, put it behind a reverse proxy that terminates TLS, or on a
+  private network (a VPN, a tailnet): a bearer token sent in clear is a token for anyone on
+  the path.
+- Uploads are limited per person — 60 in ten minutes, `JARILO_INGEST_LIMIT` — because each one
+  starts an extraction on the host. Uploaded transcripts, queue entries and the log are created
+  readable by the gateway's account only. A directory that already existed keeps its mode: on a
+  host that ran the gateway before, `chmod 700 ~/.jarilo/ingest ~/.jarilo/queue` once.
 - Signing in through a company identity provider is not built. `authenticate()` in
   `src/identity.ts` is the one place it would go.
 - Memory tools called from a teammate's machine are filed under project `unknown` unless the
@@ -1023,7 +1048,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1182 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1216 tests)
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
@@ -1067,7 +1092,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1182 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1216 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)

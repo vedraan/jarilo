@@ -69,7 +69,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1182 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1216 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -93,7 +93,7 @@ src/
 | `memory_search` | Semantic search with optional multi-hop link-following |
 | `memory_consolidate` | End-of-session: store memories, create episode (mood/surprises), promote, prune |
 | `memory_episodes` | Search session episodes (narrative summaries) |
-| `memory_link` | Create explicit typed link between two memories |
+| `memory_link` | Create explicit typed link between two of the caller's own memories |
 | `memory_timeline` | Time-range queries ("what happened last week?") |
 | `memory_reflect` | Analyze memory health: contradictions, stale clusters, orphans |
 | `memory_intuition` | Check intuition signals: confidence, familiarity, patterns |
@@ -546,8 +546,11 @@ src/
   `runOne` wraps `processSession` in the entry's owner (absent → `configuredOwner()`, which is
   every entry the host's own hook writes), drops an entry naming an invalid owner instead of
   retrying it for ever, and the sweep's promote+prune run once per owner from `db.listOwners()`
-  (a facet on the `owner` index; ADMINISTRATION, like `rawQdrant()`), skipping `@team`. The
-  extractor inherits strict mode from the gateway's environment
+  (a facet on the `owner` index; ADMINISTRATION, like `rawQdrant()`), skipping `@team`. Strict
+  mode is decided in ONE place, `strictWhenShared()` in identity.ts: the gateway asks on every
+  request, the extractor and `npm run purge` once when they start. Inheriting it from the
+  gateway's environment was not enough — the host's own hook starts an extractor with no gateway
+  above it, and its sweep runs whatever the gateway left queued
 - The team space is the reserved owner `TEAM_OWNER` (`@team`). Reads take `{ shared }` at the data
   layer (`db.query`, `db.retrieve`; `ownedFilter(filter, shared)`), set through
   `SearchFilters.includeShared` ONLY where memory is shown: `gatherContext` and `memory_search`.
@@ -611,10 +614,50 @@ src/
   injection through `/mcp`, a transcript upload through the container hook, extraction, and the next
   session's injection seeing what was said. The parity tests use a stub gateway; this is the only
   test of the process a container actually talks to
+- A MARKED memory is shown as one line. `shownContent()` / `shownTags()` in types/memory.ts
+  collapse every whitespace run (newlines included) and keep only plain tags (`isPlainTag`)
+  whenever `originMark(m)` is non-empty — team or external — in `formatMemory` (the snippet too)
+  and the four listings in server-core.ts; `shareMemory` stores the copy already flattened. Text
+  somebody else wrote could otherwise carry a newline plus `- [mid|…]` or a `## ` heading and be
+  read as an unmarked entry of the reader's own. An independent review found this, not the
+  tests. The reader's own unmarked memories are rendered as stored
+- Nothing a request does may end the gateway. `new URL()` throws on a target such as `//`, and an
+  exception that escapes the async listener is an unhandled rejection, which ends the process —
+  for everybody, from one request by anyone holding a token. URL parsing answers 400,
+  `authenticate()` is wrapped (an error there refuses the request), and the
+  `runAsOwner(… serve …)` call has a last catch that answers 500. `/ingest` is limited per owner:
+  `JARILO_INGEST_LIMIT` (60) uploads in a ten-minute sliding window, then 429 with `Retry-After`,
+  because every upload starts an extractor and model calls on the operator's login. Uploaded
+  transcripts and queue entries are written 0600 in 0700 directories (a mode applies on creation
+  only), the logger chmods `jarilo.log` to 0600 once per process, and the intuition baseline
+  cache is keyed by owner
+- A published copy follows its source. `followPublished(ids, 'external' | 'withdraw')` in team.ts
+  is called by `attributeToolWrites` (a save demoted after an outside read marks its team copy
+  external too — the copy may have been published in the same session, before the pipeline
+  looked) and by `purgeSession` (the copy is withdrawn; the result and the log line carry
+  `withdrawn`). It follows only a copy that is really the caller's: the source's `sharedAs` names
+  it AND the copy's `publishedFrom` is that source AND its `publishedBy` is the caller. A
+  `sharedAs` field alone reaches nothing — it is a payload field, and a tool can write those.
+  Team copies carry `sessionId: 'published'`, never the publisher's session id. `memory_link`
+  requires both ids to be the caller's own (`db.ownedIds`): the link graph is one Redis
+  namespace and retrieval follows links
+- The extraction call is sealed. `--disallowed-tools '*'` leaves the model no tool;
+  `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` starts no MCP server (without it Claude
+  Code still connected every server the operator had registered — ten measured, 3.6 s a call
+  against 2.2 s); and `JARILO_GATEWAY_TOKEN` is deleted from the child's environment.
+  `npm run user -- add` refuses an id that already owns memories (`db.listOwners()`; a removed
+  user's memories stay under their id) unless `--inherit`, and refuses when the store cannot be
+  asked. `assertNewUser()` runs first, so an id that could never be added gets its own reason
+- Dropping a payload index while writes wait for a background flush can make Qdrant 1.17.0 refuse
+  the NEXT snapshot: HTTP 500, "last background flush failed: Failed to flush payload_index".
+  Measured on a scratch collection: 1 in 14 after a drop, 0 in 30 after index creation only, and
+  gone a quarter of a second later. The store never drops an index. The suite's index test does,
+  to stand in for an old collection, so it runs after every test that takes a snapshot — keep it
+  there. It killed one whole suite run with no Results line before it was understood
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1182 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1216 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
@@ -692,6 +735,7 @@ Manual run: `node dist/pipeline/extract.js --session <id>` or `--sweep`.
 | `JARILO_GATEWAY` | *(unset)* | `1` disables CWD-based project tagging (gateway mode) |
 | `JARILO_GATEWAY_TOKEN` | *(none — required for gateway)* | Bearer token; gateway refuses to start without it |
 | `JARILO_GATEWAY_HOST` / `JARILO_GATEWAY_PORT` | `172.17.0.1` / `8801` | Gateway bind address |
+| `JARILO_INGEST_LIMIT` | `60` | Transcript uploads one owner may make in ten minutes before the gateway answers 429 |
 
 ## Performance (measured at 5.6K vectors)
 - Embedding: ~20ms (GPU, warm)
