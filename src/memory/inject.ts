@@ -39,6 +39,7 @@ import { computeIntuitionSignals, formatIntuitionSignals } from './intuition.js'
 import type { IntuitionSignals } from './intuition.js';
 import type { Memory } from '../types/memory.js';
 import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, originMark } from '../types/memory.js';
+import { recordShown } from './team.js';
 import type { Episode } from '../types/memory.js';
 import { calculateImportance } from './decay.js';
 import { listPatterns, recentPatternStats } from './patterns.js';
@@ -609,6 +610,15 @@ export async function gatherContext(
     ...crossProjectLinked.map((r) => r.memory.id),
   ];
   await touchDisplayed(allShownIds);
+
+  // Which team records this reader has now been told. See recordShown.
+  recordShown(
+    [...uniqueDirect, ...uniqueLinked, ...crossProjectDirect, ...crossProjectLinked]
+      .filter((r) => r.memory.publishedBy)
+      .map((r) => r.memory.id),
+    'injection',
+    project,
+  );
 
   // ── Step 7: Fetch active goals (in parallel with nothing — fast scroll) ──
   // Goals are deliberately NOT touched. Their staleness now comes from

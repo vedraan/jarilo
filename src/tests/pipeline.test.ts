@@ -6343,6 +6343,78 @@ async function testTeamSpacePublish() {
   }
 }
 
+// ── The team space, for the operator ────────────────────────────────
+
+async function testTeamAdmin() {
+  console.log('\n[team] The team space, for the operator: who was shown what, a command, and purge for a named owner');
+
+  const { runAsOwner, configuredOwner } = await import('../owner.js');
+  const { shareMemory, shownTo } = await import('../memory/team.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const mk = (content: string, extra: Record<string, unknown> = {}) =>
+    storeMemory({ content, tier: 'mid', tags: ['project:teamadmin'], sessionId: 's-teamadmin', importance: 0.8, ...extra });
+  const exists = async (id: string) =>
+    ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
+  const run = (script: string, args: string[], env: Record<string, string> = {}) =>
+    spawnSync('node', [script, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env } });
+  const shownFile = join(process.env.JARILO_HOME!, 'shown.log');
+  const created: string[] = [];
+
+  try {
+    // ── a showing is recorded: who, when, where, which — never what ──
+    const fact = await as('adm-ann', () => mk('The plover queue drains every ninety seconds.'));
+    const published = await as('adm-ann', () => shareMemory(fact.id));
+    created.push(fact.id, published.id);
+    await as('adm-carol', () => buildContextBundle('how often does the plover queue drain', 20, 'teamadmin', { consolidate: false }));
+    await as('adm-carol', () => callTool('memory_search', { query: 'how often does the plover queue drain' }));
+    const showings = shownTo(published.id);
+    assert(showings.length === 2 && showings.every((s) => s.owner === 'adm-carol')
+      && showings[0].where === 'injection' && showings[1].where === 'search',
+      `each showing of a team record is recorded, with who and where (got ${JSON.stringify(showings.map((s) => `${s.owner}/${s.where}`))})`);
+    const logText = readFileSync(shownFile, 'utf8');
+    assert(!logText.includes('plover queue') && (statSync(shownFile).mode & 0o777) === 0o600,
+      'the record holds ids and never content, and is readable by its owner only');
+    const annsOwn = shownTo(fact.id);
+    assert(annsOwn.length === 0, "a reader's own memories are nobody's business: showing them is not recorded");
+
+    // ── the operator's command ──
+    const listed = run('dist/ops/team.js', []);
+    assert(listed.status === 0 && listed.stdout.includes(published.id) && listed.stdout.includes('adm-ann')
+      && listed.stdout.includes('plover queue drains'),
+      `npm run team lists what is published, and by whom (exit ${listed.status})`);
+    const shown = run('dist/ops/team.js', ['shown', published.id]);
+    assert(shown.status === 0 && shown.stdout.includes('adm-carol') && shown.stdout.includes('(injection)') && shown.stdout.includes('(search)'),
+      'npm run team -- shown says who has been told a record');
+    const withdrawn = run('dist/ops/team.js', ['withdraw', published.id]);
+    assert(withdrawn.status === 0 && withdrawn.stdout.includes('Withdrawn from the team space') && withdrawn.stdout.includes('Already shown to: adm-carol')
+      && !(await exists(published.id)) && !!(await exists(fact.id)),
+      `npm run team -- withdraw removes the record, says who had already seen it, and leaves the publisher's own (exit ${withdrawn.status})`);
+    const missing = run('dist/ops/team.js', ['withdraw', published.id]);
+    assert(missing.status === 1 && missing.stderr.includes('nothing in the team space'), 'withdrawing what is not there exits 1 and says so');
+
+    // ── purge, for a named owner ──
+    const session = `adm-session-${Date.now()}`;
+    const annOutside = await as('adm-ann', () => mk('A wiki page says the plover queue is capped at 5000.', { sessionId: session, origin: 'external' }));
+    const annOwn = await as('adm-ann', () => mk('The plover queue alarms page the platform team.', { sessionId: session, origin: 'session' }));
+    const operators = await mk('The plover queue dashboard lives on the ops board.', { sessionId: session, origin: 'external' });
+    created.push(annOutside.id, annOwn.id, operators.id);
+    const looked = run('dist/ops/purge.js', ['--owner', 'adm-ann', '--session', session]);
+    assert(looked.status === 0 && looked.stdout.includes('left 2 record(s), 1 of them from outside content'),
+      `purge --owner lists that person's records of the session (${looked.stdout.split('\n').find((l) => l.startsWith('Session'))?.slice(0, 110)})`);
+    const purged = run('dist/ops/purge.js', ['--owner', 'adm-ann', '--session', session, '--delete', '--external-only']);
+    assert(purged.status === 0 && !(await exists(annOutside.id)) && !!(await exists(annOwn.id)) && !!(await exists(operators.id)),
+      `and deletes only theirs: the same session id under another owner is untouched (exit ${purged.status})`);
+    const unsaid = run('dist/ops/purge.js', ['--session', session], { JARILO_REQUIRE_OWNER_CONTEXT: '1' });
+    assert(unsaid.status === 2 && unsaid.stderr.includes('say whose records with --owner'),
+      'in a store several people share, purge refuses to guess whose records are meant');
+    assert(run('dist/ops/purge.js', ['--owner', 'not a valid owner!', '--session', session]).status === 2
+      && (await exists(operators.id))?.owner === configuredOwner(),
+      'an owner id that cannot be one is refused');
+  } finally {
+    await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
+  }
+}
+
 // ── The pipeline runs each session as its owner ─────────────────────
 
 async function testPipelineOwners() {
@@ -6904,6 +6976,7 @@ async function main() {
     await testToolWrites();
     await testTeamSpaceReads();
     await testTeamSpacePublish();
+    await testTeamAdmin();
     await testPipelineOwners();
     await testIdentities();
     await testPurge();

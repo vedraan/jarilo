@@ -11,6 +11,9 @@
 // it. Episodes, goals and patterns are never published — they are one person's
 // narrative, commitments and tripwires, not knowledge.
 
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { db } from './db.js';
 import { findNearDuplicate, storeMemory } from './store.js';
 import { currentOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
@@ -28,6 +31,54 @@ const payloadOf = (point: { payload?: Payload | null } | undefined): Payload => 
 
 const strings = (value: unknown): string[] =>
   (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []);
+
+const shownLog = (): string => join(process.env.JARILO_HOME || join(homedir(), '.jarilo'), 'shown.log');
+
+/**
+ * Note which team records a reader was just shown: one JSON line per showing —
+ * who, when, where and the ids. Never content.
+ *
+ * A published record reaches other people. When one is withdrawn because it was
+ * wrong, or worse, this is how its publisher or an admin finds out who has
+ * already been told it. A reader's own memories are their own business and are
+ * not logged.
+ *
+ * Never throws: a log must not be the reason memory is not shown.
+ */
+export function recordShown(ids: string[], where: 'injection' | 'search', project?: string): void {
+  if (!ids.length) return;
+  try {
+    const file = shownLog();
+    mkdirSync(join(file, '..'), { recursive: true });
+    const line = { at: new Date().toISOString(), owner: currentOwner(), where, ...(project ? { project } : {}), ids };
+    appendFileSync(file, `${JSON.stringify(line)}\n`, { mode: 0o600 });
+  } catch {
+    // Unwritable log, or no owner to name: the showing itself is what matters.
+  }
+}
+
+/** Every recorded showing of one team record, oldest first. */
+export function shownTo(id: string): Array<{ at: string; owner: string; where: string }> {
+  let text = '';
+  try {
+    text = readFileSync(shownLog(), 'utf8');
+  } catch {
+    return [];
+  }
+  const out: Array<{ at: string; owner: string; where: string }> = [];
+  for (const raw of text.split('\n')) {
+    if (!raw.includes(id)) continue;
+    try {
+      const line = JSON.parse(raw) as { at?: unknown; owner?: unknown; where?: unknown; ids?: unknown };
+      if (Array.isArray(line.ids) && line.ids.includes(id)) {
+        out.push({ at: String(line.at ?? ''), owner: String(line.owner ?? ''), where: String(line.where ?? '') });
+      }
+    } catch {
+      // A partial line from a write in progress.
+    }
+  }
+  return out;
+}
 
 /** A record of the team space by id, or nothing. */
 async function teamRecord(id: string) {

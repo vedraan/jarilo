@@ -40,7 +40,7 @@ import { storeLink } from '../cache/redis.js';
 import { generateReflectionReport, formatReflectionReport } from '../memory/reflection.js';
 import { computeIntuitionSignals, formatIntuitionSignals } from '../memory/intuition.js';
 import { consolidateSession, type ExtractedMemory } from '../memory/consolidation.js';
-import { shareMemory, unshareMemory, TeamError } from '../memory/team.js';
+import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/team.js';
 import { callerIsAdmin } from '../owner.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { originMark } from '../types/memory.js';
@@ -443,6 +443,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         if (!direct.length && !linked.length) {
           return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
         }
+        recordShown([...direct, ...linked].filter((r) => r.memory.publishedBy).map((r) => r.memory.id), 'search');
 
         const parts: string[] = [];
         if (direct.length) {
@@ -469,6 +470,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
       }
 
+      recordShown(results.filter((r) => r.memory.publishedBy).map((r) => r.memory.id), 'search');
       const formatted = results.map((r, i) => {
         const m = r.memory;
         const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';

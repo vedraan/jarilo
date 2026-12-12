@@ -6,6 +6,8 @@
 //   npm run purge -- --session <id> --delete      delete it
 //   npm run purge -- --session <id> --delete --external-only
 //                                                 delete only what came from outside content
+//   npm run purge -- --owner <id> ...             the same, for one person's records, in a
+//                                                 store several people share
 //
 // The case this exists for: a session read something hostile — a page, a
 // ticket, a pasted document — and by the time anyone notices, the capture
@@ -24,6 +26,7 @@ import { join } from 'node:path';
 import { isMain } from '../is-main.js';
 import { db } from '../memory/db.js';
 import { isGoalTagged, isPatternTagged, type MemoryOrigin } from '../types/memory.js';
+import { isValidOwner, runAsOwner } from '../owner.js';
 
 export interface SessionMemory {
   id: string;
@@ -167,14 +170,26 @@ if (isMain(import.meta.url)) {
   const at = args.indexOf('--session');
   const sessionId = at === -1 ? undefined : args[at + 1];
   const externalOnly = args.includes('--external-only');
+  const ownerAt = args.indexOf('--owner');
+  const owner = ownerAt === -1 ? undefined : args[ownerAt + 1];
 
   if (at !== -1 && !sessionId) {
     console.error('--session needs a session id');
     process.exit(2);
   }
+  if (ownerAt !== -1 && !isValidOwner(owner)) {
+    console.error('--owner needs an owner id');
+    process.exit(2);
+  }
+  if (!owner && process.env.JARILO_REQUIRE_OWNER_CONTEXT === '1') {
+    console.error('This store is shared by several people: say whose records with --owner <id>.');
+    process.exit(2);
+  }
+  // In a store several people share, the operator names whose records to act on.
+  const scoped = <T>(fn: () => Promise<T>): Promise<T> => (owner ? runAsOwner(owner, fn) : fn());
 
   if (!sessionId) {
-    const sessions = await sessionsWithExternal();
+    const sessions = await scoped(() => sessionsWithExternal());
     if (!sessions.length) {
       console.log('No session has left a memory drawn from outside content.');
     } else {
@@ -185,7 +200,7 @@ if (isMain(import.meta.url)) {
       console.log('\nnpm run purge -- --session <id>   shows what one of them left. Nothing is changed without --delete.');
     }
   } else if (!args.includes('--delete')) {
-    const memories = await memoriesOfSession(sessionId);
+    const memories = await scoped(() => memoriesOfSession(sessionId));
     if (!memories.length) {
       console.log(`Session ${sessionId} left nothing in memory.`);
     } else {
@@ -196,7 +211,7 @@ if (isMain(import.meta.url)) {
       if (memories.some((m) => m.protected)) console.log('Lines marked "kept" are goals or patterns: a purge never deletes those.');
     }
   } else {
-    const result = await purgeSession(sessionId, { externalOnly });
+    const result = await scoped(() => purgeSession(sessionId, { externalOnly }));
     console.log(`Deleted ${result.deleted} record(s) of session ${sessionId}${externalOnly ? ' (external only)' : ''}; `
       + `${result.restored} memory(ies) they had replaced are active again; ${result.kept} record(s) of that session remain.`);
   }
