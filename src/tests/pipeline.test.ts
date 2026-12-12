@@ -5940,9 +5940,20 @@ async function testGatewayRobustness() {
     assert(modeOf(join(gatewayHome, 'ingest', 'gwsafe-0001.jsonl')) === '600' && modeOf(join(gatewayHome, 'ingest')) === '700'
       && modeOf(join(gatewayHome, 'queue')) === '700',
       `an uploaded transcript is readable by the gateway's account only (file ${modeOf(join(gatewayHome, 'ingest', 'gwsafe-0001.jsonl'))}, directory ${modeOf(join(gatewayHome, 'ingest'))})`);
+    // A request that fails validation takes no slot: the count below would be off by one.
+    const empty = await fetch(`${base}/ingest?session=gwsafe-empty&project=gwsafe`, {
+      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/x-ndjson' }, body: '',
+    });
     const third = await upload('gwsafe-0003');
-    assert(third.status === 429 && third.headers.get('retry-after') === '600' && !existsSync(join(gatewayHome, 'ingest', 'gwsafe-0003.jsonl')),
-      `past the limit an owner is told to come back later, and nothing is stored or started (status ${third.status})`);
+    const thirdAnswer = await third.json() as { status?: string; deferred?: boolean };
+    assert(empty.status === 400 && third.status === 202 && thirdAnswer.deferred === true && existsSync(join(gatewayHome, 'ingest', 'gwsafe-0003.jsonl')),
+      `past the limit an upload is still stored and queued, with no extractor of its own: nothing a session said is dropped (status ${third.status}, deferred ${String(thirdAnswer.deferred)})`);
+    const more: number[] = [];
+    for (let n = 4; n <= 20; n++) more.push((await upload(`gwsafe-${String(n).padStart(4, '0')}`)).status);
+    const flood = await upload('gwsafe-0021');
+    assert(more.every((status) => status === 202) && flood.status === 429 && flood.headers.get('retry-after') === '600'
+      && !existsSync(join(gatewayHome, 'ingest', 'gwsafe-0021.jsonl')),
+      `at ten times the limit an owner is told to come back later, and that upload is not stored (status ${flood.status})`);
     assert((await listTools()).status === 200, 'the limit is on uploads: memory tools keep working');
 
     assert(existsSync(gatewayLogFile) && modeOf(gatewayLogFile) === '600', `the log, which quotes memory, is private too (mode ${existsSync(gatewayLogFile) ? modeOf(gatewayLogFile) : 'absent'})`);

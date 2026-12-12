@@ -72,25 +72,43 @@ const JARILO_HOME = process.env.JARILO_HOME ?? `${process.env.HOME}/.jarilo`;
  */
 const EXTRACTOR = fileURLToPath(new URL('../pipeline/extract.js', import.meta.url));
 
-/** Uploads one owner may make inside the window before the gateway answers "later". */
-const INGEST_LIMIT = Math.max(1, Math.floor(Number(process.env.JARILO_INGEST_LIMIT)) || 60);
+/**
+ * How many of one owner's uploads may START an extractor inside the window.
+ * `JARILO_INGEST_LIMIT=0` switches the limit off; anything unreadable is the default.
+ */
+function ingestLimit(): number {
+  const raw = (process.env.JARILO_INGEST_LIMIT ?? '').trim();
+  const n = Math.floor(Number(raw));
+  if (raw === '' || !Number.isFinite(n) || n < 0) return 60;
+  return n === 0 ? Infinity : n;
+}
+const INGEST_LIMIT = ingestLimit();
+/** Ten times that many are ACCEPTED. The limit above bounds processes; this one bounds the disk. */
+const INGEST_HARD_LIMIT = INGEST_LIMIT * 10;
 const INGEST_WINDOW_MS = 10 * 60 * 1000;
 const recentIngests = new Map<string, number[]>();
 
 /**
- * One owner's uploads, counted over ten minutes.
+ * One owner's accepted uploads inside the last ten minutes.
  *
- * Every upload starts an extractor — a node process, and model calls on the
- * operator's login — so an owner who posted in a loop would spend the host on
+ * Every upload used to start an extractor — a node process, and model calls on
+ * the operator's login — so an owner who posted in a loop spent the host on
  * everyone's behalf. A session uploads twice in ordinary use: before a
  * compaction and when it ends.
  */
-function ingestAllowed(owner: string, now: number = Date.now()): boolean {
+function recentUploads(owner: string, now: number = Date.now()): number[] {
   const recent = (recentIngests.get(owner) ?? []).filter((at) => now - at < INGEST_WINDOW_MS);
-  const allowed = recent.length < INGEST_LIMIT;
-  if (allowed) recent.push(now);
+  if (recent.length) recentIngests.set(owner, recent);
+  else recentIngests.delete(owner);
+  return recent;
+}
+
+/** Count one accepted upload; answers how many this owner now has in the window. */
+function countUpload(owner: string, now: number = Date.now()): number {
+  const recent = recentUploads(owner, now);
+  recent.push(now);
   recentIngests.set(owner, recent);
-  return allowed;
+  return recent.length;
 }
 
 function readBody(req: import('node:http').IncomingMessage, limit: number): Promise<string> {
@@ -194,8 +212,10 @@ async function handleIngest(
     return;
   }
 
-  if (!ingestAllowed(currentOwner())) {
-    log.warn('ingest refused: too many uploads from one owner', { owner: currentOwner(), limit: INGEST_LIMIT });
+  // Refused only far past the limit: this bound is for the disk. Nothing is
+  // counted yet — a request that fails the checks below takes no slot.
+  if (recentUploads(currentOwner()).length >= INGEST_HARD_LIMIT) {
+    log.warn('ingest refused: far too many uploads from one owner', { owner: currentOwner(), limit: INGEST_HARD_LIMIT });
     res.setHeader('Retry-After', String(INGEST_WINDOW_MS / 1000));
     plainError(res, 429, 'Too many uploads; try again later');
     return;
@@ -231,15 +251,25 @@ async function handleIngest(
     return;
   }
 
-  spawnExtractor(sessionId);
+  // Stored and queued either way. Past the limit it gets no extractor of its
+  // own: the entry waits for the next sweep, which every extractor runs first.
+  // Refusing the upload instead lost the session — the hook that sends it does
+  // not retry, and every container of one operator shares one owner.
+  const deferred = countUpload(currentOwner()) > INGEST_LIMIT;
+  if (deferred) {
+    log.warn('extractor not started: too many uploads from one owner; queued for the next sweep', { sessionId, owner: currentOwner() });
+  } else {
+    spawnExtractor(sessionId);
+  }
 
-  log.info('transcript ingested', { sessionId, project, owner: currentOwner(), bytes: Buffer.byteLength(body) });
+  log.info('transcript ingested', { sessionId, project, owner: currentOwner(), bytes: Buffer.byteLength(body), deferred });
   res.writeHead(202, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({
     status: 'queued',
     sessionId,
     project,
     bytes: Buffer.byteLength(body),
+    ...(deferred ? { deferred: true } : {}),
   }));
 }
 
@@ -299,8 +329,9 @@ async function serve(
   // Tear both down when the response finishes, or a long-lived gateway leaks
   // one server per request.
   res.on('close', () => {
-    void transport.close();
-    void server.close();
+    // Nobody awaits these, so a rejection here would be nobody's to catch.
+    void transport.close().catch(() => undefined);
+    void server.close().catch(() => undefined);
   });
 
   try {
@@ -330,6 +361,14 @@ async function main(): Promise<void> {
     );
     process.exit(1);
   }
+
+  // The last line of defence. Everything a request does is inside a try, but a
+  // promise nobody awaited — inside a dependency, on a socket that closed — is
+  // outside all of them, and node's answer to an unhandled rejection is to end
+  // the process, for everyone. It is logged, and survived.
+  process.on('unhandledRejection', (reason) => {
+    log.error('unhandled rejection survived', { error: reason instanceof Error ? reason.message : String(reason) });
+  });
 
   const httpServer = createServer(async (req, res) => {
     const auth = req.headers.authorization ?? '';
