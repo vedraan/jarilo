@@ -253,8 +253,8 @@ export default async function (kit: TestKit): Promise<void> {
   const requeued = await run(['--requeue'], { QC_SEEN: seen, QC_ENTRY: entryFile(retry) });
   const asRun = JSON.parse(text(seen) || '{}') as Record<string, unknown>;
   kit.assert(requeued.status === 0 && requeued.stdout.includes('requeued 1 entry')
-    && asRun.sessionId === retry && !('attempts' in asRun) && !('lastAttemptAt' in asRun),
-    `--requeue says how many it moved and brings the entry back without attempts (${requeued.stdout.trim()})`);
+    && asRun.sessionId === retry && asRun.attempts === 1,
+    `--requeue says how many it moved and brings the entry back with its attempts cleared: the run that follows is the first (${requeued.stdout.trim()})`);
   kit.assert(logged(retry, SUCCEEDED).length === 1 && !existsSync(failedFile(retry)) && !existsSync(entryFile(retry)),
     'and then sweeps: with a model that now answers, the entry is processed');
 

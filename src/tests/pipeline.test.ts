@@ -6124,14 +6124,13 @@ async function testOriginPipeline() {
 
   assert(counts.add === 4 && counts.update === 1 && counts.delete === 0 && counts.noop === 0,
     `three verdicts refused and stored as ADDs, and none taken from the wrong call (add ${counts.add}, update ${counts.update}, delete ${counts.delete}, noop ${counts.noop})`);
-  assert(arbitrationPrompts.length === 3
+  assert(arbitrationPrompts.length === 2
     && !arbitrationPrompts[0].includes('800 rows') && !arbitrationPrompts[0].includes('no longer batches')
     && !arbitrationPrompts[0].includes(outsideTarget.content) && arbitrationPrompts[0].includes('owned by the data team')
     && arbitrationPrompts[1].includes('800 rows') && !arbitrationPrompts[1].includes('owned by the data team'),
     "the session's own facts are arbitrated in a call that holds no outside text — no outside fact, no external memory — and the outside facts in a second one");
-  assert(arbitrationPrompts[2]?.includes(outsideTarget.content) === true && arbitrationPrompts[2].includes('30 requests per minute')
-    && !arbitrationPrompts[2].includes('800 rows') && !arbitrationPrompts[2].includes('owned by the data team'),
-    'the fact that reads like an external memory is then asked about in a third call, which holds that fact and that memory and nothing else');
+  assert(arbitrationPrompts[2] === undefined,
+    'no third call: the one external memory the fact reads like is being replaced by this run, so there is nothing to ask about');
   const rewrite = memories.find((m) => m.content === 'The quasar exporter batch size is 800 rows.');
   assert(!!rewrite && !rewrite.supersedes && rewrite.origin === 'external',
     'an external fact may not UPDATE a trusted memory: it is stored beside it, marked external');

@@ -95,8 +95,8 @@ export interface TranscriptSlice {
   /** Only the external messages, each run led by what the user last typed. '' when there are none. */
   externalText: string;
   /**
-   * Memories the session saved itself, through memory_save, within the lines
-   * read: the id the tool answered with, and whether the call was made after
+   * Memories the session saved itself, through memory_save or memory_consolidate,
+   * within the lines read: each id the tool answered with, and whether the call was made after
    * the session read something the user was never shown — a page, another
    * tool, another session. A paste does not count here: the user chose that
    * text and typed the request around it.
@@ -240,17 +240,22 @@ function isCommandPlumbing(text: string): boolean {
   return /^<(command-name|command-message|command-args|local-command-stdout|local-command-caveat|task-notification|bash-input|bash-stdout|bash-stderr)>/.test(text.trim());
 }
 
-/** The tool whose result names the memory it stored. */
-const SAVE_TOOL = 'mcp__jarilo__memory_save';
-const SAVED_ID = /^Memory saved: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/;
+/** The tools whose results name the memories they stored. */
+const WRITE_TOOLS = { mcp__jarilo__memory_save: 'save', mcp__jarilo__memory_consolidate: 'consolidate' } as const;
+type WriteTool = (typeof WRITE_TOOLS)[keyof typeof WRITE_TOOLS];
+
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const SAVED_ID = new RegExp(`^Memory saved: (${UUID})\\b`);
+const CONSOLIDATED = 'Consolidation complete: ';
+const STORED_LINE = new RegExp(`^Stored: (${UUID})$`, 'gm');
 
 /**
- * The id a memory_save result answered with, or nothing. Only that exact
- * opening counts: a near-duplicate notice names a memory too — the one that
- * was NOT written.
+ * The ids a write tool's result answered with. Only the exact shapes count, and
+ * each only for its own tool: a result that opens as that tool's success does.
+ * A near-duplicate notice names a memory too — the one that was NOT written.
  */
-function savedMemoryId(content: unknown): string | undefined {
-  const text = typeof content === 'string'
+function writtenIds(content: unknown): Record<WriteTool, string[]> {
+  const text = (typeof content === 'string'
     ? content
     : Array.isArray(content)
       ? content
@@ -258,8 +263,12 @@ function savedMemoryId(content: unknown): string | undefined {
             ? (part as { text: string }).text
             : ''))
           .join('\n')
-      : '';
-  return SAVED_ID.exec(text.trim())?.[1];
+      : '').trim();
+  const saved = SAVED_ID.exec(text)?.[1];
+  return {
+    save: saved ? [saved] : [],
+    consolidate: text.startsWith(CONSOLIDATED) ? [...text.matchAll(STORED_LINE)].map((m) => m[1]) : [],
+  };
 }
 
 /** Pull the text out of a message's content, which is either a string or a block array. */
@@ -268,22 +277,22 @@ function extractText(content: unknown): {
   toolNames: string[];
   externalCall: boolean;
   hasToolResult: boolean;
-  /** tool_use ids of the memory_save calls in this message. */
-  saveCalls: string[];
-  /** What memory_save results in this message answered with. */
-  saved: Array<{ toolUseId: string; memoryId: string }>;
+  /** The memory_save and memory_consolidate calls in this message. */
+  writeCalls: Array<{ id: string; tool: WriteTool }>;
+  /** What the tool results in this message name, should they answer such a call. */
+  results: Array<{ toolUseId: string; ids: Record<WriteTool, string[]> }>;
 } {
   if (typeof content === 'string') {
-    return { text: content, toolNames: [], externalCall: false, hasToolResult: false, saveCalls: [], saved: [] };
+    return { text: content, toolNames: [], externalCall: false, hasToolResult: false, writeCalls: [], results: [] };
   }
   if (!Array.isArray(content)) {
-    return { text: '', toolNames: [], externalCall: false, hasToolResult: false, saveCalls: [], saved: [] };
+    return { text: '', toolNames: [], externalCall: false, hasToolResult: false, writeCalls: [], results: [] };
   }
 
   const parts: string[] = [];
   const toolNames: string[] = [];
-  const saveCalls: string[] = [];
-  const saved: Array<{ toolUseId: string; memoryId: string }> = [];
+  const writeCalls: Array<{ id: string; tool: WriteTool }> = [];
+  const results: Array<{ toolUseId: string; ids: Record<WriteTool, string[]> }> = [];
   let externalCall = false;
   let hasToolResult = false;
 
@@ -295,19 +304,22 @@ function extractText(content: unknown): {
     } else if (b.type === 'tool_use' && typeof b.name === 'string') {
       toolNames.push(b.name);
       if (isExternalTool(b.name, b.input)) externalCall = true;
-      if (b.name === SAVE_TOOL && typeof b.id === 'string') saveCalls.push(b.id);
+      if (Object.hasOwn(WRITE_TOOLS, b.name) && typeof b.id === 'string') {
+        writeCalls.push({ id: b.id, tool: WRITE_TOOLS[b.name as keyof typeof WRITE_TOOLS] });
+      }
     } else if (b.type === 'tool_result') {
       // The payload is intentionally ignored, like thinking: an entry carrying
       // one is not the user typing, and that is all it says. One exception —
-      // memory_save answers with the id it stored under, which is how the
-      // pipeline finds what the session saved itself.
+      // memory_save and memory_consolidate answer with the ids they stored
+      // under, which is how the pipeline finds what the session saved itself.
       hasToolResult = true;
-      const memoryId = b.is_error === true ? undefined : savedMemoryId(b.content);
-      if (memoryId && typeof b.tool_use_id === 'string') saved.push({ toolUseId: b.tool_use_id, memoryId });
+      if (b.is_error !== true && typeof b.tool_use_id === 'string') {
+        results.push({ toolUseId: b.tool_use_id, ids: writtenIds(b.content) });
+      }
     }
   }
 
-  return { text: parts.join('\n'), toolNames, externalCall, hasToolResult, saveCalls, saved };
+  return { text: parts.join('\n'), toolNames, externalCall, hasToolResult, writeCalls, results };
 }
 
 const clip = (body: string): string =>
@@ -344,9 +356,9 @@ export function sliceTranscript(path: string, afterLine = 0): TranscriptSlice {
   // the assistant's prose; only 'read' marks a memory_save.
   let tainted: false | 'paste' | 'read' = false;
 
-  // memory_save calls seen so far, by tool_use id, with whether each was made
-  // after such a read. The answer arrives in a later entry.
-  const saveCalls = new Map<string, boolean>();
+  // memory_save and memory_consolidate calls seen so far, by tool_use id, with
+  // whether each was made after such a read. The answer arrives in a later entry.
+  const writeCalls = new Map<string, { tool: WriteTool; external: boolean }>();
   const toolWrites: TranscriptSlice['toolWrites'] = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -396,15 +408,16 @@ export function sliceTranscript(path: string, afterLine = 0): TranscriptSlice {
     if (!message) continue;
 
     const role = message.role === 'assistant' ? 'assistant' : 'user';
-    const { text, toolNames, externalCall, hasToolResult, saveCalls: calls, saved } = extractText(message.content);
+    const { text, toolNames, externalCall, hasToolResult, writeCalls: calls, results } = extractText(message.content);
 
     // A save is judged by the moment it was CALLED, and its answer is matched to
-    // that call by id: an id that no memory_save call in this transcript led to
-    // is text, and is not believed.
-    for (const id of calls) saveCalls.set(id, tainted === 'read');
-    for (const { toolUseId, memoryId } of saved) {
-      const external = saveCalls.get(toolUseId);
-      if (external !== undefined && emit) toolWrites.push({ id: memoryId, external });
+    // that call by id: an id that no such call in this transcript led to is
+    // text, and is not believed.
+    for (const { id, tool } of calls) writeCalls.set(id, { tool, external: tainted === 'read' });
+    for (const { toolUseId, ids } of results) {
+      const call = writeCalls.get(toolUseId);
+      if (!call || !emit) continue;
+      for (const id of ids[call.tool]) toolWrites.push({ id, external: call.external });
     }
 
     let cleaned = stripSystemReminders(text);

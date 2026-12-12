@@ -54,6 +54,8 @@ function pointToMemory(point: { id: string | number; payload?: Record<string, un
     temporalRef: p.temporalRef as string | undefined,
     snippet: p.snippet as string | undefined,
     invalidatedAt: (p.invalidatedAt as string | null) ?? undefined,
+    invalidatedBy: (p.invalidatedBy as string | null) ?? undefined,
+    invalidatedConfidence: (p.invalidatedConfidence as number | null) ?? undefined,
     progressAt: (p.progressAt as string | null) ?? undefined,
     origin: (p.origin as MemoryOrigin | null) ?? undefined,
     publishedBy: (p.publishedBy as string | null) ?? undefined,
@@ -185,6 +187,9 @@ export async function ensureCollection(): Promise<void> {
  *                  scopes the comparison to goals, which is what goal creation
  *                  needs: a new goal should be matched against other goals, not
  *                  against whatever unrelated fact happens to be nearest.
+ * @param sampled - Ids already written to the calibration log for this
+ *                  embedding. A caller that looks more than once for one memory
+ *                  passes the same set each time, so that a pair is logged once.
  * @returns The matching memory + score if duplicate found, null otherwise.
  */
 export async function findNearDuplicate(
@@ -198,6 +203,7 @@ export async function findNearDuplicate(
     /** Only records a session of this project may change. See SearchFilters.domainOf. */
     domainOf?: string | null;
   },
+  sampled?: Set<string>,
 ): Promise<MemorySearchResult | null> {
 
   // Only compare against active memories (confidence > 0).
@@ -264,7 +270,8 @@ export async function findNearDuplicate(
   // cosine similarity upward by some amount we have not measured. Rather than
   // guess a new number, log every score in the decision zone at info level so
   // the real distribution can be read out of ~/.jarilo/jarilo.log later.
-  if (score >= 0.80 && score <= 0.95) {
+  if (score >= 0.80 && score <= 0.95 && !sampled?.has(String(point.id))) {
+    sampled?.add(String(point.id));
     log.info('dedup calibration sample', {
       score: score.toFixed(4),
       threshold,

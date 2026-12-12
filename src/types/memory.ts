@@ -232,6 +232,15 @@ export interface Memory {
   invalidatedAt?: string;
 
   /**
+   * Set when a DELETE verdict of arbitration retired this memory: the session
+   * whose run it was, and the confidence it had. A purge of that session brings
+   * it back with them. A record replaced by `supersedes` needs neither — the
+   * replacement names it.
+   */
+  invalidatedBy?: string;
+  invalidatedConfidence?: number;
+
+  /**
    * ISO-8601 timestamp of the last real progress on a goal memory.
    *
    * Only meaningful for goal-tagged memories. Exists because goal staleness

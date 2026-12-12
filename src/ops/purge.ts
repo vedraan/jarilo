@@ -129,6 +129,64 @@ function doomedBy(memories: SessionMemory[], externalOnly: boolean): SessionMemo
   return memories.filter((m) => !m.protected && (!externalOnly || m.origin === 'external'));
 }
 
+/** A record a purge brings back, and the confidence it gets. */
+interface Restorable {
+  id: string | number;
+  confidence: number;
+}
+
+/**
+ * What a purge of this session brings back, from two sources:
+ *
+ *   - what a deleted memory had replaced (the replacement's `supersedes` says so);
+ *   - what a DELETE verdict of that session's runs retired (`invalidatedBy`),
+ *     with the confidence it had. A record some memory replaced as well is left
+ *     to the first rule, whether or not that memory is being deleted.
+ *
+ * With `externalOnly`, the second takes external records only: a verdict may
+ * retire one only when it came from outside content, and may retire nothing else.
+ */
+async function restorableBy(sessionId: string, doomed: SessionMemory[], externalOnly: boolean): Promise<Restorable[]> {
+  const doomedIds = new Set(doomed.map((m) => m.id));
+  const back = new Map<string, Restorable>();
+
+  const replaced = [...new Set(doomed.filter((m) => m.active).flatMap((m) => m.supersedes))]
+    .filter((id) => !doomedIds.has(id));
+  if (replaced.length) {
+    for (const point of await db.retrieve({ ids: replaced, with_payload: true })) {
+      const p = (point.payload ?? {}) as Record<string, unknown>;
+      if (Number(p.confidence ?? 0) !== 0) continue;
+      const before = p.invalidatedBy === sessionId ? Number(p.invalidatedConfidence) : NaN;
+      back.set(String(point.id), { id: point.id, confidence: before > 0 ? before : 0.8 });
+    }
+  }
+
+  const retired = (await scrollAll([{ key: 'invalidatedBy', match: { value: sessionId } }])).filter((point) => {
+    const record = toSessionMemory(point);
+    return !record.active && !record.protected && !doomedIds.has(record.id)
+      && (!externalOnly || record.origin === 'external');
+  });
+  if (retired.length) {
+    const superseded = new Set((await scrollAll([{ key: 'supersedes', match: { any: retired.map((p) => String(p.id)) } }]))
+      .flatMap((point) => toSessionMemory(point).supersedes));
+    for (const point of retired) {
+      if (superseded.has(String(point.id))) continue;
+      const before = Number(point.payload?.invalidatedConfidence);
+      back.set(String(point.id), { id: point.id, confidence: before > 0 ? before : 0.8 });
+    }
+  }
+  return [...back.values()];
+}
+
+/**
+ * How many records a purge of this session would bring back. Reads only: what
+ * the listing without --delete says.
+ */
+export async function restorableCount(sessionId: string, opts: { externalOnly?: boolean } = {}): Promise<number> {
+  const externalOnly = opts.externalOnly === true;
+  return (await restorableBy(sessionId, doomedBy(await memoriesOfSession(sessionId), externalOnly), externalOnly)).length;
+}
+
 /**
  * Delete what a session left: everything, or only what came from outside content.
  *
@@ -137,8 +195,8 @@ function doomedBy(memories: SessionMemory[], externalOnly: boolean): SessionMemo
  * had already been replaced by something later, that later memory stands and
  * nothing is revived behind its back.
  *
- * Not undone: a memory the session invalidated without replacing it (an
- * arbitration DELETE). Nothing records which session did that.
+ * So does what the session's DELETE verdicts retired without replacing. One
+ * retired before verdicts recorded their session stays as it is.
  */
 export async function purgeSession(
   sessionId: string,
@@ -159,25 +217,20 @@ export async function purgeSession(
   // Before anything is deleted: a copy is followed from its source.
   const copies = await copiesOfPurged(doomed.map((m) => m.id), { id: sessionId, externalOnly });
   const withdrawnIds = [...copies.ofSources, ...copies.ofSession];
-  if (!doomed.length && !withdrawnIds.length) {
+  const back = await restorableBy(sessionId, doomed, externalOnly);
+  if (!doomed.length && !withdrawnIds.length && !back.length) {
     return { deleted: 0, restored: 0, kept: all.length, withdrawn: 0, withdrawnIds, withdrawnBySession: 0 };
   }
 
   const doomedIds = new Set(doomed.map((m) => m.id));
-  const replaced = [...new Set(doomed.filter((m) => m.active).flatMap((m) => m.supersedes))]
-    .filter((id) => !doomedIds.has(id));
-
-  let restored = 0;
-  if (replaced.length) {
-    const targets = await db.retrieve({ ids: replaced, with_payload: true });
-    const dormant = targets
-      .filter((p) => Number((p.payload as Record<string, unknown> | null | undefined)?.confidence ?? 0) === 0)
-      .map((p) => p.id);
-    if (dormant.length) {
-      await db.setPayload({ points: dormant, payload: { confidence: 0.8, invalidatedAt: null }, wait: true });
-      restored = dormant.length;
-    }
+  for (const confidence of new Set(back.map((r) => r.confidence))) {
+    await db.setPayload({
+      points: back.filter((r) => r.confidence === confidence).map((r) => r.id),
+      payload: { confidence, invalidatedAt: null, invalidatedBy: null, invalidatedConfidence: null },
+      wait: true,
+    });
   }
+  const restored = back.length;
 
   // What a purged memory had published goes with it: the team's copy is the
   // same text shown to more people, and a search by session does not find it.
@@ -249,7 +302,8 @@ async function removeTraces(ids: string[]): Promise<number> {
 }
 
 /**
- * The queue entries waiting for one owner, each with the uploaded transcript it
+ * The queue entries waiting for one owner, and those set aside in queue/failed/
+ * — which --requeue would run again — each with the uploaded transcript it
  * names. Only a transcript directly under `ingest/` is returned: a host
  * session's entry names Claude Code's own file, which is not ours to delete.
  * An entry with no owner is the configured owner's, who is never removed.
@@ -258,16 +312,16 @@ function queuedFor(owner: string): Array<{ entry: string; upload?: string }> {
   const home = process.env.JARILO_HOME || join(homedir(), '.jarilo');
   const queueDir = join(home, 'queue');
   const ingestDir = resolve(home, 'ingest');
-  let names: string[];
-  try {
-    names = readdirSync(queueDir).filter((name) => name.endsWith('.json'));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw err;
-  }
+  const entries = [queueDir, join(queueDir, 'failed')].flatMap((dir) => {
+    try {
+      return readdirSync(dir).filter((name) => name.endsWith('.json')).map((name) => join(dir, name));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw err;
+    }
+  });
   const found: Array<{ entry: string; upload?: string }> = [];
-  for (const name of names) {
-    const entry = join(queueDir, name);
+  for (const entry of entries) {
     let parsed: { owner?: unknown; transcriptPath?: unknown } | null;
     try {
       parsed = JSON.parse(readFileSync(entry, 'utf8')) as typeof parsed;
@@ -425,8 +479,9 @@ if (isMain(import.meta.url)) {
     const copies = await scoped(() => copiesOfPurged(
       doomedBy(memories, externalOnly).map((m) => m.id), { id: sessionId, externalOnly }));
     const published = [...copies.ofSources, ...copies.ofSession];
+    const back = await scoped(() => restorableCount(sessionId, { externalOnly }));
     if (!memories.length) {
-      console.log(`Session ${sessionId} left nothing in memory.`);
+      console.log(back ? `Session ${sessionId} left no record of its own.` : `Session ${sessionId} left nothing in memory.`);
     } else {
       const external = memories.filter((m) => m.origin === 'external').length;
       console.log(`Session ${sessionId} left ${memories.length} record(s), ${external} of them from outside content:\n`);
@@ -434,6 +489,7 @@ if (isMain(import.meta.url)) {
       console.log('\nNothing was changed. Add --delete to remove them, and --external-only to remove only the external ones.');
       if (memories.some((m) => m.protected)) console.log('Lines marked "kept" are goals or patterns: a purge never deletes those.');
     }
+    if (back) console.log(`\nWith --delete, ${back} memory(ies) that session had replaced or deleted would be active again.`);
     if (published.length) {
       console.log(`\nWith --delete, ${published.length} team copy(ies) published from this session would be withdrawn:`);
       for (const id of published) console.log(`  ${id}`);
@@ -441,7 +497,7 @@ if (isMain(import.meta.url)) {
   } else {
     const result = await scoped(() => purgeSession(sessionId, { externalOnly }));
     console.log(`Deleted ${result.deleted} record(s) of session ${sessionId}${externalOnly ? ' (external only)' : ''}; `
-      + `${result.restored} memory(ies) they had replaced are active again; ${result.kept} record(s) of that session remain.`);
+      + `${result.restored} memory(ies) it had replaced or deleted are active again; ${result.kept} record(s) of that session remain.`);
     const ofDeleted = result.withdrawn - result.withdrawnBySession;
     if (ofDeleted) console.log(`${ofDeleted} of them had been published: the team's copy was withdrawn too.`);
     if (result.withdrawnBySession) {

@@ -367,8 +367,8 @@ export default async function (kit: TestKit): Promise<void> {
     });
     const batch = await tagsOfText('The avocet sluice gate sticks in frost.');
     const goalTags = [projectTags(await tagsOf(idOf(goalOwn.text))), projectTags(await tagsOf(idOf(goalOpen.text)))];
-    // memory_consolidate drops a private project named from elsewhere and, as before, adds no tag of its own.
-    assert(goalTags.join(' / ') === 'project:example-private / project:example-open' && !!batch && projectTags(batch) === '',
+    // memory_consolidate drops a private project named from elsewhere and files under the session's own, as memory_save does.
+    assert(goalTags.join(' / ') === 'project:example-private / project:example-open' && !!batch && projectTags(batch) === 'project:example-open',
       `so do memory_goal's project argument and memory_consolidate's tags (${goalTags.join(' / ')} / ${JSON.stringify(batch)})`);
     await session('example-open', [{ content: 'The avocet ramp was resurfaced with gravel.', tags: ['project:EXAMPLE-PRIVATE'] }]);
     await session('example-private', [{ content: 'The avocet strongroom key hangs behind the clock.', tags: ['project:EXAMPLE-PRIVATE'] }]);

@@ -29,19 +29,20 @@
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { appendFileSync, chmodSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { ensureCollection, searchByEmbedding, getMemoriesByTag, promoteMemories, pruneMemories } from '../memory/store.js';
 import { embed } from '../memory/embeddings.js';
 import { consolidateSession, type ExtractedMemory } from '../memory/consolidation.js';
 import { updateGoal, createOrUpdateGoal } from '../memory/goals.js';
+import { Redis } from 'ioredis';
 import { closeRedis } from '../cache/redis.js';
-import { db } from '../memory/db.js';
+import { db, QDRANT_URL } from '../memory/db.js';
 import { createLogger } from '../logger.js';
 import { maybeBackup } from '../ops/backup.js';
 import { isMain } from '../is-main.js';
 import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
-import { followPublished } from '../memory/team.js';
+import { followPublished, setPublishedSession } from '../memory/team.js';
 import { strictWhenShared } from '../identity.js';
 import { asSeenBy, declaredProjectTags, isProjectName, privateProjectAt, privateProjects, sameDomain } from '../scope.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
@@ -116,9 +117,13 @@ export interface QueueEntry {
   owner?: string;
   /** Set by the gateway on an upload it started no extractor for: a sweep takes it at once. */
   deferred?: boolean;
-  /** Runs of this entry that failed. A new capture of the session starts the count again. */
+  /**
+   * Runs of this entry that were started and did not finish it: counted when a
+   * run starts, so one that dies with its process counts too. A new capture of
+   * the session starts the count again.
+   */
   attempts?: number;
-  /** When the last failed run ended. */
+  /** When the last of those runs started. */
   lastAttemptAt?: string;
 }
 
@@ -389,6 +394,17 @@ export interface ArbitrationCounts {
 }
 
 /**
+ * What became of the arbitration calls whose failure a run survives: the one
+ * about outside facts, and the "is this already stored?" question. `none` means
+ * the run had no need of it. The call about the session's own facts is not here:
+ * when it fails, the run does.
+ */
+export interface ArbitrationCalls {
+  outside: 'ok' | 'failed' | 'none';
+  stored: 'ok' | 'failed' | 'none';
+}
+
+/**
  * Decide and apply what each candidate fact does to the store.
  *
  * Each candidate is embedded once, as a document — it is a statement, not a
@@ -398,17 +414,22 @@ export interface ArbitrationCounts {
  * DELETEs are applied here (a payload flag on an existing point); ADDs and
  * UPDATEs are returned for consolidateSession to store, so they pass through
  * the existing auto-linking and episode wiring rather than a second write path.
+ *
+ * @param sessionId - Whose run this is. Recorded on whatever a DELETE retires, so
+ *   that a purge of that session can bring it back.
  */
 export async function arbitrate(
   candidates: Array<ExtractionOutput['facts'][number] & { external?: boolean }>,
   runArbitration: (prompt: string) => Promise<ArbitrationVerdict[]>,
   sessionProject?: string | null,
-): Promise<{ memories: ExtractedMemory[]; counts: ArbitrationCounts }> {
+  sessionId?: string,
+): Promise<{ memories: ExtractedMemory[]; counts: ArbitrationCounts; calls: ArbitrationCalls }> {
   const counts: ArbitrationCounts = { add: 0, update: 0, delete: 0, noop: 0 };
+  const calls: ArbitrationCalls = { outside: 'none', stored: 'none' };
   const privateTags = privateProjects().map((name) => `project:${name}`);
   const memories: ExtractedMemory[] = [];
 
-  if (!candidates.length) return { memories, counts };
+  if (!candidates.length) return { memories, counts, calls };
 
   // Step 1: neighbours for every candidate.
   const withNeighbors = [];
@@ -514,12 +535,14 @@ export async function arbitrate(
       // more than the outside extraction pass may. Its candidates get no
       // verdict, and a candidate with no verdict is stored as new.
       if (which === 0) throw err;
+      calls.outside = 'failed';
       log.warn('arbitration of outside facts failed; storing them as new', {
         candidates: group.length,
         error: err instanceof Error ? err.message : err,
       });
       continue;
     }
+    if (which === 1) calls.outside = 'ok';
     let dropped = 0;
     for (const verdict of answered) {
       const candidate = Number.isInteger(verdict?.index) ? group[verdict.index] : undefined;
@@ -534,6 +557,9 @@ export async function arbitrate(
   // What each candidate would be stored as if it is stored as NEW. Step 4 looks
   // for these very objects in `memories`: an update is a different object.
   const stored = new Map<number, ExtractedMemory>();
+  // What an honoured DELETE or UPDATE of this run targets. Step 4 must not call
+  // a fact "already stored" on the strength of a memory that is on its way out.
+  const retired = new Set<string>();
 
   for (const candidate of withNeighbors) {
     const verdict = byIndex.get(candidate.index);
@@ -606,10 +632,8 @@ export async function arbitrate(
         counts.add++;
         continue;
       }
-      await db.setPayload({
-        points: [verdict.targetId],
-        payload: { confidence: 0, invalidatedAt: now },
-      });
+      await invalidate(verdict.targetId, now, sessionId);
+      retired.add(verdict.targetId);
       log.info('arbitration invalidated memory', { targetId: verdict.targetId });
       counts.delete++;
       continue;
@@ -642,6 +666,7 @@ export async function arbitrate(
         : privateTags.filter((tag) => tag !== `project:${sessionProject}`);
       const kept = (candidate.neighbors.find((n) => n.id === verdict.targetId)?.tags ?? [])
         .filter((tag) => privateTags.includes(tag));
+      retired.add(verdict.targetId);
       memories.push({
         ...base,
         tags: kept.length || base.tags.some((tag) => foreign.includes(tag))
@@ -675,7 +700,12 @@ export async function arbitrate(
   // leaves everything as it was. The call cannot raise trust and writes no
   // text. What it can do wrong is keep an external memory that a correction
   // should have replaced — and that memory is still marked external.
-  const asked = withNeighbors.filter((c) => c.restated.length > 0 && memories.includes(stored.get(c.index) as ExtractedMemory));
+  //
+  // A memory this run has just deleted or replaced is not offered for comparison,
+  // and a candidate left with none is not asked about.
+  const asked = withNeighbors
+    .map((c) => ({ ...c, restated: c.restated.filter((r) => !retired.has(r.id)) }))
+    .filter((c) => c.restated.length > 0 && memories.includes(stored.get(c.index) as ExtractedMemory));
   if (asked.length) {
     let answered: ArbitrationVerdict[] = [];
     try {
@@ -688,7 +718,9 @@ export async function arbitrate(
           neighbors: c.restated,
         })),
       }));
+      calls.stored = 'ok';
     } catch (err) {
+      calls.stored = 'failed';
       log.warn('the already-stored question failed; storing the facts as before', {
         candidates: asked.length,
         error: err instanceof Error ? err.message : err,
@@ -709,7 +741,28 @@ export async function arbitrate(
   }
 
   log.info('arbitration complete', counts);
-  return { memories, counts };
+  return { memories, counts, calls };
+}
+
+/**
+ * Retire a memory on a DELETE verdict, recording which session's run did it and
+ * what the confidence was, so that a purge of that session can undo it.
+ *
+ * One that is already retired is left as it is: a second verdict on it in the
+ * same run would record 0 as what it was.
+ */
+async function invalidate(id: string, at: string, sessionId: string | undefined): Promise<void> {
+  const [point] = await db.retrieve({ ids: [id], with_payload: ['confidence'] });
+  const confidence = Number((point?.payload as Record<string, unknown> | null | undefined)?.confidence ?? 0);
+  if (!(confidence > 0)) return;
+  await db.setPayload({
+    points: [id],
+    payload: {
+      confidence: 0,
+      invalidatedAt: at,
+      ...(sessionId ? { invalidatedBy: sessionId, invalidatedConfidence: confidence } : {}),
+    },
+  });
 }
 
 // ─── Reserved tag families ──────────────────────────────────────────
@@ -970,6 +1023,12 @@ export async function attributeToolWrites(
   if (!tool.length) return { saved: 0, demoted: 0 };
 
   await db.setPayload({ points: tool, payload: { sessionId } });
+  // And on the team's copy of any that were published before this ran: it says
+  // which session it came from, and at the time only the id the model supplied
+  // was there to say. Before the demotion below, which ends the retries.
+  const published = points.filter((p) => tool.includes(p.id)
+    && typeof (p.payload as Record<string, unknown> | null | undefined)?.sharedAs === 'string');
+  await setPublishedSession(published.map((p) => String(p.id)), sessionId);
 
   const demote = tool.filter((id) => marked.has(String(id)));
   if (demote.length) {
@@ -1006,6 +1065,12 @@ export interface ProcessResult {
   demoted: number;
   /** State facts this run stored. */
   state: number;
+  /** The arbitration call about outside facts. */
+  arbOutside: ArbitrationCalls['outside'];
+  /** The "is this already stored?" call. */
+  arbStored: ArbitrationCalls['stored'];
+  /** Session facts stored as external because they read like an external record. */
+  converted: number;
 }
 
 /**
@@ -1057,7 +1122,10 @@ export async function processSession(
     // two-message increments, three "trivial" runs, nothing stored). Left
     // pending, the next run slices them together with whatever came after.
     // Re-slicing a short tail is a file read; it costs no model call.
-    return { status: 'trivial', extracted: 0, counts: empty, goalsUpdated: 0, goalsNew: 0, patternOutcomes: 0, external: 0, saved, demoted, state: 0 };
+    return {
+      status: 'trivial', extracted: 0, counts: empty, goalsUpdated: 0, goalsNew: 0, patternOutcomes: 0, external: 0, saved, demoted, state: 0,
+      arbOutside: 'none', arbStored: 'none', converted: 0,
+    };
   }
 
   await ensureCollection();
@@ -1165,8 +1233,11 @@ export async function processSession(
     log.warn('facts derived from pattern signals dropped', { dropped: extractedFacts.length - facts.length });
   }
   const external: ProcessResult['external'] = outsideFailed ? 'failed' : facts.filter((f) => f.external).length;
-  const arbitrated = await arbitrate(facts, deps.runArbitration, isProjectName(entry.project) ? entry.project : null);
+  const arbitrated = await arbitrate(
+    facts, deps.runArbitration, isProjectName(entry.project) ? entry.project : null, entry.sessionId,
+  );
   const { counts } = arbitrated;
+  const calls = { arbOutside: arbitrated.calls.outside, arbStored: arbitrated.calls.stored };
   const memories = stampProject(stripReservedTags(arbitrated.memories), entry.project);
 
   // From the session's own pass only: what the outside pass returns under this
@@ -1194,7 +1265,10 @@ export async function processSession(
       log.info('pattern outcomes not recorded: no episode', { signals: patternOutcomes.length });
     }
     writeState(entry.sessionId, slice.lastLine);
-    return { status: 'empty', extracted: facts.length, counts, goalsUpdated, goalsNew, patternOutcomes: 0, external, ...toolWrites, state: 0 };
+    return {
+      status: 'empty', extracted: facts.length, counts, goalsUpdated, goalsNew, patternOutcomes: 0, external, ...toolWrites, state: 0,
+      ...calls, converted: 0,
+    };
   }
 
   const episode = extraction.episode;
@@ -1226,6 +1300,8 @@ export async function processSession(
     external,
     ...toolWrites,
     state: result.stateStored,
+    ...calls,
+    converted: result.converted,
   };
 }
 
@@ -1237,7 +1313,7 @@ const CLAIM_LIVE_MS = 60 * 60 * 1000;
 /** How long a claim with nothing readable in it counts as one being written. */
 const CLAIM_WRITE_GRACE_MS = 60 * 1000;
 
-/** Failed runs after which an entry is set aside. */
+/** Runs that did not finish, after which an entry is set aside. */
 const MAX_ATTEMPTS = 5;
 
 /** Runs of one entry, in one invocation, while it keeps changing under them. */
@@ -1406,41 +1482,60 @@ function dueForSweep(entry: QueueEntry): boolean {
   return !(Date.now() - Date.parse(entry.enqueuedAt) < SWEEP_AGE_MS);
 }
 
-/** Count a failed run in the entry, or set the entry aside after the last one. */
-function recordFailure(sessionId: string, entry: QueueEntry, label: string, message: string): void {
-  const attempts = (entry.attempts ?? 0) + 1;
-  const text = JSON.stringify({ ...entry, attempts, lastAttemptAt: new Date().toISOString() });
-  if (attempts < MAX_ATTEMPTS) {
+/**
+ * Count an attempt in the entry as its run STARTS. A run that kills the process
+ * (out of memory, a signal) never gets as far as handling its failure, and one
+ * counted only there was retried without limit. Returns the entry as it now
+ * stands in the queue.
+ */
+function countAttempt(sessionId: string, entry: QueueEntry, bytes: Buffer): { entry: QueueEntry; bytes: Buffer } {
+  const counted = { ...entry, attempts: (entry.attempts ?? 0) + 1, lastAttemptAt: new Date().toISOString() };
+  const text = JSON.stringify(counted);
+  try {
     writeWhole(queuePath(sessionId), text);
-    return;
+  } catch (err) {
+    // The entry stays as it was, and is run all the same.
+    log.warn('could not count the attempt', { sessionId, error: err instanceof Error ? err.message : err });
+    return { entry, bytes };
   }
+  return { entry: counted, bytes: Buffer.from(text) };
+}
 
+/** Move an entry that used every attempt out of the queue, and say so. */
+function setAside(sessionId: string, entry: QueueEntry, label: string, message: string): void {
   mkdirSync(FAILED_DIR, { recursive: true });
   chmodSync(FAILED_DIR, 0o700);
-  writeWhole(join(FAILED_DIR, `${sessionId}.json`), text);
+  writeWhole(join(FAILED_DIR, `${sessionId}.json`), JSON.stringify(entry));
   rmSync(queuePath(sessionId), { force: true });
   logLine(
-    `${label} session=${sessionId} status=abandoned attempts=${attempts} ` +
+    `${label} session=${sessionId} status=abandoned attempts=${entry.attempts} ` +
     `error=${message.slice(0, 300).replace(/\s+/g, ' ')} project=${entry.project}`,
   );
 }
 
 /** `--requeue`: every entry set aside goes back into the queue, its count cleared. */
-function requeueFailed(): { moved: number; left: number } {
+function requeueFailed(): { moved: number; left: number; gone: string[] } {
   let names: string[];
   try {
     names = readdirSync(FAILED_DIR).filter((n) => n.endsWith('.json'));
   } catch {
-    return { moved: 0, left: 0 };
+    return { moved: 0, left: 0, gone: [] };
   }
 
   let moved = 0;
+  // Sessions whose transcript is no longer there: queued again, a run would find
+  // nothing to read and drop the entry as trivial.
+  const gone: string[] = [];
   for (const name of names) {
     const from = join(FAILED_DIR, name);
     const to = join(QUEUE_DIR, name);
     const tmp = `${to}.${process.pid}.tmp`;
     try {
       const { attempts, lastAttemptAt, ...entry } = JSON.parse(readFileSync(from, 'utf8')) as QueueEntry;
+      if (!existsSync(entry.transcriptPath)) {
+        gone.push(name.slice(0, -'.json'.length));
+        continue;
+      }
       writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600 });
       // A link, not a rename: where a newer capture of the session is already
       // queued it fails, instead of replacing that with the older entry.
@@ -1453,7 +1548,7 @@ function requeueFailed(): { moved: number; left: number } {
       rmSync(tmp, { force: true });
     }
   }
-  return { moved, left: names.length - moved };
+  return { moved, left: names.length - moved - gone.length, gone };
 }
 
 /** 'skipped' is not a failure: somebody else has the entry, or it is gone. */
@@ -1474,17 +1569,24 @@ async function runOne(sessionId: string, label: 'run' | 'sweep'): Promise<RunOut
     for (let round = 1; round <= MAX_ROUNDS; round++) {
       // Read under the claim: what the caller saw may have been finished, or
       // failed, by another run since.
-      const bytes = queueBytes(sessionId);
-      const entry = bytes ? parseEntry(bytes) : null;
-      if (!bytes || !entry) break;
+      const found = queueBytes(sessionId);
+      const read = found ? parseEntry(found) : null;
+      if (!found || !read) break;
       if (round === 1) {
-        if (label === 'sweep' && !dueForSweep(entry)) break;
+        if (label === 'sweep' && !dueForSweep(read)) break;
       } else {
         // Rounds together can outlast a claim's hour, so each one renews it.
         if (!holdsClaim(sessionId)) break;
         writeFileSync(claimPath(sessionId), claimText());
         log.info('queue entry changed during its run, processing it again', { sessionId, round });
       }
+
+      // Every attempt used by runs that never got to say they had failed.
+      if ((read.attempts ?? 0) >= MAX_ATTEMPTS) {
+        setAside(sessionId, read, label, 'every attempt was used by runs that did not finish');
+        return 'failed';
+      }
+      const { entry, bytes } = countAttempt(sessionId, read, found);
 
       outcome = await runEntry(sessionId, entry, bytes, label);
       // A failure waits for the retry delay; a deleted entry is finished.
@@ -1528,7 +1630,9 @@ async function runEntry(
     logLine(
       `${label} session=${entry.sessionId} status=${result.status} extracted=${result.extracted} ` +
       `add=${result.counts.add} update=${result.counts.update} delete=${result.counts.delete} ` +
-      `noop=${result.counts.noop} goals=${result.goalsUpdated} goals_new=${result.goalsNew} patterns=${result.patternOutcomes} external=${result.external} saved=${result.saved} demoted=${result.demoted} state=${result.state} ` +
+      `noop=${result.counts.noop} goals=${result.goalsUpdated} goals_new=${result.goalsNew} patterns=${result.patternOutcomes} external=${result.external} ` +
+      `arb_outside=${result.arbOutside} arb_stored=${result.arbStored} ` +
+      `saved=${result.saved} demoted=${result.demoted} state=${result.state} converted=${result.converted} ` +
       `episode=${result.episodeId ?? 'none'} project=${entry.project}${entry.owner ? ` owner=${entry.owner}` : ''}`,
     );
 
@@ -1539,14 +1643,15 @@ async function runEntry(
     const message = err instanceof Error ? err.message : String(err);
     log.error('session processing failed', { sessionId, error: message });
     logLine(`${label} session=${entry.sessionId} status=failed error=${message.slice(0, 300)} project=${entry.project}`);
-    // The entry stays for --sweep to retry. A rewritten one is left as it is:
-    // the failure belonged to the entry it replaced.
-    if (entryUnchanged(sessionId, bytes)) {
+    // The entry stays for --sweep to retry, its attempt already counted, unless
+    // that was the last one. A rewritten one is left as it is: the failure
+    // belonged to the entry it replaced.
+    if ((entry.attempts ?? 0) >= MAX_ATTEMPTS && entryUnchanged(sessionId, bytes)) {
       try {
-        recordFailure(sessionId, entry, label, message);
+        setAside(sessionId, entry, label, message);
       } catch (writeErr) {
         // The entry stays as it was. The rest of the sweep must still run.
-        log.warn('could not record the failed attempt', { sessionId, error: writeErr instanceof Error ? writeErr.message : writeErr });
+        log.warn('could not set the entry aside', { sessionId, error: writeErr instanceof Error ? writeErr.message : writeErr });
       }
     }
     return 'failed';
@@ -1575,17 +1680,18 @@ async function sweep(skipSessionId?: string): Promise<void> {
       continue;
     }
 
-    if (!dueForSweep(entry)) continue;
+    // The attempt a run counts as it starts must not hide that run from a sweep
+    // beside it. An entry somebody holds is judged as it was before it was
+    // counted, and runOne then says who has it.
+    const held = claimIsLive(claimPath(sessionId));
+    if (!dueForSweep(held ? { ...entry, lastAttemptAt: undefined } : entry)) continue;
 
     const age = Date.now() - new Date(entry.enqueuedAt).getTime();
     log.info('sweeping stale queue entry', { sessionId, ageMinutes: Math.round(age / 60000) });
     await runOne(sessionId, 'sweep');
   }
 
-  pruneDeadClaims();
-  pruneOldState();
-  pruneOldIngests();
-  pruneOldInjectMarkers();
+  pruneFiles();
 
   // Store maintenance, unconditionally, once per invocation.
   //
@@ -1630,6 +1736,14 @@ async function sweep(skipSessionId?: string): Promise<void> {
   if (backup === 'done' || backup === 'failed') logLine(`backup status=${backup}`);
 }
 
+/** Housekeeping that needs no store: it runs even when the store is down. */
+function pruneFiles(): void {
+  pruneDeadClaims();
+  pruneOldState();
+  pruneOldIngests();
+  pruneOldInjectMarkers();
+}
+
 /**
  * Delete state files for sessions that ended long ago.
  *
@@ -1667,6 +1781,28 @@ function pruneOldState(): void {
   if (removed) log.info('pruned old state files', { removed, retentionDays: STATE_RETENTION_MS / 86_400_000 });
 }
 
+/** The transcripts that entries waiting in queue/, or set aside, still name. */
+function transcriptsNamed(): Set<string> {
+  const named = new Set<string>();
+  for (const dir of [QUEUE_DIR, FAILED_DIR]) {
+    let names: string[];
+    try {
+      names = readdirSync(dir).filter((n) => n.endsWith('.json'));
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      try {
+        const { transcriptPath } = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Partial<QueueEntry>;
+        if (typeof transcriptPath === 'string') named.add(resolve(transcriptPath));
+      } catch {
+        // Unreadable, or gone since the listing: it names nothing.
+      }
+    }
+  }
+  return named;
+}
+
 /**
  * Delete transcripts uploaded through the gateway's /ingest endpoint once they
  * are older than the state retention window.
@@ -1675,6 +1811,9 @@ function pruneOldState(): void {
  * so nothing accumulates. An ingested session is a COPY the gateway wrote, and
  * a successful run deletes only the queue entry — without this the directory
  * grows by one file per sandbox session forever, up to 25 MB each.
+ *
+ * One that an entry in queue/ or queue/failed/ still names is kept however old:
+ * it is the only copy of a session that has not been captured yet.
  *
  * Same window and same forgiving failure handling as pruneOldState(): anything
  * still in flight is far younger than the cutoff, and housekeeping must never
@@ -1689,12 +1828,13 @@ function pruneOldIngests(): void {
   }
 
   const cutoff = Date.now() - STATE_RETENTION_MS;
+  const named = transcriptsNamed();
   let removed = 0;
 
   for (const name of names) {
     const path = join(INGEST_DIR, name);
     try {
-      if (statSync(path).mtimeMs < cutoff) {
+      if (statSync(path).mtimeMs < cutoff && !named.has(resolve(path))) {
         rmSync(path, { force: true });
         removed++;
       }
@@ -1747,6 +1887,56 @@ function pruneOldInjectMarkers(): void {
   if (removed) log.info('pruned old inject markers', { removed, retentionDays: STATE_RETENTION_MS / 86_400_000 });
 }
 
+// ─── Is there a store to write to? ──────────────────────────────────
+
+/** How long the store and the embedding endpoint each have to answer. */
+const PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * Do the vector store, Redis and the embedding endpoint answer at all? One cheap
+ * request each. Containers that were never started would otherwise fail every
+ * waiting entry at every session end, and after a few of those the whole queue
+ * would have been set aside.
+ *
+ * Redis is asked through a client of its own, which does not retry: the shared
+ * one would be left reconnecting, and could not then be closed cleanly.
+ */
+async function storeAvailable(): Promise<boolean> {
+  const answers = async (url: string): Promise<boolean> => {
+    try {
+      return (await fetch(url, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })).ok;
+    } catch {
+      return false;
+    }
+  };
+  const redisAnswers = async (): Promise<boolean> => {
+    const probe = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379', {
+      lazyConnect: true, maxRetriesPerRequest: 0, retryStrategy: () => null, connectTimeout: PROBE_TIMEOUT_MS,
+    });
+    probe.on('error', () => { /* the answer below says it */ });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        probe.connect().then(() => probe.ping()),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), PROBE_TIMEOUT_MS); }),
+      ]);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+      probe.disconnect();
+    }
+  };
+
+  const up = await Promise.all([
+    answers(`${QDRANT_URL}/collections`),
+    redisAnswers(),
+    answers(`${process.env.OLLAMA_URL ?? 'http://localhost:11435'}/api/version`),
+  ]);
+  return up.every(Boolean);
+}
+
 async function main(): Promise<number> {
   ensureDirs();
 
@@ -1761,9 +1951,21 @@ async function main(): Promise<number> {
   const sweepOnly = args.includes('--sweep') || requeue;
 
   if (requeue) {
-    const { moved, left } = requeueFailed();
+    const { moved, left, gone } = requeueFailed();
     console.log(`requeued ${moved} ${moved === 1 ? 'entry' : 'entries'} from queue/failed` +
-      (left ? `; ${left} left there (already queued again, or unreadable)` : ''));
+      (left ? `; ${left} left there (already queued again, or unreadable)` : '') +
+      (gone.length ? `; ${gone.length} left there because the transcript no longer exists: ${gone.join(', ')}` : ''));
+  }
+
+  // Asked once, before anything is run: with no store there is nothing to do,
+  // and nothing to count against any entry.
+  if (!await storeAvailable()) {
+    pruneFiles();
+    logLine(sessionId && !sweepOnly
+      ? `run session=${sessionId} status=skipped reason=store-unavailable project=${readQueueEntry(sessionId)?.project ?? 'unknown'}`
+      : 'sweep status=skipped reason=store-unavailable');
+    log.warn('the store or the embedding endpoint did not answer; nothing was processed');
+    return 1;
   }
 
   // Always sweep first: a previous run may have died before finishing, and the

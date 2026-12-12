@@ -93,7 +93,9 @@ export interface ConsolidationInput {
  * Then run promote (all sessions) → prune (all memories), sequentially.
  *
  * @returns Counts of stored (and of those, state facts), promoted, pruned, and
- * whether an episode was created.
+ *   whether an episode was created; the ids of what was stored; and `converted`,
+ *   how many memories that were not external were stored as external because they
+ *   read like an external record.
  */
 export async function consolidateSession(input: ConsolidationInput): Promise<{
   stored: number;
@@ -101,6 +103,8 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
   promoted: number;
   pruned: number;
   episodeId?: string;
+  storedIds: string[];
+  converted: number;
 }> {
   const { sessionId, memories } = input;
   log.info('consolidation started', {
@@ -112,6 +116,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
   // Phase 1: Store new memories (with dedup)
   let stored = 0;
   let stateStored = 0;
+  let converted = 0;
   const storedMemoryIds: string[] = [];
   const storedEmbeddings: Map<string, number[]> = new Map();
   const foreign = input.visibleTo === undefined ? [] : hiddenProjectTags(input.visibleTo);
@@ -125,6 +130,8 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     let supersedes = mem.supersedes;
     let origin = mem.origin;
     let replaced: Memory | undefined;
+    // This memory's calibration samples: it may be looked up more than once.
+    const sampled = new Set<string>();
 
     // A memory carrying `supersedes` is an UPDATE, not a new fact: it is a
     // corrected version of the memories it names, so it is *expected* to be
@@ -146,6 +153,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
         embedding,
         undefined,
         { ...goalScope, ...scope, ...(mem.origin === 'external' ? {} : { excludeOrigin: 'external' as const }) },
+        sampled,
       );
       if (duplicate) {
         log.debug('skipping near-duplicate', { content: mem.content.slice(0, LOG_CONTENT_LIMIT), score: duplicate.score });
@@ -174,13 +182,13 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // beside it, still external.
       if (mem.origin !== 'external') {
         const domain = input.visibleTo !== undefined ? { domainOf: input.visibleTo } : {};
-        const mine = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope, ...domain });
+        const mine = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope, ...domain }, sampled);
         if (mine?.memory.origin === 'external') {
           supersedes = [mine.memory.id];
           origin = 'external';
           replaced = mine.memory;
         } else if (input.visibleTo !== undefined) {
-          const outside = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope });
+          const outside = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope }, sampled);
           if (outside?.memory.origin === 'external') origin = 'external';
         }
       }
@@ -210,6 +218,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     storedEmbeddings.set(memory.id, embedding);
     stored++;
     if (memory.state) stateStored++;
+    if (mem.origin !== 'external' && origin === 'external') converted++;
   }
 
   // Phase 2a: Auto-link related memories within this batch.
@@ -266,8 +275,8 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
   const pruned = await pruneMemories();
   await pruneWeakLinks();
 
-  log.info('consolidation complete', { sessionId, stored, promoted, pruned, autoLinked, episodeId });
-  return { stored, stateStored, promoted, pruned, episodeId };
+  log.info('consolidation complete', { sessionId, stored, converted, promoted, pruned, autoLinked, episodeId });
+  return { stored, stateStored, promoted, pruned, episodeId, storedIds: storedMemoryIds, converted };
 }
 
 /** Cosine similarity between two vectors. Used for auto-linking related memories. */

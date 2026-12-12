@@ -276,7 +276,7 @@ export default async function (kit: TestKit): Promise<void> {
       encoding: 'utf8', timeout: 60_000,
     });
     const line = lineWith(readFileSync(join(home, 'pipeline.log'), 'utf8'), 'session=stf-run');
-    assert(line.includes(' demoted=0 state=1 episode='), `the run line has state=<n> directly after demoted=<n> (${line.slice(25)})`);
+    assert(line.includes(' demoted=0 state=1 converted=0 episode='), `the run line has state=<n> directly after demoted=<n> (${line.slice(25)})`);
   } finally {
     // Only what is stamped as this part's own.
     const left = (await all()).filter((r) => r.owner === OWNER).map((r) => r.id);

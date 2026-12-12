@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { db } from './db.js';
 import { findNearDuplicate, storeMemory } from './store.js';
 import { currentOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
-import { hiddenFrom } from '../scope.js';
+import { asSeenBy, hiddenFrom } from '../scope.js';
 import { isGoalTagged, isPatternTagged, isPlainTag, oneLine, type MemoryOrigin, type MemoryTier } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 
@@ -146,6 +146,20 @@ export async function followPublished(sourceIds: string[], change: 'external' | 
 }
 
 /**
+ * The pipeline has learnt which session saved these memories. A copy published
+ * before then names the id the model supplied, so it takes the real one too —
+ * or a purge of that session would not find it once its source was gone.
+ */
+export async function setPublishedSession(sourceIds: string[], sessionId: string): Promise<void> {
+  for (const sourceId of sourceIds) {
+    const copy = await ownCopyOf(sourceId);
+    if (!copy) continue;
+    const id = copy.id;
+    await runAsOwner(TEAM_OWNER, () => db.setPayload({ points: [id], payload: { publishedSession: sessionId }, wait: true }));
+  }
+}
+
+/**
  * The team copies that go when records of one session are purged, among the
  * caller's own. Reads only: purge withdraws them.
  *
@@ -218,13 +232,18 @@ export async function shareMemory(
   const twin = await runAsOwner(TEAM_OWNER, () => findNearDuplicate(vector));
   if (twin) return { id: twin.memory.id, status: 'exists', publishedBy: twin.memory.publishedBy ?? 'someone' };
 
+  // The team space is outside every project. The copy of a released record names
+  // no private project — and so is not hidden from everyone outside it, which is
+  // what the project's tag without the release on it would make it.
+  const shown = asSeenBy(null, { tags }).tags;
+
   const copy = await runAsOwner(TEAM_OWNER, () => storeMemory({
     // One line, and only tags that are plainly tags: a published record is
     // shown to other people under one mark, and must not be able to look like
     // more than one entry. Rendering flattens too; this is the stored half.
     content: oneLine(String(p.content ?? '')),
     tier: (p.tier as MemoryTier | undefined) ?? 'mid',
-    tags: tags.filter(isPlainTag),
+    tags: shown.filter(isPlainTag),
     // Not the publisher's session id. Nothing that reads the copy needs it, and
     // a session id is what addresses that person's pending transcript. It is
     // kept below as `publishedSession`, which no reader is ever shown.
