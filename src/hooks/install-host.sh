@@ -6,9 +6,10 @@
 # Run once on the machine that runs the stores, from any directory. It registers
 # this checkout's hooks with Claude Code and writes the behavioral directive:
 #
-#   1. merges three hook entries into ~/.claude/settings.json
+#   1. merges four hook entries into ~/.claude/settings.json
 #        SessionEnd, PreCompact → src/hooks/capture-session.sh     (write path)
 #        UserPromptSubmit       → src/hooks/inject-context.mjs     (read path)
+#        SessionStart           → the same file with --release     (memory again after a resume)
 #   2. writes src/hooks/jarilo-directive.md into ~/.claude/CLAUDE.md between
 #      <!-- jarilo:begin --> and <!-- jarilo:end -->
 #   3. with an operator name, records it in $JARILO_HOME/config.json
@@ -73,6 +74,7 @@ esac
 # been moved or deleted must make the hook exit 0, not fail on every prompt.
 CAPTURE_COMMAND="[ -x \"$REPO_REF/src/hooks/capture-session.sh\" ] || exit 0; exec \"$REPO_REF/src/hooks/capture-session.sh\""
 INJECT_COMMAND="[ -f \"$REPO_REF/src/hooks/inject-context.mjs\" ] || exit 0; exec node \"$REPO_REF/src/hooks/inject-context.mjs\" --mode local"
+RELEASE_COMMAND="[ -f \"$REPO_REF/src/hooks/inject-context.mjs\" ] || exit 0; exec node \"$REPO_REF/src/hooks/inject-context.mjs\" --release"
 
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 
@@ -81,6 +83,7 @@ echo "installing the Jarilo host integration from $REPO_ROOT into $CLAUDE_DIR"
 JARILO_CLAUDE_DIR="$CLAUDE_DIR" \
 JARILO_CAPTURE_COMMAND="$CAPTURE_COMMAND" \
 JARILO_INJECT_COMMAND="$INJECT_COMMAND" \
+JARILO_RELEASE_COMMAND="$RELEASE_COMMAND" \
 JARILO_CAPTURE_MARKER="capture-session.sh" \
 JARILO_INJECT_MARKER="inject-context.mjs" \
 JARILO_DIRECTIVE="$(sed "s/{{operator}}/${OPERATOR:-the user}/g" "$DIRECTIVE_SRC")" \

@@ -84,6 +84,9 @@ const settings = JSON.stringify({
     }],
     SessionEnd: [captureHook],
     PreCompact: [captureHook],
+    SessionStart: [{
+      hooks: [{ type: 'command', command: `node "${REPO}/src/hooks/inject-context.mjs" --release`, timeout: 10 }],
+    }],
   },
 });
 

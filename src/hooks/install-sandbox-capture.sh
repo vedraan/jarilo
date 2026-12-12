@@ -12,8 +12,8 @@
 #   1. creates /home/node/.claude/hooks in the container
 #   2. copies sandbox-capture.mjs in as jarilo-capture.mjs  (write path)
 #      and  inject-context.mjs  in as jarilo-inject.mjs     (read path)
-#   3. merges SessionEnd + PreCompact + UserPromptSubmit entries into the
-#      container's ~/.claude/settings.json
+#   3. merges SessionEnd + PreCompact + UserPromptSubmit + SessionStart entries
+#      into the container's ~/.claude/settings.json
 #   4. writes the canonical Jarilo directive block into the container's
 #      ~/.claude/CLAUDE.md, between markers
 #
@@ -112,6 +112,8 @@ CAPTURE_COMMAND="[ -f $CAPTURE_DEST ] || exit 0; exec env JARILO_PROJECT=$PROJEC
 OPERATOR_ENV=""
 if [ -n "$OPERATOR" ]; then OPERATOR_ENV=" JARILO_OPERATOR_NAME=$OPERATOR"; fi
 INJECT_COMMAND="[ -f $INJECT_DEST ] || exit 0; exec env JARILO_PROJECT=$PROJECT$OPERATOR_ENV node $INJECT_DEST --mode gateway"
+# No project or operator here: releasing reads neither.
+RELEASE_COMMAND="[ -f $INJECT_DEST ] || exit 0; exec node $INJECT_DEST --release"
 
 echo "installing the Jarilo integration into $CONTAINER (project: $PROJECT)"
 
@@ -135,6 +137,7 @@ docker exec -i -u node \
   -e "JARILO_CLAUDE_DIR=/home/node/.claude" \
   -e "JARILO_CAPTURE_COMMAND=$CAPTURE_COMMAND" \
   -e "JARILO_INJECT_COMMAND=$INJECT_COMMAND" \
+  -e "JARILO_RELEASE_COMMAND=$RELEASE_COMMAND" \
   -e "JARILO_DIRECTIVE=$(sed "s/{{operator}}/${OPERATOR:-the user}/g" "$DIRECTIVE_SRC")" \
   "$CONTAINER" node --input-type=commonjs - < "$MERGE_SRC"
 

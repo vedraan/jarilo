@@ -15,9 +15,10 @@
 # Then run this. It:
 #   1. checks that the registration is there. It never sees or stores the token:
 #      both hooks read it from the registration each time they run
-#   2. merges three hook entries into ~/.claude/settings.json
+#   2. merges four hook entries into ~/.claude/settings.json
 #        SessionEnd, PreCompact → src/hooks/sandbox-capture.mjs   (uploads the transcript)
 #        UserPromptSubmit       → src/hooks/inject-context.mjs --mode gateway
+#        SessionStart           → src/hooks/inject-context.mjs --release
 #   3. writes src/hooks/jarilo-directive.md into ~/.claude/CLAUDE.md between
 #      <!-- jarilo:begin --> and <!-- jarilo:end -->
 #
@@ -118,12 +119,14 @@ CAPTURE_COMMAND="[ -f \"$REPO_REF/src/hooks/sandbox-capture.mjs\" ] || exit 0; e
 OPERATOR_ENV=""
 if [ -n "$OPERATOR" ]; then OPERATOR_ENV="env JARILO_OPERATOR_NAME=$OPERATOR "; fi
 INJECT_COMMAND="[ -f \"$REPO_REF/src/hooks/inject-context.mjs\" ] || exit 0; exec ${OPERATOR_ENV}node \"$REPO_REF/src/hooks/inject-context.mjs\" --mode gateway"
+RELEASE_COMMAND="[ -f \"$REPO_REF/src/hooks/inject-context.mjs\" ] || exit 0; exec node \"$REPO_REF/src/hooks/inject-context.mjs\" --release"
 
 echo "installing the Jarilo client integration from $REPO_ROOT into $CLAUDE_DIR"
 
 JARILO_CLAUDE_DIR="$CLAUDE_DIR" \
 JARILO_CAPTURE_COMMAND="$CAPTURE_COMMAND" \
 JARILO_INJECT_COMMAND="$INJECT_COMMAND" \
+JARILO_RELEASE_COMMAND="$RELEASE_COMMAND" \
 JARILO_CAPTURE_MARKER="sandbox-capture.mjs" \
 JARILO_INJECT_MARKER="inject-context.mjs" \
 JARILO_DIRECTIVE="$(sed "s/{{operator}}/${OPERATOR:-the user}/g" "$DIRECTIVE_SRC")" \

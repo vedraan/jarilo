@@ -3132,6 +3132,8 @@ function testInstallerMerge() {
     + 'exec env JARILO_PROJECT=storefront node /home/node/.claude/hooks/jarilo-capture.mjs';
   const inject = '[ -f /home/node/.claude/hooks/jarilo-inject.mjs ] || exit 0; '
     + 'exec env JARILO_PROJECT=storefront node /home/node/.claude/hooks/jarilo-inject.mjs --mode gateway';
+  const release = '[ -f /home/node/.claude/hooks/jarilo-inject.mjs ] || exit 0; '
+    + 'exec node /home/node/.claude/hooks/jarilo-inject.mjs --release';
 
   const runMerge = (dir: string, commands: { capture: string; inject: string } = { capture, inject }) =>
     // The container's exact invocation: the file on stdin, CommonJS forced.
@@ -3144,6 +3146,7 @@ function testInstallerMerge() {
         JARILO_CLAUDE_DIR: dir,
         JARILO_CAPTURE_COMMAND: commands.capture,
         JARILO_INJECT_COMMAND: commands.inject,
+        JARILO_RELEASE_COMMAND: release,
         JARILO_DIRECTIVE: directive,
       },
     });
@@ -3171,7 +3174,7 @@ function testInstallerMerge() {
 
   const first = runMerge(upgrade);
   assert(first.status === 0, `upgrade run exits 0 (${first.stderr?.slice(0, 200)})`);
-  assert(/added 1 hook entries/.test(first.stdout), `adds exactly the new event (got: ${first.stdout.trim()})`);
+  assert(/added 2 hook entries/.test(first.stdout), `adds exactly the two new events (got: ${first.stdout.trim()})`);
 
   for (const event of ['SessionEnd', 'PreCompact', 'UserPromptSubmit']) {
     assert(entriesFor(upgrade, event).length === 1, `${event}: exactly one entry`);
@@ -3197,7 +3200,8 @@ function testInstallerMerge() {
   mkdirSync(handFormatted, { recursive: true });
   const verbatim = `{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":${JSON.stringify(capture)},"timeout":10}]}],`
     + `"PreCompact":[{"hooks":[{"type":"command","command":${JSON.stringify(capture)},"timeout":10}]}],`
-    + `"UserPromptSubmit":[{"hooks":[{"type":"command","command":${JSON.stringify(inject)},"timeout":30}]}]}}`;
+    + `"UserPromptSubmit":[{"hooks":[{"type":"command","command":${JSON.stringify(inject)},"timeout":30}]}],`
+    + `"SessionStart":[{"hooks":[{"type":"command","command":${JSON.stringify(release)},"timeout":10}]}]}}`;
   writeFileSync(join(handFormatted, 'settings.json'), verbatim);
   runMerge(handFormatted);
   assert(readFileSync(join(handFormatted, 'settings.json'), 'utf8') === verbatim,
@@ -3393,8 +3397,8 @@ function testHostInstaller() {
       },
     }, null, 2));
     const correction = install(moved);
-    assert(correction.status === 0 && correction.stdout.includes('added 2') && correction.stdout.includes('updated 1'),
-      `the old SessionEnd entry is updated and the two missing events added (got ${JSON.stringify(correction.stdout.slice(0, 300))})`);
+    assert(correction.status === 0 && correction.stdout.includes('added 3') && correction.stdout.includes('updated 1'),
+      `the old SessionEnd entry is updated and the three missing events added (got ${JSON.stringify(correction.stdout.slice(0, 300))})`);
     const movedCommands = commandsFor(moved, 'SessionEnd');
     assert(movedCommands.length === 2 && movedCommands[0] === 'echo unrelated' && movedCommands[1] === captureAt(repoRoot),
       'corrected in place: no duplicate, and the unrelated hook is untouched');
@@ -8320,6 +8324,7 @@ async function testDoctor() {
         SessionEnd: hook(`[ -x "${prefix}/src/hooks/capture-session.sh" ] || exit 0; exec "${prefix}/src/hooks/capture-session.sh"`),
         PreCompact: hook(`[ -x "${prefix}/src/hooks/capture-session.sh" ] || exit 0; exec "${prefix}/src/hooks/capture-session.sh"`),
         UserPromptSubmit: hook(`exec node "${prefix}/src/hooks/inject-context.mjs" --mode local`),
+        SessionStart: hook(`exec node "${prefix}/src/hooks/inject-context.mjs" --release`),
       },
     });
     write(join(claudeDir, 'settings.json'), settingsFor('$HOME/jarilo'));

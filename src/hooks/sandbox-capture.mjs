@@ -22,9 +22,11 @@
 // container — the `claude mcp add` registration in ~/.claude.json — and this
 // hook reads it back out, so rotating the token is one command, not two.
 
-import { readFileSync, unlinkSync } from 'node:fs';
-import { basename, join } from 'node:path';
-import { homedir, tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 
 /**
  * One-line diagnostic, on stderr and never stdout: SessionEnd stdout is
@@ -68,35 +70,31 @@ function readGatewayConfig() {
 }
 
 /**
+ * The inject hook beside this file: its own name in a checkout, and the name
+ * install-sandbox-capture.sh copies it in as inside a container.
+ */
+const INJECT_HOOK_NAMES = ['inject-context.mjs', 'jarilo-inject.mjs'];
+
+/**
  * Release this session's injection marker, so memory can come back.
  *
- * The container-side half of the same job capture-session.sh does on the host.
- * inject-context.mjs claims one marker per session and does not release it
- * itself; the two events that destroy the injected context both arrive here,
- * PreCompact and SessionEnd, so unlinking at both lets the post-compaction half
- * and any later resume each claim afresh.
+ * The container-side half of the same job capture-session.sh does on the host:
+ * the two events that destroy the injected context, PreCompact and SessionEnd,
+ * both arrive here. The files and the session-id check are the inject hook's,
+ * so it does the removing and is handed the payload this hook received.
  *
- * The session id is checked against the same character class the inject hook
- * uses before it becomes a path component — this removes a file whose name comes
- * from hook input. Best-effort: a marker that will not go costs this session its
- * re-injection and nothing else.
+ * Best-effort: if it is missing or fails, this session loses its re-injection
+ * and nothing else. Bounded, so it cannot eat the upload's share of the hook's
+ * timeout.
  */
-function releaseMarker(sessionId) {
-  if (!/^[A-Za-z0-9-]{8,64}$/.test(sessionId)) return;
-  const marker = join(tmpdir(), `jarilo-injected-${sessionId}`);
-  // The marker, and the full context the injection wrote beside it. The context
-  // file matters more here than on the host: sweep prunes it host-side, but the
-  // extractor runs on the host and reads ITS tmpdir, so nothing inside a
-  // container would ever remove a 25 KB plaintext memory dump per session half.
-  // Likewise the pattern tripwire files (v0.4): the snapshot carries cues, which
-  // are personal data, and removing .fired is what resets "once per pattern"
-  // at the half boundary.
-  for (const path of [marker, `${marker}.context`, `${marker}.patterns`, `${marker}.fired`]) {
-    try {
-      unlinkSync(path);
-    } catch {
-      // Already gone, or not ours to remove. Either way, nothing to do.
-    }
+function releaseMarker(payload) {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const hook = INJECT_HOOK_NAMES.map((name) => join(here, name)).find((path) => existsSync(path));
+    if (!hook) return;
+    spawnSync(process.execPath, [hook, '--release'], { input: payload, stdio: ['pipe', 'ignore', 'ignore'], timeout: 3000 });
+  } catch {
+    // Carry on: the transcript still has to be uploaded.
   }
 }
 
@@ -128,7 +126,7 @@ async function main() {
 
   // Before the transcript check, not after: a session with no transcript still
   // had its memory injected, and still needs that released.
-  releaseMarker(sessionId);
+  releaseMarker(raw);
 
   if (typeof transcriptPath !== 'string' || !transcriptPath) return;
 

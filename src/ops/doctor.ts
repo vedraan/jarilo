@@ -100,7 +100,10 @@ function hookCommands(settings: unknown, event: string): string[] {
     .filter((command): command is string => typeof command === 'string');
 }
 
-/** Are the three hooks registered, and for THIS checkout? */
+/**
+ * Are the four hooks registered, and for THIS checkout? SessionStart alone is a
+ * warning: the capture hooks release the injection marker without it.
+ */
 export function checkHooks(root: string, claudeDir: string, home: string): Finding {
   const check = 'hooks';
   const remedy = `cd ${root} && npm run install:host`;
@@ -115,18 +118,22 @@ export function checkHooks(root: string, claudeDir: string, home: string): Findi
     ['PreCompact', 'src/hooks/capture-session.sh'],
     ['UserPromptSubmit', 'src/hooks/inject-context.mjs'],
   ];
-  const problems: string[] = [];
-  for (const [event, file] of wanted) {
+  const problem = (event: string, file: string, argument = ''): string | null => {
     // The installer writes a checkout under the home directory as $HOME/…
-    const commands = hookCommands(settings, event).map((command) => command.split('$HOME').join(home));
-    if (commands.some((command) => command.includes(`${root}/${file}`))) continue;
-    problems.push(commands.some((command) => command.includes(file))
+    const commands = hookCommands(settings, event)
+      .map((command) => command.split('$HOME').join(home))
+      .filter((command) => command.includes(argument));
+    if (commands.some((command) => command.includes(`${root}/${file}`))) return null;
+    return commands.some((command) => command.includes(file))
       ? `${event} points at another checkout`
-      : `${event} is not registered`);
-  }
-  return problems.length
-    ? fail(check, problems.join('; '), remedy)
-    : ok(check, 'all three hooks are registered for this checkout');
+      : `${event} is not registered`;
+  };
+  const problems = wanted.map(([event, file]) => problem(event, file)).filter((found) => found !== null);
+  const release = problem('SessionStart', 'src/hooks/inject-context.mjs', '--release');
+  if (problems.length) return fail(check, [...problems, ...(release ? [release] : [])].join('; '), remedy);
+  return release
+    ? warn(check, `${release}: a resumed session whose end was never captured gets no memory until the idle limit`, remedy)
+    : ok(check, 'all four hooks are registered for this checkout');
 }
 
 /** Is the behavioral directive in CLAUDE.md the one this checkout ships? */

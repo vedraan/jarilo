@@ -36,6 +36,7 @@ fi
 JARILO_DIR="${JARILO_HOME:-$HOME/.jarilo}"
 QUEUE_DIR="$JARILO_DIR/queue"
 PIPELINE_LOG="$JARILO_DIR/pipeline.log"
+HOOK_DIR="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)"
 # The checkout this script sits in (<repo>/src/hooks/), so it can live anywhere.
 REPO_ROOT="$(cd "$(dirname "$0")/../.." >/dev/null 2>&1 && pwd)"
 EXTRACTOR="${JARILO_EXTRACTOR:-$REPO_ROOT/dist/pipeline/extract.js}"
@@ -46,40 +47,20 @@ log_hook() {
 
 # Release this session's injection marker, so memory can come back.
 #
-# inject-context.mjs claims `$TMPDIR/jarilo-injected-<session_id>` once per
-# session and does not release it itself — releasing on failure would retry on
-# every prompt. But the two events that destroy the injected context arrive
-# here: PreCompact, after which the rest of the session has no memory, and
-# SessionEnd, after which a `--resume` reuses the same session id. Unlinking at
-# both means the post-compaction half and any later resume each get a fresh
-# claim on their next prompt.
+# inject-context.mjs claims a session once and does not release it on its own —
+# releasing on failure would retry on every prompt. But the two events that
+# destroy the injected context arrive here: PreCompact, after which the rest of
+# the session has no memory, and SessionEnd, after which a `--resume` reuses the
+# same session id. Releasing at both means the post-compaction half and any
+# later resume each get a fresh claim on their next prompt.
 #
-# This builds a path out of hook input and then removes it, so the session id is
-# checked against the same character class the inject hook and the gateway use
-# BEFORE it becomes a path component. Best-effort throughout: a marker that
-# cannot be removed costs this session its re-injection, and nothing more.
+# The files and the session-id check are the inject hook's, so the one next to
+# this script does the removing and is handed the payload this one received. If
+# it is missing or fails, this session loses its re-injection and nothing more.
+# Not detached: the release has to be over before the next prompt claims.
 release_marker() {
-  case "$1" in
-    *[!A-Za-z0-9-]* ) return 0 ;;
-  esac
-  [ "${#1}" -ge 8 ] && [ "${#1}" -le 64 ] || return 0
-  # The full fallback chain node's os.tmpdir() uses, not just TMPDIR. With TMPDIR
-  # unset and TMP (or TEMP) set, `${TMPDIR:-/tmp}` and the inject hook would
-  # compute different paths, the unlink would quietly match nothing, and v0.3.4's
-  # never-released behaviour would be back with nothing to show it. A silent
-  # no-op is the worst possible failure for this particular fix.
-  _dir="${TMPDIR:-${TMP:-${TEMP:-/tmp}}}"
-  rm -f "$_dir/jarilo-injected-$1" 2>/dev/null || true
-  # And the full context the injection wrote beside it. On the host, sweep would
-  # eventually prune this; in a container nothing ever does, because the
-  # extractor that runs sweep lives on the host and reads ITS tmpdir. So a
-  # sandbox accumulated a 25 KB plaintext memory dump per session half, forever.
-  # Removing it here bounds the file's life to the session half that wrote it.
-  rm -f "$_dir/jarilo-injected-$1.context" 2>/dev/null || true
-  # The pattern tripwire files (v0.4): the snapshot of active patterns — cues
-  # are personal data — and the names already signalled this half. Removing
-  # .fired is what makes "once per pattern" mean once per session HALF.
-  rm -f "$_dir/jarilo-injected-$1.patterns" "$_dir/jarilo-injected-$1.fired" 2>/dev/null || true
+  [ -f "$HOOK_DIR/inject-context.mjs" ] || return 0
+  printf '%s' "$INPUT" | node "$HOOK_DIR/inject-context.mjs" --release >/dev/null 2>&1 || true
 }
 
 # Read the hook payload from stdin. Empty input means nothing to do.
@@ -88,7 +69,7 @@ INPUT=$(cat 2>/dev/null) || exit 0
 
 # jq is needed to get the session id out of the payload, so it gates the marker
 # release as well as the queue entry. Without it this hook can do nothing at all,
-# and the inject hook's idle TTL is the only cover.
+# and the release at SessionStart and the inject hook's idle TTL are the cover.
 if ! command -v jq >/dev/null 2>&1; then
   log_hook "skipped: jq not installed"
   exit 0
@@ -105,7 +86,7 @@ EOF
 
 # Before the transcript check, not after: a session with no transcript still had
 # its memory injected, and still needs that released.
-release_marker "$SESSION_ID"
+release_marker
 
 [ -n "$TRANSCRIPT" ] || { log_hook "skipped: no transcript_path session=$SESSION_ID"; exit 0; }
 

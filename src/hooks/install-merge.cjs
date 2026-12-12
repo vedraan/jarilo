@@ -1,5 +1,5 @@
 // ─── Jarilo installer merge ─────────────────────────────────────────
-// Merges the three hook entries into <claude dir>/settings.json and writes the
+// Merges the four hook entries into <claude dir>/settings.json and writes the
 // behavioral directive into <claude dir>/CLAUDE.md between its markers.
 //
 // Run by BOTH installers, so the host's install and a container's cannot drift:
@@ -7,8 +7,8 @@
 //     container (`node --input-type=commonjs -`);
 //   - install-host.sh runs it directly.
 // Everything it needs arrives in the environment: JARILO_CLAUDE_DIR,
-// JARILO_CAPTURE_COMMAND, JARILO_INJECT_COMMAND, JARILO_DIRECTIVE, and
-// optionally JARILO_CAPTURE_MARKER / JARILO_INJECT_MARKER.
+// JARILO_CAPTURE_COMMAND, JARILO_INJECT_COMMAND, JARILO_RELEASE_COMMAND,
+// JARILO_DIRECTIVE, and optionally JARILO_CAPTURE_MARKER / JARILO_INJECT_MARKER.
 //
 // CommonJS on purpose (.cjs, `require`): fed on stdin it must not depend on the
 // module type of whatever package.json the working directory sits under.
@@ -25,8 +25,8 @@ const settingsPath = claudeDir + "/settings.json";
 const claudeMdPath = claudeDir + "/CLAUDE.md";
 
 // An entry written with no command would be a hook that does nothing, silently.
-if (!process.env.JARILO_CAPTURE_COMMAND || !process.env.JARILO_INJECT_COMMAND) {
-  console.error("refusing to run: JARILO_CAPTURE_COMMAND and JARILO_INJECT_COMMAND must both be set");
+if (!process.env.JARILO_CAPTURE_COMMAND || !process.env.JARILO_INJECT_COMMAND || !process.env.JARILO_RELEASE_COMMAND) {
+  console.error("refusing to run: JARILO_CAPTURE_COMMAND, JARILO_INJECT_COMMAND and JARILO_RELEASE_COMMAND must all be set");
   process.exit(1);
 }
 
@@ -43,6 +43,9 @@ const specs = [
   { event: "SessionEnd",       marker: captureMarker, command: process.env.JARILO_CAPTURE_COMMAND, timeout: 10 },
   { event: "PreCompact",       marker: captureMarker, command: process.env.JARILO_CAPTURE_COMMAND, timeout: 10 },
   { event: "UserPromptSubmit", marker: injectMarker,  command: process.env.JARILO_INJECT_COMMAND,  timeout: 30 },
+  // The inject hook again, with --release. No matcher: every source of a
+  // session start (startup, resume, clear, compact) releases.
+  { event: "SessionStart",     marker: injectMarker,  command: process.env.JARILO_RELEASE_COMMAND, timeout: 10 },
 ];
 
 mkdirSync(claudeDir, { recursive: true });

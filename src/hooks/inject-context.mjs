@@ -2,6 +2,11 @@
 // Registered for UserPromptSubmit, on the host and inside every sandbox
 // container. ONE file, two transports, selected by `--mode local|gateway`.
 //
+// `--release` is its second job, and takes no mode: remove the files an
+// injection left for one session, so that its next prompt injects again.
+// Registered for SessionStart; the capture hooks run it at PreCompact and
+// SessionEnd. It lives here because this file names those files.
+//
 // Why a hook at all: v0.3.3 delivered the MCP server's `instructions` to
 // containers correctly — 2,055 characters, verified at `initialize` — and the
 // first real container session called no jarilo tool at all. Host sessions only
@@ -31,15 +36,18 @@
 //     in-band marker gets only a short category — never the raw error, which
 //     can carry host paths and stack fragments into a container session.
 //   - the marker is emitted only for a session that was successfully CLAIMED, so
-//     there is at most one per CLAIM — one per session half, since v0.3.5 lets
-//     the capture hooks release the marker at PreCompact and SessionEnd. A
+//     there is at most one per CLAIM — one per session half, since v0.3.5 has
+//     the marker released at PreCompact and SessionEnd. A
 //     session whose claim fails would otherwise announce its failure on every
 //     single prompt, which is the thing the claim gate is for.
 //   - bounded. 20 s for the fetch, against the hook's registered 30 s timeout.
 //   - the bearer token is read from the container's own MCP registration and
 //     never stored a second time. Local mode never touches a token at all.
 
-import { appendFileSync, closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync, closeSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -336,6 +344,9 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, bound]).finally(() => clearTimeout(timer));
 }
 
+/** What every file this hook keeps for a session begins with. */
+const MARKER_PREFIX = 'jarilo-injected-';
+
 /**
  * Claim this session's one injection, atomically.
  *
@@ -354,9 +365,10 @@ function withTimeout(promise, ms, label) {
  * compaction ran with no memory, and a `--resume` reuses the session id so it
  * never re-injected either. Two things now give memory a way back:
  *
- *   - the capture hooks unlink the marker at PreCompact and SessionEnd, so the
- *     post-compaction half and any later resume each get a fresh claim;
- *   - the TTL below, for the session that died without firing SessionEnd.
+ *   - `--release` removes it at PreCompact and SessionEnd (the capture hooks
+ *     run it) and at SessionStart, so the post-compaction half and any later
+ *     resume each get a fresh claim, also after a session that was killed;
+ *   - the TTL below, for a claim none of those released.
  *
  * Returns false when the session has already been claimed.
  */
@@ -368,7 +380,7 @@ function markerFor(sessionId) {
     note(`jarilo-inject: refusing to use session id as a filename: ${JSON.stringify(sessionId).slice(0, 80)}`);
     return null;
   }
-  return join(tmpdir(), `jarilo-injected-${sessionId}`);
+  return join(tmpdir(), `${MARKER_PREFIX}${sessionId}`);
 }
 
 function claimSession(sessionId) {
@@ -458,6 +470,84 @@ function touchOrReclaim(path) {
     // sweep() prunes it with the rest of the jarilo-injected-* family.
     try { unlinkSync(lock); } catch { /* nothing left to do about it */ }
   }
+}
+
+// ─── Release: give a session its injection back ─────────────────────
+
+/**
+ * A session's files are its marker and `<marker>.<anything>`. These are the
+ * ones with a fixed name, the marker last: while it is there, a prompt running
+ * alongside finds the session claimed rather than half removed.
+ */
+const FAMILY_SUFFIXES = ['.context', '.patterns', '.fired', '.reclaim', ''];
+
+/** A family nobody has prompted in for this long belongs to a dead session. */
+const RESIDUE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Remove a file if it can be removed. Nothing to do about it otherwise. */
+function remove(path) {
+  try { unlinkSync(path); } catch { /* already gone, or not ours to remove */ }
+}
+
+/**
+ * One pass over the temp directory: what is left of the released session (a
+ * temp file a killed write never renamed), and what dead sessions left. Inside
+ * a container nothing else ever removes the latter.
+ *
+ * A family is judged by its marker, which every prompt of a live session
+ * refreshes; a file with no marker is judged by its own age.
+ *
+ * @param own - the released session's marker file name.
+ */
+function removeResidue(own) {
+  const dir = tmpdir();
+  const families = new Map();
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(MARKER_PREFIX)) continue;
+      const marker = name.split('.', 1)[0];
+      if (!families.has(marker)) families.set(marker, []);
+      families.get(marker).push(name);
+    }
+  } catch {
+    return;
+  }
+
+  const modifiedAt = (name) => {
+    try { return lstatSync(join(dir, name)).mtimeMs; } catch { return null; }
+  };
+  const cutoff = Date.now() - RESIDUE_MS;
+  for (const [marker, names] of families) {
+    const claimed = names.includes(marker) ? modifiedAt(marker) : null;
+    // Longest first, so the marker goes last.
+    for (const name of names.sort((a, b) => b.length - a.length)) {
+      const seen = claimed ?? modifiedAt(name);
+      if (marker === own || (seen !== null && seen < cutoff)) remove(join(dir, name));
+    }
+  }
+}
+
+/**
+ * `--release`: remove one session's files, then other sessions' residue.
+ *
+ * Silent on stdout whatever happens: a SessionStart hook's stdout is added to
+ * the model's context. A payload that does not name a usable session removes
+ * nothing at all.
+ */
+function releaseSession(raw) {
+  let sessionId;
+  try {
+    sessionId = JSON.parse(raw)?.session_id;
+  } catch {
+    return;
+  }
+  if (typeof sessionId !== 'string' || !sessionId) return;
+
+  const markerPath = markerFor(sessionId);
+  if (!markerPath) return;
+
+  for (const suffix of FAMILY_SUFFIXES) remove(`${markerPath}${suffix}`);
+  removeResidue(basename(markerPath));
 }
 
 // ─── Local mode: the library, in process ────────────────────────────
@@ -847,9 +937,9 @@ async function emit(text) {
  * Write the full context where the injected head can point at it.
  *
  * `<marker>.context`, so it rides the `jarilo-injected-` family on purpose:
- * v0.3.5's sweep already prunes that prefix, and the capture hooks' release
- * already knows about it, so this adds a file without adding a third thing that
- * has to remember to clean up after itself.
+ * v0.3.5's sweep already prunes that prefix, and `--release` already removes
+ * it, so this adds a file without adding a third thing that has to remember to
+ * clean up after itself.
  *
  * Write-then-rename, because the model may read this file at any moment after
  * the prompt lands — a partially written context is worse than an old one, and
@@ -896,8 +986,8 @@ function writeFullContext(markerPath, full) {
 //   <marker>.patterns  the active patterns snapshot, written once per injection
 //   <marker>.fired     a JSON array of pattern names already signalled this half
 //
-// Both inherit the family's lifecycle for free: the capture hooks unlink them
-// with the marker at PreCompact and SessionEnd, and sweep() prunes the prefix.
+// Both inherit the family's lifecycle for free: `--release` removes them with
+// the marker, and sweep() prunes the prefix.
 // Freshness is the session half, exactly like the rest of the injection — a
 // memory_pattern edit takes effect at the NEXT injection.
 
@@ -1416,6 +1506,12 @@ async function main() {
   // any other session: without this, every extraction prompt would arrive with
   // the memory context prepended, and each one would run a consolidation.
   if (process.env.JARILO_PIPELINE === '1') return;
+
+  // Ahead of the mode: releasing reads no store and needs none named.
+  if (process.argv[2] === '--release') {
+    releaseSession(raw);
+    return;
+  }
 
   const mode = process.argv[2] === '--mode' ? process.argv[3] : undefined;
   if (mode !== 'local' && mode !== 'gateway') {
