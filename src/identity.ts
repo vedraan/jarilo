@@ -114,13 +114,15 @@ function newToken(): string {
 }
 
 /**
- * Add a user and issue their token. The token is RETURNED and not kept: only its
- * hash is written.
+ * May a user by this id be added? Says why not by throwing, and returns the
+ * users already on record. Separate from addUser() so that a caller with a
+ * further question of its own — the command asks the store whether the id
+ * already owns memories — asks it only about an id that could be added.
  *
  * @throws if the id is not a valid user id, is the operator's own owner id (the
  *   new user would be handed the operator's memory), or is already taken.
  */
-export function addUser(id: string, opts: { admin?: boolean } = {}, home: string = defaultHome()): { user: UserRecord; token: string } {
+export function assertNewUser(id: string, home: string = defaultHome()): UserRecord[] {
   if (!isUserId(id)) {
     throw new Error(`"${id}" is not a valid user id (letters, digits and . _ @ -, at most 128 characters, not starting with "@")`);
   }
@@ -129,6 +131,17 @@ export function addUser(id: string, opts: { admin?: boolean } = {}, home: string
   }
   const users = loadUsers(home);
   if (users.some((u) => u.id === id)) throw new Error(`user "${id}" already exists; rotate their token instead`);
+  return users;
+}
+
+/**
+ * Add a user and issue their token. The token is RETURNED and not kept: only its
+ * hash is written.
+ *
+ * @throws whatever assertNewUser() throws.
+ */
+export function addUser(id: string, opts: { admin?: boolean } = {}, home: string = defaultHome()): { user: UserRecord; token: string } {
+  const users = assertNewUser(id, home);
 
   const token = newToken();
   const user: UserRecord = { id, tokenHash: sha256(token).toString('hex'), admin: opts.admin === true, createdAt: new Date().toISOString() };
@@ -156,6 +169,30 @@ export function revokeUser(id: string, home: string = defaultHome()): boolean {
 /** Is this a gateway for several people? */
 export function multiUser(home: string = defaultHome()): boolean {
   return loadUsers(home).length > 0;
+}
+
+/**
+ * Strict owner mode for THIS process from the moment anyone besides the
+ * operator is on record, and never back off: a process that has acted for
+ * several owners must not go back to treating a record with no owner as its
+ * own. The gateway asks on every request. The extractor and the purge command
+ * ask once, when they start: the host's own hooks start an extractor too, with
+ * no gateway above it to inherit the setting from, and its sweep runs whatever
+ * the gateway left in the queue.
+ *
+ * @returns true when this call is what switched it on.
+ */
+export function strictWhenShared(home: string = defaultHome()): boolean {
+  if (process.env.JARILO_REQUIRE_OWNER_CONTEXT === '1') return false;
+  let several: boolean;
+  try {
+    several = multiUser(home);
+  } catch {
+    // A users file that cannot be read is still a users file.
+    several = true;
+  }
+  if (several) process.env.JARILO_REQUIRE_OWNER_CONTEXT = '1';
+  return several;
 }
 
 /**

@@ -2,6 +2,7 @@
 // Who may use this gateway, besides the operator.
 //
 //   npm run user -- add <id> [--admin]    issue a token for a new user (shown once)
+//                   [--inherit]           ...even if memories owned by that id are already stored
 //   npm run user -- rotate <id>           replace a user's token
 //   npm run user -- revoke <id>           remove a user; their memories stay
 //   npm run user -- list                  the users on record
@@ -9,9 +10,28 @@
 // With no users, the gateway is what it always was: one token, one owner.
 
 import { isMain } from '../is-main.js';
-import { addUser, loadUsers, revokeUser, rotateUser, usersFile } from '../identity.js';
+import { addUser, assertNewUser, loadUsers, revokeUser, rotateUser, usersFile } from '../identity.js';
+import { db } from '../memory/db.js';
 
-const USAGE = 'usage: npm run user -- add <id> [--admin] | rotate <id> | revoke <id> | list';
+const USAGE = 'usage: npm run user -- add <id> [--admin] [--inherit] | rotate <id> | revoke <id> | list';
+
+/**
+ * Does anything in the store already belong to this id? null when the store
+ * could not be asked.
+ *
+ * An owner id is all that ties a memory to a person. A user who is removed
+ * keeps their memories, so the next person added under the same id would be
+ * handed all of them.
+ */
+async function ownsMemories(id: string): Promise<boolean | null> {
+  try {
+    return (await db.listOwners()).includes(id);
+  } catch (err) {
+    // No collection yet: nothing is stored, so nothing is owned.
+    if ((err as { status?: unknown } | null)?.status === 404) return false;
+    return null;
+  }
+}
 
 function showToken(id: string, token: string): void {
   console.log(`Token for "${id}" — shown once, and stored nowhere:\n\n  ${token}\n`);
@@ -27,6 +47,21 @@ if (isMain(import.meta.url)) {
       if (!users.length) console.log(`No users. The gateway accepts the operator's token only (${usersFile()} does not list anyone).`);
       for (const user of users) console.log(`  ${user.id}${user.admin ? '  (admin)' : ''}  added ${user.createdAt.slice(0, 10)}`);
     } else if (command === 'add' && id) {
+      // Its own reasons first: the store is asked only about an id that could be added.
+      assertNewUser(id);
+      if (!rest.includes('--inherit')) {
+        const owns = await ownsMemories(id);
+        if (owns === null) {
+          console.error(`Could not ask the store whether "${id}" already owns memories — is it running? (docker compose up -d)\n`
+            + 'Run this again once it answers, or add --inherit to skip the question: whatever that id already owns becomes this user\'s.');
+          process.exit(1);
+        }
+        if (owns) {
+          console.error(`Memories owned by "${id}" are already in the store — left by a user of that name who was removed, or by an installation that ran as that owner.\n`
+            + 'A new user by that id would be handed all of them. Choose another id, or add --inherit if they are this person\'s to have.');
+          process.exit(1);
+        }
+      }
       const { user, token } = addUser(id, { admin: rest.includes('--admin') });
       console.log(`User "${user.id}" added${user.admin ? ' as an admin' : ''}.`);
       showToken(user.id, token);

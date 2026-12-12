@@ -42,6 +42,7 @@ import { maybeBackup } from '../ops/backup.js';
 import { isMain } from '../is-main.js';
 import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { followPublished } from '../memory/team.js';
+import { strictWhenShared } from '../identity.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
 import {
@@ -197,12 +198,25 @@ function runHeadless(prompt: string): Promise<string> {
     // leaves a transcript under ~/.claude/projects — a second, plaintext copy of
     // the whole sliced conversation per call, which nothing ever reads.
     : ['claude', '-p', '--model', EXTRACT_MODEL, '--output-format', 'json', '--no-session-persistence',
-      '--disallowed-tools', '*'];
+      '--disallowed-tools', '*',
+      // And no MCP servers. Disallowing every tool leaves the model none to
+      // call, but Claude Code still STARTS each server the operator has
+      // registered (measured: ten connected, 3.6 s a call against 2.2 s with
+      // none) — each a process holding the operator's credentials, started for
+      // a call whose input is somebody's transcript.
+      '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+
+  // The extractor's own environment, marked as the pipeline's, minus the
+  // gateway's bearer token. An extractor the gateway started inherits that
+  // token, and the model's process has no use for a credential that opens
+  // everyone's memory.
+  const env: NodeJS.ProcessEnv = { ...process.env, JARILO_PIPELINE: '1' };
+  delete env.JARILO_GATEWAY_TOKEN;
 
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, JARILO_PIPELINE: '1' },
+      env,
       // Not inherited. The extractor is started by a session's hook and so sits
       // in that session's directory, which for a worktree or a temp directory is
       // often deleted right after the session ends; `claude -p` then refuses to
@@ -1115,6 +1129,10 @@ function pruneOldInjectMarkers(): void {
 
 async function main(): Promise<number> {
   ensureDirs();
+
+  // Strict wherever users are on record, not only under a gateway: the host's
+  // own hook starts this too, and the sweep below runs whatever is queued.
+  if (strictWhenShared()) log.info('users are on record: strict owner mode is on for this run');
 
   const args = process.argv.slice(2);
   const sessionIdx = args.indexOf('--session');

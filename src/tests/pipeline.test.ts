@@ -1163,13 +1163,15 @@ function testHeadlessCwd() {
   // is all this test needs from it.
   const probe = join(fixtureDir, 'headless-cwd.txt');
   const fake = join(fixtureDir, 'fake-headless.sh');
-  writeFileSync(fake, '#!/bin/sh\npwd > "$JARILO_CWD_PROBE"\nexit 3\n', { mode: 0o755 });
+  writeFileSync(fake, '#!/bin/sh\npwd > "$JARILO_CWD_PROBE"\nprintf \'%s\' "${JARILO_GATEWAY_TOKEN:-absent}" > "$JARILO_CWD_PROBE.token"\nexit 3\n', { mode: 0o755 });
 
   const run = spawnSync('npx', ['tsx', 'src/pipeline/extract.ts', '--session', sessionId], {
     env: {
       ...process.env,
       JARILO_EXTRACT_CMD: fake,
       JARILO_CWD_PROBE: probe,
+      // What an extractor started by the gateway inherits.
+      JARILO_GATEWAY_TOKEN: 'a-token-the-model-has-no-use-for',
       JARILO_LOG_LEVEL: 'error',
     },
     encoding: 'utf8',
@@ -1185,6 +1187,10 @@ function testHeadlessCwd() {
   const extractSource = readFileSync(new URL('../pipeline/extract.ts', import.meta.url).pathname, 'utf8');
   assert(/'claude', '-p',[^\n]*'--no-session-persistence'/.test(extractSource),
     'the headless model call asks Claude Code not to persist a transcript of the conversation');
+  assert(extractSource.includes(`'--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'`),
+    'and to start no MCP server: none of the servers the operator has registered runs for an extraction call');
+  const tokenSeen = existsSync(`${probe}.token`) ? readFileSync(`${probe}.token`, 'utf8') : '(the headless command never ran)';
+  assert(tokenSeen === 'absent', `the gateway's bearer token is not in the environment of the model's process (got ${tokenSeen})`);
 
   rmSync(queueFile, { force: true });
 }
@@ -6864,6 +6870,81 @@ async function testIdentities() {
   }
 }
 
+// ── A host several people use, outside the gateway ──────────────────
+
+async function testSharedHost() {
+  console.log('\n[shared] Users on record: the extractor and purge are strict on their own, and an id that owns memories is not handed out again');
+
+  const { runAsOwner, configuredOwner } = await import('../owner.js');
+  const identity = await import('../identity.js');
+  const shared = mkdtempSync(join(tmpdir(), 'jarilo-shared-'));
+  const single = mkdtempSync(join(tmpdir(), 'jarilo-single-'));
+  const run = (script: string, args: string[], env: Record<string, string> = {}) =>
+    spawnSync('node', [script, ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, ...env } });
+  const ownerOf = async (id: string) =>
+    ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.owner;
+  const usersOn = (home: string) => identity.loadUsers(home).map((u) => u.id).join(',');
+  const unownedId = randomUUID();
+  const created: string[] = [unownedId];
+
+  try {
+    identity.addUser('shr-ann', {}, shared);
+
+    // ── a record with no owner, and two sweeps nobody set a variable for ──
+    const now = new Date().toISOString();
+    await qdrant.upsert(TEST_COLLECTION, {
+      wait: true,
+      points: [{
+        id: unownedId,
+        vector: await embed('The cobalt ledger with no owner sits in the hall.', 'document'),
+        payload: {
+          content: 'The cobalt ledger with no owner sits in the hall.', tier: 'mid', importance: 0.7,
+          createdAt: now, lastAccessed: now, accessCount: 0, tags: ['project:sharedhost'],
+          sessionId: 'shr-unowned', supersedes: [], confidence: 0.8, kind: 'fact',
+        },
+      }],
+    });
+    const strictSweep = run('dist/pipeline/extract.js', ['--sweep'], { JARILO_HOME: shared, JARILO_LOG_SOURCE: 'sharedhost-test' });
+    assert(strictSweep.status === 0 && (await ownerOf(unownedId)) === undefined,
+      `with users on record, a sweep with no gateway above it is strict by itself: a record with no owner is not handed to the operator (exit ${strictSweep.status})`);
+    const plainSweep = run('dist/pipeline/extract.js', ['--sweep'], { JARILO_HOME: single, JARILO_LOG_SOURCE: 'sharedhost-test' });
+    assert(plainSweep.status === 0 && (await ownerOf(unownedId)) === configuredOwner(),
+      `and with none it is what it was: the same record becomes the operator's (exit ${plainSweep.status}, owner ${String(await ownerOf(unownedId))})`);
+
+    const unsaid = run('dist/ops/purge.js', ['--session', 'shr-unowned'], { JARILO_HOME: shared });
+    assert(unsaid.status === 2 && unsaid.stderr.includes('say whose records with --owner'),
+      `purge, typed in a shell where nobody set the variable, still refuses to guess whose records are meant (exit ${unsaid.status})`);
+
+    // ── an id that already owns memories ──
+    const left = await runAsOwner('shr-erin', () => storeMemory({
+      content: 'The cobalt ledger is audited every March.', tier: 'mid', tags: ['project:sharedhost'], sessionId: 's-sharedhost', importance: 0.7,
+    }));
+    created.push(left.id);
+    const refused = run('dist/ops/users.js', ['add', 'shr-erin'], { JARILO_HOME: shared });
+    assert(refused.status === 1 && refused.stderr.includes('already in the store') && usersOn(shared) === 'shr-ann',
+      `an id that already owns memories is not handed to a new user (exit ${refused.status})`);
+    const inherited = run('dist/ops/users.js', ['add', 'shr-erin', '--inherit'], { JARILO_HOME: shared });
+    assert(inherited.status === 0 && /jrl_[0-9a-f]{48}/.test(inherited.stdout) && usersOn(shared) === 'shr-ann,shr-erin',
+      `unless the operator says the memories are theirs to have (exit ${inherited.status})`);
+    const fresh = run('dist/ops/users.js', ['add', 'shr-frank'], { JARILO_HOME: shared });
+    assert(fresh.status === 0 && usersOn(shared) === 'shr-ann,shr-erin,shr-frank', `an id that owns nothing is added as before (exit ${fresh.status})`);
+
+    // ── a store that cannot be asked ──
+    const down = { JARILO_HOME: shared, QDRANT_URL: 'http://127.0.0.1:1' };
+    const unasked = run('dist/ops/users.js', ['add', 'shr-gina'], down);
+    assert(unasked.status === 1 && unasked.stderr.includes('Could not ask the store') && !usersOn(shared).includes('shr-gina'),
+      `when the store cannot be asked the user is not added, and the message says how to go on (exit ${unasked.status})`);
+    const skipped = run('dist/ops/users.js', ['add', 'shr-gina', '--inherit'], down);
+    const invalid = run('dist/ops/users.js', ['add', '@team'], down);
+    assert(skipped.status === 0 && usersOn(shared).endsWith('shr-gina') && invalid.status === 1 && invalid.stderr.includes('not a valid user id'),
+      `--inherit skips the question, and an id that could never be added is refused for its own reason first (exit ${skipped.status}, ${invalid.status})`);
+  } finally {
+    await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
+    rmSync(shared, { recursive: true, force: true });
+    rmSync(single, { recursive: true, force: true });
+  }
+}
+
 // ── The client installer: a machine that uses somebody else's gateway ──
 
 async function testClientInstaller() {
@@ -7372,6 +7453,7 @@ async function main() {
     await testPublishedFollows();
     await testPipelineOwners();
     await testIdentities();
+    await testSharedHost();
     await testClientInstaller();
     await testPurge();
     await testWholeStoreReads();

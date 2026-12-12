@@ -28,6 +28,7 @@ import { db } from '../memory/db.js';
 import { isGoalTagged, isPatternTagged, type MemoryOrigin } from '../types/memory.js';
 import { isValidOwner, runAsOwner } from '../owner.js';
 import { followPublished } from '../memory/team.js';
+import { strictWhenShared } from '../identity.js';
 
 export interface SessionMemory {
   id: string;
@@ -186,6 +187,9 @@ if (isMain(import.meta.url)) {
     console.error('--owner needs an owner id');
     process.exit(2);
   }
+  // Decided from the users on record, not only from the environment: this
+  // command is typed by hand, in a shell where nobody set the variable.
+  strictWhenShared();
   if (!owner && process.env.JARILO_REQUIRE_OWNER_CONTEXT === '1') {
     console.error('This store is shared by several people: say whose records with --owner <id>.');
     process.exit(2);

@@ -52,7 +52,7 @@ import {
   MAX_INGEST_BODY_BYTES,
 } from './gateway-ingest.js';
 import { createLogger } from '../logger.js';
-import { authenticate, multiUser } from '../identity.js';
+import { authenticate, strictWhenShared } from '../identity.js';
 import { currentOwner, runAsOwner } from '../owner.js';
 
 const log = createLogger('gateway');
@@ -357,19 +357,7 @@ async function main(): Promise<void> {
     // Strict from the moment anyone besides the operator is on record, and never
     // switched back off: a process that has served several owners must not go
     // back to treating records with no owner as its own.
-    if (process.env.JARILO_REQUIRE_OWNER_CONTEXT !== '1') {
-      let several: boolean;
-      try {
-        several = multiUser();
-      } catch {
-        // A users file that cannot be read is still a users file.
-        several = true;
-      }
-      if (several) {
-        process.env.JARILO_REQUIRE_OWNER_CONTEXT = '1';
-        log.info('users are on record: strict owner mode is on for this process');
-      }
-    }
+    if (strictWhenShared()) log.info('users are on record: strict owner mode is on for this process');
 
     // Everything the request does — the tools it calls, the transcript it
     // uploads — it does as its caller, and as nobody else.
