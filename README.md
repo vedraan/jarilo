@@ -126,6 +126,7 @@ consolidates.
 | Hook implementation | `src/hooks/inject-context.mjs`, ONE file | the same file, copied in by the installer |
 | Retrieval query | the first prompt's text, truncated to 500 chars | identical |
 | Once-per-session guard | marker file keyed by `session_id` | identical |
+| Marker release | `inject-context.mjs --release`: from a `SessionStart` entry, and run by the capture hook at PreCompact/SessionEnd | the same, from the copy installed as `jarilo-inject.mjs` |
 | Failure policy | fail open: an in-band unavailability marker, one stderr line, exit 0 | identical |
 | Behavioral directives | `src/hooks/jarilo-directive.md`, written into global `~/.claude/CLAUDE.md` by `install-host.sh` | the same file, written in by the container installer |
 | Write capture | SessionEnd/PreCompact → queue + extractor (local) | SessionEnd/PreCompact → POST /ingest → same queue + extractor |
@@ -141,12 +142,13 @@ Register it on the host with the host installer:
 npm run install:host -- <your-name>
 ```
 
-It merges three hook entries into `~/.claude/settings.json` — SessionEnd and
+It merges FOUR hook entries into `~/.claude/settings.json` — SessionEnd and
 PreCompact run `src/hooks/capture-session.sh`, UserPromptSubmit runs
-`src/hooks/inject-context.mjs --mode local` — and writes the directive block into
-`~/.claude/CLAUDE.md` between `<!-- jarilo:begin -->` / `<!-- jarilo:end -->`
-markers. The hook delivers memory; the directive tells the model what to do with
-it, including warning you when it is missing.
+`src/hooks/inject-context.mjs --mode local`, and SessionStart runs the same file
+with `--release` (see [Marker lifecycle](#marker-lifecycle)) — and writes the
+directive block into `~/.claude/CLAUDE.md` between `<!-- jarilo:begin -->` /
+`<!-- jarilo:end -->` markers. The hook delivers memory; the directive tells the
+model what to do with it, including warning you when it is missing.
 
 The optional name is who that warning refers to. It replaces `{{operator}}` in
 the directive and is recorded as `operatorName` in `~/.jarilo/config.json`, where
@@ -159,16 +161,25 @@ outside the hook entries and the marked block is touched. A checkout under your
 home directory is referenced as `$HOME/…`, anything else by absolute path.
 `CLAUDE_CONFIG_DIR` is honoured.
 
-**After upgrading the repo, re-run both installers** — `npm run install:host` on
-the host, and `src/hooks/install-sandbox-capture.sh <container>` for every live
-container. Nothing in the build does it for you: the host's directive block and a
-container's hook files stay whatever they were given, so an un-reinstalled
-container silently goes on behaving like the version you just replaced.
+**After upgrading the repo, re-run the installers** — `npm run install:host` on
+the host, `npm run install:client` on a [client machine](#join-a-team), and
+`src/hooks/install-sandbox-capture.sh <container>` for every live container —
+then restart running sessions. Nothing in the build does it for you: the
+directive block and a container's hook files stay whatever they were given, so an
+un-reinstalled container silently goes on behaving like the version you just
+replaced.
+
+Before an installer is re-run for the `SessionStart` entry: a host's or a
+client's entries point into the checkout, so the capture hooks release through
+`--release` as soon as the code is updated, and PreCompact and SessionEnd release
+as before. What is missing is the release at session start, so a session that was
+killed and then resumed gets no memory until the six-hour idle limit. A container
+holds copies of the hooks and keeps all of its old behaviour.
 
 The container side is one command as well — see
-[Register it in each container](#register-it-in-each-container). Both installers
-run the same merge script, `src/hooks/install-merge.cjs`, so the host's block and
-a container's cannot drift.
+[Register it in each container](#register-it-in-each-container). All the
+installers run the same merge script, `src/hooks/install-merge.cjs`, so the
+host's block and a container's cannot drift.
 
 ### Why a hook and not an instruction
 
@@ -200,7 +211,7 @@ prompt, and the manual fallback when the injected context is an unavailability m
 
 - **Once per session half.** The marker is claimed with `open(…, 'wx')` before
   the fetch, so the check and the claim are one syscall and two prompts racing a
-  slow fetch cannot both inject. The hook never releases it itself — a failed
+  slow fetch cannot both inject. The run that injects never releases it — a failed
   injection that cleared its own marker would retry on every subsequent prompt,
   turning "Qdrant is down" into a 20 s stall per message. See
   [Marker lifecycle](#marker-lifecycle) for what does release it.
@@ -260,8 +271,8 @@ prompt, and the manual fallback when the injected context is an unavailability m
   container that was never registered, and a successful fetch that returned
   nothing. A registration that exists but cannot be used says so.
 - **The pipeline does not inject into itself.** `runHeadless()` stamps
-  `JARILO_PIPELINE=1` on every `claude -p` child, and all three hooks exit 0 the
-  moment they see it. Without that, every extraction prompt would arrive with the
+  `JARILO_PIPELINE=1` on every `claude -p` child, and every hook exits 0 the
+  moment it sees it. Without that, every extraction prompt would arrive with the
   memory context prepended and a consolidation run per LLM call, and SessionEnd
   would queue the extractor's own session.
 Diagnostics go to stderr, never stdout — stdout is the injection channel, so
@@ -281,20 +292,36 @@ injected context. A compaction ends a half, and so does the session itself: both
 destroy the context, and `/clear` and a resume reach the hooks the same way
 (`SessionEnd` fires with `reason` among `clear`, `resume`, `logout`,
 `prompt_input_exit`, `other`). A model switch does not end a half — it has its
-own events and leaves the context alone. Three things release the claim:
+own events and leaves the context alone. These release the claim:
 
 | Released by | When | Covers |
 |---|---|---|
+| the `SessionStart` hook entry (no matcher) | every start: `startup`, `resume`, `clear`, `compact` | a resumed session, whether or not the previous one ended cleanly |
 | `capture-session.sh` / `sandbox-capture.mjs` | `PreCompact` | the post-compaction half of a long session re-injects on its next prompt |
 | the same two hooks | `SessionEnd` | a later `--resume` or `-c`, which reuses the session id, re-injects on its first prompt |
-| `claimSession`'s TTL | a marker older than `JARILO_INJECT_TTL_MS` (default 6 h) | the session that was killed and never fired `SessionEnd` |
+| `claimSession`'s TTL | a marker older than `JARILO_INJECT_TTL_MS` (default 6 h) | a session that none of the above released |
 
-Both hooks release *after* the `JARILO_PIPELINE` guard — a pipeline child claimed
-nothing and must not free the marker of the session that spawned it — and *before*
+The release is one piece of code, `inject-context.mjs --release`, and it is the
+only hook that names these files. It reads the hook payload on stdin, needs no
+`--mode`, no store and no build, prints nothing on stdout and always exits 0. It
+removes the session's marker, `.context`, `.patterns`, `.fired` and `.reclaim`,
+and it does nothing under `JARILO_PIPELINE=1` — a pipeline child claimed nothing
+and must not free the marker of the session that spawned it — or when the payload
+names no valid session id, checked against a narrow character class because a
+filename is built out of it and then removed. The capture hooks run it *before*
 their transcript check, since a session with no transcript still had memory
-injected. The shell side validates the session id against the same character class
-the inject hook uses before composing the path, because this builds a filename out
-of hook input and then removes it.
+injected. In a container they find it under its installed name,
+`jarilo-inject.mjs`. `capture-session.sh` still needs `jq` to reach that point;
+without it the `SessionStart` entry is the cover.
+
+Measured with Claude Code 2.1.346, headless (`-p`): `SessionStart` fires before
+the first `UserPromptSubmit`, with `source=startup` on a new session and
+`source=resume` on `--resume`, and that prompt waits for the hook to finish
+(checked with a 4 s hook). `/compact` gives `PreCompact` (`trigger=manual`) and
+then `SessionStart` `source=compact` under the same session id. `/clear` gives
+`SessionEnd` (`reason=clear`) for the old id and then `SessionStart`
+`source=clear` under a new one. NOT measured: interactive sessions, automatic
+compaction, a resume after a killed session, and a real container.
 
 The TTL reclaim is a single `wx` retry, which preserves the atomicity the claim
 rests on: if two prompts both judge a marker stale, exactly one creates the file
@@ -309,11 +336,14 @@ compaction reclaimed its own marker and re-injected mid-session — a duplicate
 context block plus a second promote+prune. That happened, nine hours into the
 session that wrote this.
 
-`extract.js --sweep` prunes markers past the state-retention window, alongside
-state files and ingested transcripts. That is residue only; the TTL is what
-handles correctness. Both capture hooks also unlink `<marker>.context` with the
-marker — host-side sweep would get there eventually, but the extractor runs on
-the host and reads its own tmpdir, so nothing inside a container ever would.
+What dead sessions leave is removed in two places. `extract.js --sweep` prunes
+markers past the state-retention window, alongside state files and ingested
+transcripts. That runs on the host and reads its own tmpdir, so nothing inside a
+container ever would; therefore `--release`, after releasing its own session,
+also looks once through the temp directory and removes every
+`jarilo-injected-*` family whose marker has not been modified for 7 days, and
+every file without a marker that is itself older than 7 days. All of that is
+residue only; the TTL is what handles correctness.
 
 ### If the CLI changes the inline limit
 
@@ -333,13 +363,6 @@ Measured 2026-10-07 on CLI 2.1.292: payloads up to and including **exactly
 payload to a file of its own and the model receives a ~2,300-byte preview,
 regardless of how far past the limit the payload went. (The full size ladder
 lived in SPEC-v0.3.6.md, now in git history.)
-
-The capture hooks own the release because they are the only components already
-present at both events — but they are the *write* path reaching into the read
-path's state, and that is a borrowed arrangement rather than the right one. The
-CLI also exposes `SessionStart` with a `source` of `startup`, `resume`, `clear`,
-`compact` or `fork`, which is a strictly larger and more exact set, and would
-let the read path own its own lifecycle. See IMPROVEMENTS.md.
 
 
 ## Pattern tripwires
@@ -399,14 +422,52 @@ injection delivers.
   out of time is skipped on that prompt, noted on stderr and audited as
   `status=timeout`, and the other cues still run. A maximum snapshot of 12
   patterns with 12 cues each costs about 5 ms on a 4,000-character prompt.
-- **Tier 2, semantic, optional.** It runs only with `JARILO_PATTERN_SEMANTIC=1`,
-  only in `--mode local`, only when tier 1 missed, and only for prompts of at
-  least 80 characters. The prompt head is embedded and compared by cosine with
-  each pattern's exemplar vectors. It fires at `JARILO_PATTERN_THRESHOLD`
+- **Tier 2, semantic, optional.** It runs only when set to `1` or `audit` (see
+  [Audit mode](#audit-mode)), only in `--mode local`, only when tier 1 missed,
+  and only for prompts of at least 80 characters. The prompt head is embedded and
+  compared by cosine with each pattern's exemplar vectors. It fires at `JARILO_PATTERN_THRESHOLD`
   (default 0.80). Every score in [0.60, 0.95] is audited, so the threshold is
   tuned from data. Any embed failure skips tier 2 silently.
 
 No LLM call is ever made on the prompt path.
+
+### Audit mode
+
+Two months of real use produced zero fires, so the semantic tier can run without
+signalling. The audit runs first, and the decision — widen the cues, keep tier 2,
+or cut the feature — follows it.
+
+Tier 2 has three settings: `1` (live), `audit`, and anything else or absent
+(off). `JARILO_PATTERN_SEMANTIC` wins whenever it is set, also to an empty
+string; a value such as `0` is off and does not fall back to the file. Otherwise
+it is `patternSemantic` in `~/.jarilo/config.json`:
+
+```json
+{ "patternSemantic": "audit" }
+```
+
+Audit mode has the same conditions, embed, time bound and scoring as live. It
+never emits a signal, never writes `.fired` and never changes what is injected,
+and tier 1 is unaffected. The embed still costs up to 1.5 s on a qualifying
+prompt. Each tier-2 score line in `~/.jarilo/pipeline.log` ends in
+`mode=audit|live would_fire=0|1`, and audit mode logs a would-be fire even
+outside [0.60, 0.95]. `would_fire=1` counts run higher than the signals live mode
+would send: live signals one pattern per prompt and each pattern once per session
+half, while audit counts every pattern over the threshold on every prompt.
+
+```bash
+npm run patterns:report               # the last 30 days
+npm run patterns:report -- --days 7
+```
+
+The report reads only `pipeline.log` and prints pattern names and numbers:
+tier-1 fires, tier-2 score counts with minimum, median and maximum, live tier-2
+fires, and the fires recorded at session capture. Engagement is stored on
+episodes, not in the log, so it is not in the report.
+
+On a later prompt the two file reads stay two. A third, of `config.json`, happens
+only when the variable is unset, tier 1 missed, the prompt is 80 characters or
+more and an unfired pattern has exemplar vectors.
 
 ### Caps
 
@@ -424,8 +485,9 @@ No LLM call is ever made on the prompt path.
 
   On the injection prompt the signal is appended after the compact view, and
   nothing follows it. A configured `JARILO_COMPACT_BUDGET` reserves room for it.
-- **Kill switch:** `JARILO_PATTERN_NAG=0` turns the signal off. The snapshot is
-  still written, because the switch is for the signal and not the data.
+- **Kill switch:** `JARILO_PATTERN_NAG=0` turns the signal off, and the audit
+  with it, since detection does not run. The snapshot is still written, because
+  the switch is for the signal and not the data.
 
 ### Feedback, strictly observational
 
@@ -466,7 +528,7 @@ and are released with the marker.
 |---|---|---|
 | Snapshot | From dist, in process | Third part of the gateway's bundle |
 | Tier 1 | Yes | Yes, identical output from the same snapshot |
-| Tier 2 | When `JARILO_PATTERN_SEMANTIC=1` | **Never.** The container has no Ollama route; see [Known limits](#known-limits-and-what-was-decided-against) |
+| Tier 2 | When set to `1` or `audit` | **Never.** The container has no Ollama route; see [Known limits](#known-limits-and-what-was-decided-against) |
 | Audit lines | `~/.jarilo/pipeline.log` | None |
 | `memory_intuition` "this session half" | Yes, via `CLAUDE_CODE_SESSION_ID` | No; the 7-day view only |
 
@@ -528,6 +590,46 @@ stale build or an old gateway left detection off.
 - **Intuition**: Relative confidence thresholds adapt to collection size via baseline comparison
 - **Reflection**: Metacognition — detects contradictions (two-tier: structural signal + high similarity), stale clusters, orphans
 
+### Measuring retrieval, the thresholds and extraction
+
+```bash
+npm run eval -- [retrieval|pairs|extraction|all] [--set <dir>] [--save]
+```
+
+It scores the system against a labelled set, so that a change to a similarity
+threshold, to retrieval or to the extraction prompt has a number before and after.
+The default is every part whose input file exists, and the default set directory
+is `~/.jarilo/eval`. It needs a built `dist`, the stores and the embedding model.
+**The set is personal** — it is built from a real store — so it stays outside the
+repository. **The command never writes to the store**: no payload field, access
+count, "last shown" date or record of who was shown what changes. Query and
+memory text appear on stdout and in no log.
+
+| Input | One case | What is scored |
+|---|---|---|
+| `queries.jsonl` | `{"query": "…", "project": "<name>" or null, "expect": ["<memory id>"], "note": "optional"}` | where the expected ids rank in "relevant context" (at most 20): recall@5/@10/@20, mean reciprocal rank |
+| `pairs.jsonl` | `{"a": {"text": "…"} or {"id": "<memory id>"}, "b": …, "label": "same\|related\|contradicts\|unrelated"}` | what every threshold from 0.60 to 0.95 would catch, merge or link |
+| `extraction/*.json` | `{"transcript": "<.jsonl path>", "expect": ["…"], "forbid": ["…"], "project": "optional", "note": "optional"}` | the pipeline's extraction call(s) alone; a fact matches a labelled line at cosine 0.80 or more |
+
+The extraction part calls a model and says how many calls it will make first. It
+leaves out the active goals list and the later filters, and stores nothing.
+`--save` writes numbers and ids, no text, to `<set>/results/`, and later runs
+print how each headline number changed.
+
+**First measurement, 2026-12-12.** Its limits first: a model labelled the set and
+nobody reviewed it, and it is small — 120 pairs, 12 queries, 5 transcripts.
+
+| Measured | Result |
+|---|---|
+| Duplicate threshold, 0.87 in use | catches 11 of 11 `same` pairs and merges 5 of 109 others; at 0.86, 10 others; from 0.91 duplicates are missed |
+| Auto-link threshold, 0.70 in use | links 48 of 48 `related`/`same` pairs, and 18 of 63 `unrelated` ones |
+| Contradiction band, 0.65–0.85 | holds 3 of 9 labelled contradictions and 57 of 111 other pairs; 6 of the 9 contradictions score 0.85 or more |
+| Retrieval, 12 cases | recall@5 0.33, @10 0.52, @20 0.79 |
+| Extraction | 21 of 36 expected facts matched at 0.80; 55 facts extracted; 0 of 14 forbidden lines |
+
+The three thresholds stay as they are: this set gives no clear reason to move
+them. And similarity alone does not find contradictions.
+
 ## MCP tools
 
 | Tool | Description |
@@ -566,7 +668,33 @@ SessionEnd / PreCompact hook
 
 A queue entry is deleted only after a successful run; anything else leaves it for
 `--sweep`, which every invocation runs first. Manual run:
-`node dist/pipeline/extract.js --session <id>` or `--sweep`.
+`node dist/pipeline/extract.js --session <id>`, `--sweep` or `--requeue`.
+
+One entry is worked by one extractor. Before working on it the extractor claims
+it with `queue/<session>.claim`, which holds its pid and the time. A claim is
+live while that process runs on this machine and it is under 60 minutes old;
+another extractor that meets a live claim skips the entry and logs
+`status=skipped reason=claimed`, which is not a failure. A claim that is not live
+is taken over by exactly one process.
+
+A failed run writes `attempts` and `lastAttemptAt` into the entry, and a sweep
+retries it no sooner than 30 minutes later. After the fifth failed run the entry
+moves to `queue/failed/` and `status=abandoned attempts=5` is logged; nothing
+retries or deletes it, and `npm run doctor` warns while there is one.
+`--requeue` moves every set-aside entry back with its count cleared and sweeps.
+
+An entry that is rewritten while it runs — SessionEnd after PreCompact — is not
+deleted: the same extractor runs the new one, up to three runs in all, and then
+leaves it for a later sweep. An upload past the gateway's limit is queued as
+deferred, and the next sweep takes it without waiting 30 minutes. Nothing runs on
+a timer: what waits, waits until some extractor starts.
+
+Three things to know. An outage uses up attempts: with Qdrant or the model down,
+an entry is set aside after five sweeps at least 30 minutes apart, and
+`--requeue` brings it back. A run that kills its own process adds no attempt and
+is retried without limit. And an uploaded transcript is deleted after 30 days
+whether or not a set-aside entry still names it; requeued after that, the entry
+is dropped as `status=trivial` and nothing is stored.
 
 Every sweep also promotes and prunes, and takes a backup when the newest one is
 older than a day (see [Upgrades and backups](#upgrades-and-backups)).
@@ -697,10 +825,10 @@ own notes, say.
 | `JARILO_PRIVATE_PROJECTS` | *(unset)* | Comma-separated projects whose memory is shown only in their own sessions; falls back to `privateProjects` in `config.json`. See “Private projects” |
 | `JARILO_GOALS_ALL` | *(unset)* | `1` restores cross-project goals in the context window |
 | `JARILO_COMPACT_BUDGET` | `8000` | Bytes the compact RENDERING may use; the hook then adds ~400 for the framing line and the expanded path, and reserves that from the budget it passes. The measured inline limit is 10,000 (see “If the CLI changes the inline limit”); the margin exists because past the limit the model gets ~2.3 KB regardless of how far over it went. **Read by the host hook and by the gateway process — not inside a container**, where the gateway's value wins |
-| `JARILO_INJECT_TTL_MS` | `21600000` (6 h) | How old an injection marker may be before a new prompt reclaims it — the crashed-session case; the capture hooks release it at PreCompact and SessionEnd |
+| `JARILO_INJECT_TTL_MS` | `21600000` (6 h) | How old an injection marker may be before a new prompt reclaims it — the crashed-session case; it is released at SessionStart, PreCompact and SessionEnd |
 | `JARILO_GOALS_NAG` | *(unset)* | `0` disables the "Other Projects — Stalled Goals" section and its cross-project engagement prompts |
 | `JARILO_PATTERN_NAG` | *(unset)* | `0` disables pattern signals. The snapshot is still written |
-| `JARILO_PATTERN_SEMANTIC` | *(unset)* | `1` enables tier-2 semantic matching. Host (`--mode local`) only; ignored in containers |
+| `JARILO_PATTERN_SEMANTIC` | *(unset)* | `1` enables tier-2 semantic matching; `audit` scores and logs without signalling. When unset, `patternSemantic` in `config.json` says. Host (`--mode local`) only; ignored in containers. See [Audit mode](#audit-mode) |
 | `JARILO_PATTERN_THRESHOLD` | `0.80` | Tier-2 cosine threshold. Scores in [0.60, 0.95] are audited for calibration |
 | `JARILO_OPERATOR_NAME` | *(unset)* | Who the unavailability marker tells the model to warn. Falls back to `operatorName` in `$JARILO_HOME/config.json` (written by `npm run install:host -- <name>`), then to "the user". The container installer bakes it into the hook command |
 | `JARILO_REPO` | *(derived)* | The checkout path a failure remedy names. The host hook derives it from its own location; a container leaves it unset and the remedy names a placeholder |
@@ -752,8 +880,9 @@ and the gateway running — both covered in the next two subsections.
      --header "X-Jarilo-Project: <project>"
    ```
 
-3. **Install the hooks and the directive** (idempotent; re-running with a
-   different project name corrects it everywhere):
+3. **Install the hooks and the directive** (four hook entries, `SessionStart`
+   among them; idempotent, and re-running with a different project name corrects
+   it everywhere):
 
    ```bash
    src/hooks/install-sandbox-capture.sh <container>
@@ -830,6 +959,54 @@ directory has nothing to do with which sandbox is calling. The project comes fro
 the `X-Jarilo-Project` header set at registration, and an explicit `project`
 param on a tool call still overrides it.
 
+### HTTPS
+
+The gateway serves plain HTTP unless it is given a certificate. Set
+`JARILO_GATEWAY_TLS_CERT` to the path of a PEM certificate (with its chain) and
+`JARILO_GATEWAY_TLS_KEY` to the path of its private key, and it serves HTTPS on
+its port and no plain HTTP there; the start-up line then says `https://`. With
+neither set it behaves as before, and an empty value counts as not set.
+
+A wrong setting ends the start with one message on stderr and exit code 1, before
+the port is bound:
+
+- only one of the two set:
+  `<the missing variable> is not set, but <the other> is. Set both to serve HTTPS, or neither.`
+- a file that cannot be read or is not accepted:
+  `Cannot serve HTTPS: the file named by <variable> cannot be used (<code>).` —
+  `ENOENT` (no such file), `ERR_OSSL_PEM_NO_START_LINE` (not a certificate),
+  `ERR_OSSL_UNSUPPORTED` (not a key), `ERR_OSSL_X509_KEY_VALUES_MISMATCH` (the
+  key does not fit the certificate).
+
+Neither the path nor any content is printed. A key protected by a passphrase is
+not supported.
+
+The bind address falls in one of three classes: **loopback** (`localhost`,
+`127.0.0.0/8`, `::1`), **bridge** (an address of a local interface whose name
+starts with `docker` or `br-`), and **network** — everything else, `0.0.0.0` and
+`::` included, as is any other host name, whatever it resolves to. On a network
+address without TLS the gateway starts, and warns once on stderr and in the log:
+
+> gateway listening on &lt;host&gt; without TLS: the token and every memory cross
+> the network in clear. Set JARILO_GATEWAY_TLS_CERT and JARILO_GATEWAY_TLS_KEY,
+> or put a TLS proxy in front.
+
+**What a client needs.** Register the MCP server with an `https://…/mcp` URL,
+using a host name or IP address that the certificate names in its subject
+alternative names. A certificate from a publicly trusted CA needs nothing more.
+For a self-signed or private-CA certificate, set `NODE_EXTRA_CA_CERTS` to it in
+the environment the hooks run in. Tested: the inject hook in gateway mode gets
+its context with it, and reports `gateway unreachable` without it. NOT tested:
+the capture hook (which also uses Node's `fetch`) and Claude Code's own MCP
+connection — check both on your setup. The installers do not set the variable.
+
+The URLs and probes in this section are written with `http://`; against an HTTPS
+gateway, write `https://`. There is no certificate reload (restart the gateway),
+no check of expiry or names at start, no client certificates and no redirect from
+HTTP. A client that does not trust the certificate sees only
+`gateway unreachable`, and neither that remedy nor the doctor mentions
+certificates.
+
 ### Register it in each container
 
 Once per container; it persists in the container filesystem across `docker start`.
@@ -870,11 +1047,12 @@ src/hooks/install-sandbox-capture.sh <container> [project] [operator-name]
 
 The installer copies both hooks into the container — `sandbox-capture.mjs` as
 the write path and `inject-context.mjs` as the read path — merges SessionEnd +
-PreCompact + UserPromptSubmit entries into its `~/.claude/settings.json`, and
-writes the canonical directive block into its `~/.claude/CLAUDE.md` between
-`<!-- jarilo:begin -->` / `<!-- jarilo:end -->` markers.
+PreCompact + UserPromptSubmit + SessionStart entries into its
+`~/.claude/settings.json`, and writes the canonical directive block into its
+`~/.claude/CLAUDE.md` between `<!-- jarilo:begin -->` / `<!-- jarilo:end -->`
+markers.
 
-All three merges rather than overwrite, are idempotent (re-running changes
+All of these merge rather than overwrite, are idempotent (re-running changes
 nothing), and correct themselves: re-running with a different project rewrites
 the baked-in `JARILO_PROJECT` in every hook command instead of stacking
 duplicates. Anything it does not recognise it leaves alone — a settings file that
@@ -901,7 +1079,9 @@ Watch it work in `~/.jarilo/pipeline.log`:
 Uploads land in `~/.jarilo/ingest/<session>.jsonl`, overwritten on each post — a
 PreCompact posts a prefix, SessionEnd posts the whole file, and the extractor's
 own state file keeps re-runs incremental. If the gateway cannot spawn the
-extractor, the queue entry survives and the next `--sweep` retries it.
+extractor, the queue entry survives and the next `--sweep` retries it. A body over
+the limit (1 MB on `/mcp`, 25 MB on `/ingest`) is answered 413, whether or not
+the request announced its length.
 
 ### Gateway environment
 
@@ -910,6 +1090,8 @@ extractor, the queue entry survives and the next `--sweep` retries it.
 | `JARILO_GATEWAY_TOKEN` | *(none — required)* | Bearer token; the gateway refuses to start without it |
 | `JARILO_GATEWAY_HOST` | `172.17.0.1` | Bind address (the docker bridge) |
 | `JARILO_GATEWAY_PORT` | `8801` | Bind port |
+| `JARILO_GATEWAY_TLS_CERT` | *(unset)* | Path of the PEM certificate (with its chain). Set together with the key to serve [HTTPS](#https) |
+| `JARILO_GATEWAY_TLS_KEY` | *(unset)* | Path of the certificate's private key, without a passphrase |
 | `JARILO_GATEWAY` | `1` via `npm run gateway` | Disables CWD-based project tagging |
 | `JARILO_INGEST_LIMIT` | `60` | Uploads by one caller that may start an extraction within ten minutes. Past it an upload is still stored, and waits for the next sweep; past ten times it, the gateway answers 429. `0` switches the limit off |
 | `JARILO_HOME` | `~/.jarilo` | Where `/ingest` writes transcripts and queue entries |
@@ -942,7 +1124,8 @@ lets nobody in. A user id is letters, digits and `. _ @ -`; it may not begin wit
 may not be the operator's own owner id.
 
 An id is all that ties a memory to a person, and removing a user leaves their memories — and
-whatever they published — in the store. So `add` asks the store first and refuses an id that
+whatever they published — in the store ([removing them whole](#for-the-operator) is a
+separate step). So `add` asks the store first and refuses an id that
 already owns memories or still has publications: the new person would be handed all of them.
 Add `--inherit` if that is what you mean. It also refuses when the store cannot be asked;
 `--inherit` skips the question. The id comes first, then the options.
@@ -966,19 +1149,21 @@ claude mcp add --transport http --scope user jarilo <gateway-url>/mcp \
 npm run install:client -- <your-name>     # the name is optional
 ```
 
-`install:client` registers the hook that uploads a finished session and the one that injects
-memory at the first prompt, and writes the directive block. It never sees the token: both
-hooks read it from that registration each time they run. A session's project is the name of
-the directory it runs in. It refuses on a machine that has the host integration, where it
-would capture every session twice.
+`install:client` registers the hook that uploads a finished session, the one that injects
+memory at the first prompt and the one that releases it at session start, and writes the
+directive block. It never sees the token: both hooks read it from that registration each time
+they run. A session's project is the name of the directory it runs in. It refuses on a machine
+that has the host integration, where it would capture every session twice. For an HTTPS gateway
+with a private certificate, see [HTTPS](#https).
 
 ### What each person sees
 
 - **Their own memory**, as in single-user use: facts, episodes, goals, patterns. Every request,
   every uploaded transcript and every extraction runs as its caller, and the store filters by
   owner inside the query.
-- **The team space**, wherever memory is *shown* — the injected context and `memory_search` —
-  with each record marked `(team: name)` and one line saying what the mark means.
+- **The team space**, wherever memory is *shown* — the injected context, `memory_search` and
+  `memory_timeline` — with each record marked `(team: name)` and one line saying what the mark
+  means. In the timeline a record with no date reference is dated by when it was published.
 
 From the moment a user is on record the gateway runs in strict mode: an operation outside
 somebody's scope is an error rather than a fall-back to the operator, and a record with no
@@ -1011,8 +1196,13 @@ promoted or pruned: a record stays until it is withdrawn.
 
 A published copy follows its source in two cases. If the pipeline later finds that the source
 was saved after an outside read and marks it `(external)`, the copy takes the mark. If the
-session that wrote the source is purged, the copy is withdrawn with it. Links (`memory_link`)
-join only a caller's own memories: a link onto a team record or somebody else's is refused.
+session that wrote the source is purged, the copy is withdrawn with it. A copy also records the
+session of its source (`publishedSession`, never shown to a reader), so a purge of that session
+still finds it after decay has pruned the source. Copies published before this was recorded do
+not have it, publishing the same memory again does not add it, and a `memory_save` shared in
+the very session that made it may record an id the purge of that session does not match. Links
+(`memory_link`) join only a caller's own memories: a link onto a team record or somebody else's
+is refused.
 
 ### For the operator
 
@@ -1022,21 +1212,37 @@ npm run team -- shown <id>      # who has been shown one record, and when
 npm run team -- withdraw <id>   # take one down
 
 npm run purge -- --owner ann --session <id>     # purge works per person here
+npm run purge -- --owner ann --all              # count everything ann has
+npm run purge -- --owner ann --all --delete     # remove ann whole
 ```
 
 Every showing of a team record is appended to `~/.jarilo/shown.log` — who, when, where
 (injection or search) and the ids, never content — so that when a record is withdrawn you can
-tell who had already been told it.
+tell who had already been told it. Past 5 MB the file is renamed to `shown.log.1`, replacing
+the older one, and `shown <id>` reads both.
+
+`--all` covers facts, episodes, goals and patterns, superseded ones included, with their links
+and cached copies, the records that person published, and their sessions still waiting in the
+queue with the uploaded transcripts of those. Nothing superseded is restored. It refuses,
+changing nothing, for the operator's own owner, for `@team`, and for an id that still has a
+token (`npm run user -- revoke <id>` first), and it cannot be combined with `--session` or
+`--external-only`.
+
+What `--all` leaves: the uploaded transcripts of sessions already processed (pruned after 30
+days) and the state files; entries set aside in `queue/failed/`, which a later `--requeue` would
+store under the removed id again, so delete those by hand; anything an extractor already running
+for that person still stores; existing backups and exports; and ids in `shown.log`,
+`pipeline.log` and `jarilo.log`.
 
 ### What to know before relying on it
 
 - Transcripts are extracted **on the gateway host**, under its own Claude login. Whoever
   operates that host can read an uploaded transcript until it is pruned. The extraction call
   itself gets no tools, starts no MCP server and does not inherit the gateway's token.
-- The gateway speaks **plain HTTP**. Its default address is the docker bridge of one machine.
-  For people on other machines, put it behind a reverse proxy that terminates TLS, or on a
-  private network (a VPN, a tailnet): a bearer token sent in clear is a token for anyone on
-  the path.
+- Without a certificate the gateway serves **plain HTTP**. Its default address is the docker
+  bridge of one machine. For people on other machines, give it a certificate ([HTTPS](#https)),
+  put it behind a reverse proxy that terminates TLS, or keep it on a private network (a VPN, a
+  tailnet): a bearer token sent in clear is a token for anyone on the path.
 - Each upload starts an extraction on the host, so they are limited per person: 60 in ten
   minutes, `JARILO_INGEST_LIMIT`. Past the limit an upload is still stored and queued — nothing
   a session said is dropped — but it waits for the next sweep instead of starting an extraction
@@ -1044,8 +1250,8 @@ tell who had already been told it.
   down, not stopped. Only past ten times the limit, counted in uploads, is one refused. All
   the containers of one operator count as one person.
 - Uploaded transcripts, queue entries and the log are created readable by the gateway's account
-  only. A directory that already existed keeps its mode: on a host that ran the gateway before,
-  `chmod 700 ~/.jarilo/ingest ~/.jarilo/queue` once.
+  only. A `queue`, `ingest` or `state` directory that already exists with a wider mode is
+  tightened to 0700.
 - Signing in through a company identity provider is not built. `authenticate()` in
   `src/identity.ts` is the one place it would go.
 - Memory tools called from a teammate's machine are filed under project `unknown` unless the
@@ -1085,21 +1291,47 @@ covers, in a session of any OTHER project and in one with no project:
   takes a `project` parameter, which chooses what the context is built around and not what may
   be shown. There is no parameter that asks for a private project's memory from outside it.
 - **Saving**: `memory_save` does not quote a private project's record in its near-duplicate
-  notice, and its `supersedes` does not retire one.
-- **Publishing**: `memory_share` refuses a private project's record.
+  notice.
+- **Publishing**: `memory_share` refuses a private project's record that has not been released.
 
 A record is private by its project tag, also when it carries another project's tag too. Code
 writes that tag — on every fact the pipeline stores, on every save made in a private project's
 session whatever else it is filed under, and through an update — and an episode records the
 project of its session. A model is never asked.
 
-Merging is narrower than showing. When a restated goal is folded into an existing one, when
-`memory_goal` is given an id, in the goals extraction is offered and may move, and in the
-neighbours arbitration shows a model, a session merges only into what it may be shown, and a
-private project's session only into that project's own records. So a goal restated in another
-project becomes a new goal there, and a private project's session cannot record progress on a
-public goal. A fact stated in a public project is stored even if a private record already says
-the same.
+### Who may change a record
+
+Changing is narrower than showing, and one rule covers every way of doing it: updating,
+replacing or retiring through `supersedes`, merging into, folding a restated goal into,
+recording progress on, and linking.
+
+- A session in no private project changes only records of no private project. A **released**
+  record is shown there and is read-only: it cannot be replaced, linked or merged into. It can
+  still be published, which leaves a pointer to the team copy on it.
+- A private project's session changes only that project's own records that it may be shown.
+
+So a goal restated in another project becomes a new goal there, and a private project's session
+cannot record progress on a public goal. In the tools, every write that names an id asks the
+rule. Ids that `supersedes` leaves out are never named and are reported as one count, the same
+whatever the reason; `memory_link` and `memory_goal` answer `No memory with that id in this
+project.` If the store cannot be asked, the call fails. The searches that pick a record to merge
+into — the goal fold, arbitration's neighbours, the replacement of an external record — carry the
+rule inside the query, and the goals extraction is offered and may move are filtered by it. The
+near-duplicate notice offers `supersedes` only for a record the session may change.
+
+Goals have one door. They are created and changed by `memory_goal` and by the pipeline's goal
+updates; `memory_save` and `memory_consolidate` refuse a call that names a goal in
+`supersedes`, and `memory_goal` changes only goals that are still believed.
+
+Dropping a new fact because something stored already says it changes nothing stored, so it
+follows what may be *shown*: a fact stated in a public project is stored even if a private
+record already says the same. A session's own memory that reads like an external record
+replaces it only when the session may change that record; otherwise it is stored beside it,
+marked external.
+
+A session other than a private project's own cannot write that project's tag through
+`memory_save`, `memory_consolidate`, `memory_goal`, arbitration or the pipeline's tagging.
+`memory_pattern` is the exception: its `project` argument becomes a tag unchecked.
 
 Two things cross on purpose:
 
@@ -1121,8 +1353,9 @@ Only that command releases a record: the tag it sets is stripped from every save
 and update, so a model cannot let anything out. An update to a released record is private
 again until it is released again.
 
-Worth knowing: promotion, pruning, purge and backup see everything; arbitration and duplicate
-detection compare a session's facts with what that session may be shown. A directory is matched
+Worth knowing: promotion, pruning, purge, backup and export see everything; arbitration
+compares a session's facts with what that session may change, and duplicate detection with
+what it may be shown. A directory is matched
 by name against every directory in the path, so a private project called like a common parent
 (say `projects`, with checkouts under `~/projects/…`) would take in every session beneath it:
 declare a name that is one project's directory, not a parent's. Pattern tripwires are not
@@ -1156,13 +1389,52 @@ reasoning about what it might need.
   they can be where the login itself lives (an API-key helper, a cloud provider's environment).
   So keeping the pipeline's own sessions out of the pipeline rests on each hook checking
   `JARILO_PIPELINE`, and a test asserts that every hook does. A hook-free settings file for the
-  child was considered and not used for that reason.
+  child was considered and not used for that reason. Whether account-level connectors are also
+  off under `--strict-mcp-config` is unverified.
 - *Tier-2 pattern matching is host-only.* A container has no route to the embedding model, and
   giving it one is a new authenticated surface on the gateway. It is not built: whether tier 2
   earns its keep on the host is decided first (see [Pattern tripwires](#pattern-tripwires)).
 - *Sign-in through a company identity provider is not built.* Tokens are issued by
   `npm run user` and never expire. `authenticate()` in `src/identity.ts` is the one place that
   would verify signed tokens instead (issuer, key set, which claim is the owner id).
+- *Contradictions are not found by similarity.* Most of the labelled contradictions score above
+  the band reflection searches, and the band itself is mostly other pairs. See the
+  [first measurement](#measuring-retrieval-the-thresholds-and-extraction).
+
+### Left as they are
+
+Reviewed, and recorded here in place of a row in IMPROVEMENTS.md.
+
+- *Only marked memories are flattened to one line.* Your own memory containing a newline renders
+  as stored, which matters only if your own extraction was fed hostile text; the origin marks and
+  the split arbitration call are the defence there.
+- *A session fact that reads like an external memory replaces it and stays external*, because
+  code cannot tell your correction from the assistant's restatement. That would need extraction
+  to say which speaker each fact came from.
+- *A `memory_save` made after an outside read is trusted until its own session is captured.*
+  Another session's arbitration can merge it into a trusted memory in that window, and the later
+  demotion then finds only the superseded record.
+- *The upload limit bounds extractor processes and disk, not model spend*, and it is per owner:
+  every container of one operator counts as one.
+- *A backup the store refuses for a moment is not retried at once*; the next sweep takes it.
+- *Nothing runs on a timer.* A queued session that is waiting — deferred, or between retries — is
+  taken when some extractor next starts.
+- *`npm run user -- add` asks the collection its own shell is configured for.* With a different
+  `QDRANT_COLLECTION` than the gateway's, it answers that the id owns nothing.
+- *A published record cannot be corrected*, only withdrawn and published again.
+- *The 8K memory cap is per owner*, so a shared store holds up to people × 8K, with no limit
+  above that.
+- *Queue, ingest and state files are keyed by session id alone*, one namespace for all owners.
+  The ids cannot be guessed.
+- *The marker file names are still composed outside the inject hook* by `intuition.ts`, which
+  reads `.fired`, and by the extractor's pruning, which matches the prefix.
+- *`memory_intuition`'s "this session half" can be stale after `/clear`*: the stdio server's
+  session id is fixed when it starts.
+- *"fired N×" counts recorded fires*: a session the extractor judges too trivial for an episode
+  keeps no outcomes.
+- *`.fired` is read and rewritten without a lock*, so two prompts submitted at once could both
+  signal.
+- *Containers receive the exemplar vectors* they cannot use without tier 2.
 
 ### Decided against
 
@@ -1190,6 +1462,7 @@ src/
     server-core.ts       — Tool registration shared by both entry points (buildServer())
     server.ts            — stdio entry (what Claude Code spawns)
     http-server.ts       — HTTP entry: authenticated sandbox gateway (/mcp + /ingest)
+    gateway-listen.ts    — TLS settings and what a bind address exposes
     gateway-ingest.ts    — Transcript upload: sanitizers + queue entry writing
   memory/
     db.ts                — The one door to the vector store: owner filter, owner stamp, dropped-socket retry
@@ -1215,6 +1488,9 @@ src/
     users.ts             — `npm run user`: issue, rotate and revoke per-user tokens
     team.ts              — `npm run team`: the team space, for the operator
     scope.ts             — `npm run scope`: private projects; release one record, or take that back
+    export.ts            — `npm run export` / `import`: the store as JSON lines
+    eval.ts              — `npm run eval`: retrieval, thresholds and extraction against a labelled set
+    patterns-report.ts   — `npm run patterns:report`: what the tripwires did, from pipeline.log
   cache/redis.ts         — Redis cache + associative link graph
   logger.ts              — File-based logger with source tags (~/.jarilo/jarilo.log)
   is-main.ts             — Was this module run as a script, or imported?
@@ -1225,7 +1501,8 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1303 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1612 tests with its parts)
+    parts/               — Tests in files of their own, loaded and run by pipeline.test.ts
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
@@ -1233,12 +1510,12 @@ src/
   hooks/
     capture-session.sh   — SessionEnd + PreCompact capture hook (host sessions)
     sandbox-capture.mjs  — The same, inside a container: POSTs to the gateway
-    inject-context.mjs   — UserPromptSubmit: compact view inline, full context to a named file, pattern signals
+    inject-context.mjs   — UserPromptSubmit: compact view inline, full context to a named file, pattern signals; `--release` removes a session's files
     jarilo-directive.md  — Canonical behavioral block for both CLAUDE.md files
     install-sandbox-capture.sh — One-time per-container install of all of it
     install-host.sh      — The same for the host: hook entries, directive, operator name
     install-client.sh    — The same for a machine that uses somebody else's gateway (npm run install:client)
-    install-merge.cjs    — The settings/CLAUDE.md merge both installers run
+    install-merge.cjs    — The settings/CLAUDE.md merge all three installers run
 ```
 
 ## Scaling
@@ -1269,7 +1546,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1303 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1612 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)
@@ -1287,6 +1564,16 @@ small-model calls and takes a few minutes.
 
 `test:pipeline` and `test:scaling` use their own collections. **`test:stress` writes 5,600 debris
 vectors** — it validated the scaling architecture once and rarely needs re-running.
+
+The pipeline suite is `src/tests/pipeline.test.ts` and the files in `src/tests/parts/`, which it
+loads in file-name order; a part takes the suite's helpers as its argument.
+
+| Variable | Effect |
+|---|---|
+| `JARILO_TEST_ONLY=a,b` | Runs those parts (by file name, without `.test.ts`) and none of the built-in tests |
+| `JARILO_TEST_SUFFIX=x` | Gives the pipeline and scaling suites their own collection and Redis prefix (letters and digits, at most 24), so two runs do not collide |
+
+The TLS part makes its certificates with `openssl` 1.1.1 or later.
 
 ## Logging
 
@@ -1358,10 +1645,13 @@ trusted with. Every memory the pipeline writes carries its session id, and so
 does every `memory_save` the pipeline attributed, so one filter finds all of it.
 Without `--delete` the command only lists. Deleting brings back whatever the
 deleted memories had replaced, as long as nothing later has replaced them in
-turn. Goals and patterns are listed and never deleted: they have their own
-tools. A memory the session invalidated without replacing is not restored —
-nothing records which session did that. The purge is logged in
-`~/.jarilo/pipeline.log` as counts, never as content.
+turn, and removes the deleted records' cached copies and links. Team copies
+published from the session are withdrawn too, and listed by id, before and
+after. Goals and patterns are listed and never deleted: they have their own
+tools. (To remove a person whole from a shared store, see
+[For the operator](#for-the-operator).) A memory the session invalidated without
+replacing is not restored — nothing records which session did that. The purge is
+logged in `~/.jarilo/pipeline.log` as counts, never as content.
 
 ### Is it healthy?
 
@@ -1370,14 +1660,17 @@ npm run doctor            # a checklist; exits 1 if anything FAILs
 npm run doctor -- --json  # the same findings as JSON
 ```
 
-One line per check, and every line that is not `ok` names the command that fixes
-it: the vector store and its payload indexes, Redis and the embedding scheme, the
-embedding model (loaded, and how long one embedding takes), whether `dist` is
-older than the source, the `claude` CLI, the three hooks and whether they point at
-this checkout, the directive block in `CLAUDE.md`, the MCP registration, record
-ownership, the capture pipeline's last day (stored, failed, waiting in the queue,
-the last injection), and the newest backup's age and whether it passed its
-restore drill. It only reads — it repairs nothing.
+One line per check, thirteen of them, and every line that is not `ok` names what
+fixes it: the vector store and its payload indexes, the running Qdrant version
+(1.17.0 is warned about), Redis and the embedding scheme, the embedding model
+(loaded, and how long one embedding takes), whether `dist` is older than the
+source, the `claude` CLI, the four hooks and whether they point at this checkout
+(a missing `SessionStart` entry alone is a warning), the directive block in
+`CLAUDE.md`, the MCP registration, record ownership, whether the private-project
+declaration can be read, the capture pipeline's last day (stored, failed, waiting
+in the queue, set aside in `queue/failed/`, the last injection), and the newest
+backup's age and whether it passed its restore drill. It only reads — it repairs
+nothing.
 
 ```
 ok    embedding model: nomic-embed-text is loaded; one embedding took 35 ms
@@ -1444,3 +1737,40 @@ Redis keys from the `.jsonl`.
 | `JARILO_BACKUP` | *(on)* | `0` turns automatic backups off |
 | `JARILO_BACKUP_INTERVAL_MS` | `86400000` (1 day) | How old the newest backup may be before the sweep takes another |
 | `JARILO_BACKUP_KEEP` | `14` | How many complete backups are kept |
+
+### Export and import
+
+A backup is exact and tied to the versions of both engines. An export is the
+portable copy: readable, diffable, and loadable into a different store.
+
+```bash
+npm run export -- [--out <dir>] [--owner <id>]        # default: ~/.jarilo/exports/<UTC stamp>/
+npm run import -- <dir> [--skip-existing] [--dry-run] # into QDRANT_COLLECTION and REDIS_PREFIX
+```
+
+A relative `<dir>` or `--out` resolves against the checkout, because `npm run`
+runs there. The directory holds `memories.jsonl` (one record per line,
+`{id, owner, payload}`), `links.jsonl` (one link per line) and `manifest.json`
+(format, package version, time, embedding model and scheme, counts), written
+last; the directory is 0700 and the files 0600. Export refuses a directory that
+already exists, or whose `.partial` sibling does.
+
+**It is the whole personal memory in plain text**: every owner and the team
+space, private projects, superseded and invalidated records. Left out: vectors
+(an import computes them again), the record cache, and everything in
+`~/.jarilo` — users, config, logs, queue and state. In a store several people
+share, records with no owner are not exported, and the command says how many
+there are. With `--owner`, only links between that owner's records are included.
+Writes made while an export runs may or may not be in it.
+
+Import writes each record under its own owner, with its id, payload and dates
+unchanged: no deduplication, no tag stripping, no tier cap, no pruning. **It
+never overwrites** a record or a link: if any id already exists, under any owner,
+it changes nothing unless `--skip-existing` is given. A link whose end is not in
+the store is skipped and counted. `--dry-run` prints what would be written. It
+refuses, before writing anything, a directory with no manifest, an unknown format
+number, a missing data file, a line that does not parse or is not a valid entry,
+one id on two lines, and an unknown flag. An import that stops part way is
+finished by running it again with `--skip-existing`. There is no merge, no moving
+records to another owner, and no check of line counts against the manifest, and
+another embedding model works only if it returns 768 dimensions.
