@@ -82,13 +82,13 @@ function registeredProject(headers) {
 }
 
 /**
- * The registration's URL without its `cwd` parameter. Registered as
- * `?cwd=${PWD}` it holds that text, which only Claude Code expands; this hook
- * says its directory in a header.
+ * The registration's URL without its `cwd` parameter and the `end` marker that
+ * closes it. Registered as `?cwd=${PWD}&end` it holds that text, which only
+ * Claude Code expands; this hook says its directory in a header.
  */
 function withoutCwd(url) {
   const [base, ...rest] = url.split('?');
-  const query = rest.join('?').split('&').filter((part) => part && !part.startsWith('cwd=')).join('&');
+  const query = rest.join('?').split('&').filter((part) => part && part !== 'end' && !part.startsWith('cwd=')).join('&');
   return query ? `${base}?${query}` : base;
 }
 
@@ -99,6 +99,29 @@ function withoutCwd(url) {
 function cwdHeader(cwd) {
   if (!cwd || /\p{Cc}/u.test(cwd) || cwd.includes('${')) return '';
   return Buffer.from(cwd, 'utf8').toString('latin1');
+}
+
+/**
+ * The version of this hook, for the gateway to compare with its own: the stamp
+ * the container installer writes beside it, else the package.json of the
+ * checkout it runs from, two directories up. '' when there is neither, and then
+ * nothing is sent. Read only when a request is about to be made.
+ */
+function hookVersion() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  let version = '';
+  try {
+    version = readFileSync(join(here, '.jarilo-version'), 'utf8').trim();
+  } catch {
+    try {
+      // Named: inside a container, two directories up is somebody's home.
+      const pkg = JSON.parse(readFileSync(join(here, '..', '..', 'package.json'), 'utf8'));
+      if (pkg?.name === 'jarilo') version = String(pkg.version ?? '').trim();
+    } catch {
+      // Neither.
+    }
+  }
+  return /^[A-Za-z0-9.+-]{1,32}$/.test(version) ? version : '';
 }
 
 /**
@@ -168,11 +191,11 @@ async function main() {
   // The inject hook's order: the registration's X-Jarilo-Project, which the tool
   // calls are filed under, then JARILO_PROJECT (the container installer bakes it
   // into the hook command). With neither, no name is made up here: the gateway
-  // derives one from the directory, as it does for tool calls.
+  // derives one from the directory, as it does for tool calls, and files an
+  // upload that gives no usable directory either under `unknown`. So it is
+  // always sent: there is no second chance to send it.
   const project = gateway.project || process.env.JARILO_PROJECT || '';
   const cwd = gateway.project ? '' : cwdHeader(typeof input?.cwd === 'string' ? input.cwd : '');
-  if (!project && !cwd) return;
-
   let body;
   try {
     body = readFileSync(transcriptPath);
@@ -182,6 +205,7 @@ async function main() {
   if (!body.length) return;
 
   const url = `${gateway.ingestUrl}?session=${encodeURIComponent(sessionId)}`;
+  const version = hookVersion();
   try {
     const res = await fetch(url, {
       method: 'POST',
@@ -189,6 +213,7 @@ async function main() {
         Authorization: gateway.authorization,
         ...(project ? { 'X-Jarilo-Project': project } : {}),
         ...(cwd ? { 'X-Jarilo-Cwd': cwd } : {}),
+        ...(version ? { 'X-Jarilo-Hook-Version': version } : {}),
         'Content-Type': 'application/x-ndjson',
       },
       body,

@@ -48,7 +48,7 @@ import { declaredProjectName, declaredProjectTags, isProjectName, privateProject
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { GOAL_TAGS, TEAM_LEGEND, oneLine, originMark, quoteOf, shownContent, shownTags, stateMark } from '../types/memory.js';
 import { createLogger } from '../logger.js';
-import { sanitizeProject } from './gateway-ingest.js';
+import { projectNameFromBase, sanitizeProject } from './gateway-ingest.js';
 import { basename } from 'node:path';
 
 const log = createLogger('mcp');
@@ -107,14 +107,24 @@ export function projectNameFromPath(cwd: string): string {
 /**
  * The project of a gateway caller's session that runs in `cwd`: what
  * projectNameFromPath() answers for a directory on the host, held to what a
- * header value may be. A name that could not be one is no project.
+ * header value may be. From a name that could not be one, one is made
+ * (projectNameFromBase), and `unknown` when nothing of it can be kept. A private
+ * project is looked for in the path as it came, and that is the only way a
+ * directory becomes one: a MADE name that matches a private project's is
+ * `unknown`, or `Example Private` would be shown what `example-private` holds.
  *
  * `cwd` has passed sanitizeCwd(). The caller may run another system than the
  * gateway, so a Windows path is given the separators this one splits on.
  */
-export function projectFromCwd(cwd: string): string | undefined {
+export function projectFromCwd(cwd: string): string {
   const path = /^[A-Za-z]:/.test(cwd) ? cwd.replaceAll('\\', '/') : cwd;
-  return sanitizeProject(projectNameFromPath(path)) ?? undefined;
+  const base = projectNameFromPath(path);
+  // A name that stands as it is; this gives a private one its declared spelling.
+  const asItStands = sanitizeProject(base);
+  if (asItStands !== null) return asItStands;
+  const made = projectNameFromBase(base);
+  const lower = made.toLowerCase();
+  return privateProjects().some((name) => name.toLowerCase() === lower) ? 'unknown' : made;
 }
 
 function detectProject(defaultProject?: string): string {

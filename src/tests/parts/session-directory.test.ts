@@ -70,21 +70,21 @@ export default async function (kit: TestKit): Promise<void> {
     && headerText('/home/café/example-open') === '/home/café/example-open',
   'a header is read as UTF-8 where it is that, and as it stands where each byte was one character');
   const taken: Array<[string, string]> = [
-    ['/mcp?cwd=/home/someone/example-open', '/home/someone/example-open'],
-    ['/mcp?cwd=%2Fhome%2Fsomeone%2Ftwo%20words', '/home/someone/two words'],
-    ['/mcp?cwd=/home/%C4%8D%C3%A9/example-open', '/home/čé/example-open'],
+    ['/mcp?cwd=/home/someone/example-open&end', '/home/someone/example-open'],
+    ['/mcp?cwd=%2Fhome%2Fsomeone%2Ftwo%20words&end', '/home/someone/two words'],
+    ['/mcp?cwd=/home/%C4%8D%C3%A9/example-open&end', '/home/čé/example-open'],
     // Claude Code leaves `+` and `&` as they are.
-    ['/mcp?cwd=/home/a+b/R&D/x=1', '/home/a+b/R&D/x=1'],
-    ['/ingest?session=abc&cwd=/home/R&D/app&project=example-header', '/home/R&D/app'],
-    ['/ingest?cwd=C%3A%5Ccode%5Cexample-open&session=abc', 'C:\\code\\example-open'],
+    ['/mcp?cwd=/home/a+b/R&D/x=1&end', '/home/a+b/R&D/x=1'],
+    ['/ingest?session=abc&cwd=/home/R&D/app&project=example-header&end', '/home/R&D/app'],
+    ['/ingest?cwd=C%3A%5Ccode%5Cexample-open&session=abc&end', 'C:\\code\\example-open'],
   ];
   kit.assert(taken.every(([target, path]) => cwdFromTarget(target) === path),
     `the URL's cwd parameter is decoded, a plus and an ampersand staying part of the path (${
       JSON.stringify(taken.map(([target]) => cwdFromTarget(target)))})`);
   const notTaken = [
-    undefined, '/mcp', '/mcp?cwd=', '/mcp?mycwd=/home/x', '/mcp?cwd=${PWD}', '/mcp?cwd=$%7BPWD%7D',
-    '/mcp?cwd=code/example-open', '/mcp?cwd=/home/100%/example-open', '/mcp?cwd=/home/%FF/example-open',
-    '/mcp?cwd=/home/a%0Ab/example-open', `/mcp?cwd=/${'a'.repeat(1024)}`,
+    undefined, '/mcp', '/mcp?cwd=&end', '/mcp?mycwd=/home/x&end', '/mcp?cwd=${PWD}&end', '/mcp?cwd=$%7BPWD%7D&end',
+    '/mcp?cwd=code/example-open&end', '/mcp?cwd=/home/100%/example-open&end', '/mcp?cwd=/home/%FF/example-open&end',
+    '/mcp?cwd=/home/a%0Ab/example-open&end', `/mcp?cwd=/${'a'.repeat(1024)}&end`,
   ];
   kit.assert(notTaken.every((target) => cwdFromTarget(target) === null),
     `and ignored when it is absent, does not decode, or decodes to what the header check refuses (${
@@ -95,8 +95,8 @@ export default async function (kit: TestKit): Promise<void> {
   ].map((path) => projectFromCwd(path));
   kit.assert(derived.every((name) => name === 'example-open'),
     `the project is the directory's name, for a Windows path and a session worktree too (${derived})`);
-  kit.assert(projectFromCwd('/home/someone/Example Open') === undefined && projectFromCwd('/') === undefined,
-    'a directory whose name could not be a header value names no project');
+  kit.assert(projectFromCwd('/home/someone/Example Open') === 'Example-Open' && projectFromCwd('/') === 'unknown',
+    'a directory whose name could not be a header value has one made for it, and unknown where nothing is left');
 
   // ── the real gateway, with a private project only it knows of ──
   const token = randomUUID().replace(/-/g, '');
@@ -240,7 +240,6 @@ export default async function (kit: TestKit): Promise<void> {
       ['an unexpanded variable inside a path', '/home/${USER}/example-open', 'The tide table is pinned next to the ferry kiosk.'],
       ['a relative path', 'code/example-open', 'Sourdough starter is fed with rye flour every evening.'],
       ['2,000 characters', `/${'a/'.repeat(1000)}example-open`, 'The planetarium projector bulb lasts two hundred shows.'],
-      ['a newline escaped in', '/home/someone/code\\nexample-open', 'Stained glass lead is soldered at both sides of each joint.'],
       ['a control character in the path', '/home/someone\t/example-open', 'Marathon water stations are spaced five kilometres apart.'],
       ['an empty value', '', 'The chess club borrows the library hall on Thursdays.'],
     ];
@@ -250,31 +249,36 @@ export default async function (kit: TestKit): Promise<void> {
         `${what} is ignored: no project, and not echoed back (filed ${JSON.stringify(got.filed)})`);
     }
 
+    const escaped = await save({ 'X-Jarilo-Cwd': '/home/someone/code\\nexample-open' },
+      'Stained glass lead is soldered at both sides of each joint.');
+    kit.assert(escaped.filed === 'project:code-nexample-open',
+      `a backslash and an n are two characters of a name, not a newline: one is made from them (${escaped.filed})`);
+
     // ── the directory in the URL ──
     const marker = '/home/someone/zz-cwd-marker';
-    const inUrl = await save({}, 'The observatory dome motor needs a new drive belt.', `?cwd=${marker}/two words/example-open`);
+    const inUrl = await save({}, 'The observatory dome motor needs a new drive belt.', `?cwd=${marker}/two words/example-open&end`);
     kit.assert(inUrl.filed === 'project:example-open', `a save with the directory in the URL is filed under its name (${inUrl.filed})`);
-    const inUrlPrivate = await save({}, 'The apiary inspection certificate expires in June.', `?cwd=${marker}/čuvar/Example-Private/docs`);
+    const inUrlPrivate = await save({}, 'The apiary inspection certificate expires in June.', `?cwd=${marker}/čuvar/Example-Private/docs&end`);
     kit.assert(inUrlPrivate.filed === 'project:example-private',
       `and inside a private project it is that project's session (${inUrlPrivate.filed})`);
-    const ampersand = await save({}, 'Kite string is wound on the walnut spool.', `?cwd=${marker}/R&D/example-open`);
+    const ampersand = await save({}, 'Kite string is wound on the walnut spool.', `?cwd=${marker}/R&D/example-open&end`);
     kit.assert(ampersand.filed === 'project:example-open', `an ampersand in the path does not cut it (${ampersand.filed})`);
-    const headerWins = await save(cwd(openDir), 'The fencing club orders new masks in September.', `?cwd=${marker}/example-third`);
+    const headerWins = await save(cwd(openDir), 'The fencing club orders new masks in September.', `?cwd=${marker}/example-third&end`);
     kit.assert(headerWins.filed === 'project:example-open', `with a valid header and parameter, the header wins (${headerWins.filed})`);
-    const fallback = await save({ 'X-Jarilo-Cwd': '${PWD}' }, 'Cello rosin is kept away from the radiator.', `?cwd=${marker}/example-third`);
+    const fallback = await save({ 'X-Jarilo-Cwd': '${PWD}' }, 'Cello rosin is kept away from the radiator.', `?cwd=${marker}/example-third&end`);
     kit.assert(fallback.filed === 'project:example-third', `a header that is ignored leaves the parameter (${fallback.filed})`);
     const badParams: Array<[string, string, string]> = [
-      ['an unexpanded ${PWD} in the URL', '?cwd=${PWD}', 'The bakery flour order goes out on Wednesdays.'],
-      ['a relative path in the URL', '?cwd=code/zz-cwd-marker', 'Model railway points are oiled twice a year.'],
-      ['a parameter that does not decode', `?cwd=${marker}/100%/example-open`, 'The sundial reads eleven minutes slow in February.'],
+      ['an unexpanded ${PWD} in the URL', '?cwd=${PWD}&end', 'The bakery flour order goes out on Wednesdays.'],
+      ['a relative path in the URL', '?cwd=code/zz-cwd-marker&end', 'Model railway points are oiled twice a year.'],
+      ['a parameter that does not decode', `?cwd=${marker}/100%/example-open&end`, 'The sundial reads eleven minutes slow in February.'],
     ];
     for (const [what, query, content] of badParams) {
       const got = await save({}, content, query);
       kit.assert(got.filed === '' && !got.answer.raw.includes('zz-cwd-marker'),
         `${what} is ignored (filed ${JSON.stringify(got.filed)})`);
     }
-    const anonymous = await fetch(`${base}/mcp?cwd=${marker}/example-open`, { method: 'POST', body: '{}' });
-    const posted = await fetch(`${base}/ingest?session=sessiondir-param-001&cwd=${encodeURIComponent(`${marker}/Example-Private`)}`, {
+    const anonymous = await fetch(`${base}/mcp?cwd=${marker}/example-open&end`, { method: 'POST', body: '{}' });
+    const posted = await fetch(`${base}/ingest?session=sessiondir-param-001&cwd=${encodeURIComponent(`${marker}/Example-Private`)}&end`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
       body: readFileSync(kit.writeFixture('session-directory-harbour.jsonl', [
@@ -288,7 +292,7 @@ export default async function (kit: TestKit): Promise<void> {
 
     // ── uploads, through the container hook ──
     // Registered in the URL form, which the hook must strip to reach /ingest.
-    const bare = kit.makeGatewayHome('session-directory-bare-home', `${base}/mcp?cwd=\${PWD}`, { token });
+    const bare = kit.makeGatewayHome('session-directory-bare-home', `${base}/mcp?cwd=\${PWD}&end`, { token });
     const transcript = (subject: string) => kit.writeFixture(`session-directory-${subject}.jsonl`, [
       { type: 'user', message: { role: 'user', content: `How is the ${subject} job done?` } },
       { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'The usual way.' }] } },
@@ -354,8 +358,8 @@ export default async function (kit: TestKit): Promise<void> {
       body: 'x\n',
     });
     const nothingBody = await nothing.text();
-    kit.assert(nothing.status === 400 && !nothingBody.includes('${PWD}'),
-      `an upload with no project and an ignored directory is refused as before (${nothing.status} ${nothingBody})`);
+    kit.assert(nothing.status === 202 && nothingBody.includes('"project":"unknown"') && !nothingBody.includes('${PWD}'),
+      `an upload with no project and an ignored directory is queued under unknown (${nothing.status} ${nothingBody})`);
 
     // ── what the two hooks send ──
     // A stub of its own: it records the URL a request came to.
@@ -374,7 +378,7 @@ export default async function (kit: TestKit): Promise<void> {
     await new Promise<void>((resolve) => stub.listen(0, '127.0.0.1', () => resolve()));
     try {
       const stubUrl = `http://127.0.0.1:${(stub.address() as { port: number }).port}/mcp`;
-      const urlForm = `${stubUrl}?cwd=\${PWD}`;
+      const urlForm = `${stubUrl}?cwd=\${PWD}&end`;
       /** A container-shaped home with exactly this url and these headers. */
       const registered = (name: string, url: string, headers: Record<string, string> = {}) => {
         const home = join(dir, name);
@@ -465,7 +469,7 @@ export default async function (kit: TestKit): Promise<void> {
     });
   };
   const advice = (out: string) => out.split('\n').filter((line) => line.includes('X-Jarilo-Cwd'));
-  const urlForm = "'<gateway-url>/mcp?cwd=${PWD}'";
+  const urlForm = "'<gateway-url>/mcp?cwd=${PWD}&end'";
   const neither = install('install-neither', {});
   const lines = advice(neither.stdout);
   kit.assert(neither.status === 0 && lines.length === 1 && lines[0].includes("--header 'X-Jarilo-Cwd: ${PWD}'")
@@ -474,7 +478,7 @@ export default async function (kit: TestKit): Promise<void> {
   kit.assert(lines.length === 1 && lines[0].indexOf(urlForm) > 0 && lines[0].indexOf(urlForm) < lines[0].indexOf('--header')
     && lines[0].includes('#') && lines[0].includes('cannot connect'),
   'it names the URL form first and the header as the alternative, each with its limit');
-  const inUrl = install('install-url-form', {}, '?cwd=${PWD}');
+  const inUrl = install('install-url-form', {}, '?cwd=${PWD}&end');
   kit.assert(inUrl.status === 0 && advice(inUrl.stdout).length === 0,
     `a registration with cwd in its URL is accepted, and nothing is said (${inUrl.status} ${JSON.stringify(inUrl.stderr.slice(0, 120))})`);
   for (const [name, headers] of [

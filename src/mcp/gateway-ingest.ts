@@ -12,8 +12,8 @@
 // becomes a filename in two directories; a project name reaches a tag and a
 // log line. Neither is allowed to carry a separator or a traversal segment.
 
-import { appendFileSync, chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { declaredProjectName } from '../scope.js';
 
 /**
@@ -61,8 +61,40 @@ export function sanitizeSessionId(v: unknown): string | null {
  * name in another letter case is returned as declared.
  */
 export function sanitizeProject(v: unknown): string | null {
-  if (typeof v !== 'string') return null;
-  return /^[A-Za-z0-9._-]{1,64}$/.test(v) ? declaredProjectName(v) : null;
+  const name = projectCharacters(v);
+  return name === null ? null : declaredProjectName(name);
+}
+
+/**
+ * The character half of sanitizeProject(), which reads no configuration. For an
+ * upload while the private projects cannot be read: it is kept under the name as
+ * it came, and the run that extracts it resolves the name again.
+ */
+export function projectCharacters(v: unknown): string | null {
+  return typeof v === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(v) ? v : null;
+}
+
+/**
+ * A directory's base name as a project name. One that could be a header value is
+ * taken as it is. From any other one is made, since an upload without a project
+ * name is a session lost: each run of other characters becomes one `-`, those at
+ * the ends are dropped, and it is cut to 64. With nothing left it is `unknown`.
+ */
+export function projectNameFromBase(base: string): string {
+  return projectCharacters(base)
+    ?? (base.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'unknown');
+}
+
+/**
+ * The name of the directory an upload came from, or of the repository that owns
+ * its session worktree: projectFromCwd() without the private projects, for the
+ * same case as projectCharacters(). No name is MADE here: whether a made one is
+ * a private project's cannot be asked, so it is `unknown`.
+ */
+export function directoryProject(cwd: string): string {
+  const path = /^[A-Za-z]:/.test(cwd) ? cwd.replaceAll('\\', '/') : cwd;
+  const worktree = path.indexOf('/.claude/worktrees/');
+  return projectCharacters(basename(worktree === -1 ? path : path.slice(0, worktree))) ?? 'unknown';
 }
 
 /**
@@ -93,20 +125,112 @@ export function sanitizeCwd(v: unknown): string | null {
  * The directory from a request target's `cwd` query parameter, decoded and then
  * checked like the header.
  *
+ * Only when the target, as it came, ENDS with `&end`. A `#` in the path cuts the
+ * URL before it is sent, and what arrives is a shorter path that names another
+ * project; the marker that closes the registered URL is lost with the rest. So
+ * the final `&end` is taken off and the parameter is read from what is left: an
+ * `&end` with anything after it is part of the path.
+ *
  * Read from the target as it came, not through URLSearchParams. Claude Code
  * writes `${PWD}` into a registered URL percent-encoding spaces and letters but
  * not `&`, `+`, `#` or `%` (measured with 2.1.346). So `+` is a plus, and the
- * value ends only at a parameter this gateway knows: `R&D` stays one path. A `#`
- * cuts the path before it is sent, which nothing here can see.
+ * value ends only at a parameter this gateway knows: `R&D` stays one path.
  */
 export function cwdFromTarget(target: string | undefined): string | null {
-  const raw = /[?&]cwd=(.*?)(?=&(?:cwd|session|project)=|$)/.exec(target ?? '')?.[1];
+  if (!target?.endsWith('&end')) return null;
+  const raw = /[?&]cwd=(.*?)(?=&(?:cwd|session|project)=|$)/.exec(target.slice(0, -'&end'.length))?.[1];
   if (raw === undefined) return null;
   try {
     return sanitizeCwd(decodeURIComponent(raw));
   } catch {
     return null;
   }
+}
+
+// ── which clients run which hooks ────────────────────────────────────
+// The container-side hooks reach a container only when an installer is run in
+// it, so after an upgrade here they can stay behind with nothing to show it.
+// Each hook says its version; the gateway keeps the last one seen per client in
+// $JARILO_HOME/clients.json, and `npm run doctor` reads it. A client is an owner
+// and a project. Never a token, an address or a path.
+
+export interface ClientSeen {
+  owner: string;
+  project: string;
+  /** The hook version last sent; null when the request carried none. */
+  version: string | null;
+  /** When it was sent, ISO. */
+  seenAt: string;
+}
+
+export const clientsFile = (home: string = jariloHome()): string => join(home, 'clients.json');
+
+/** How long one client's entry stands before a request may rewrite it. */
+const CLIENT_WRITE_INTERVAL_MS = 60_000;
+
+/** The X-Jarilo-Hook-Version header, or null when it is absent or not a version. */
+export function hookVersionFrom(header: unknown): string | null {
+  return typeof header === 'string' && /^[A-Za-z0-9.+-]{1,32}$/.test(header) ? header : null;
+}
+
+/**
+ * The clients on record. No file is none.
+ *
+ * @throws when a file is there and cannot be read as one.
+ */
+export function readClients(home: string = jariloHome()): ClientSeen[] {
+  let text: string;
+  try {
+    text = readFileSync(clientsFile(home), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
+  const list = (JSON.parse(text) as { clients?: unknown } | null)?.clients;
+  if (!Array.isArray(list)) throw new Error('clients.json has no "clients" list');
+  return list.filter((entry): entry is ClientSeen => {
+    const c = entry as Partial<ClientSeen> | null;
+    return typeof c?.owner === 'string' && typeof c.project === 'string' && typeof c.seenAt === 'string'
+      && (c.version === null || typeof c.version === 'string');
+  });
+}
+
+/**
+ * Put one client's request on record, at most once a minute. Written whole and
+ * renamed into place, readable by its owner only.
+ *
+ * @returns true when the file was written.
+ * @throws when it cannot be written; the caller's request must not fail for it.
+ */
+export function recordClient(owner: string, project: string, version: string | null, now: number = Date.now()): boolean {
+  const home = jariloHome();
+  let clients: ClientSeen[];
+  try {
+    clients = readClients(home);
+  } catch (err) {
+    // Ours, and a record of what was last seen: unreadable as JSON, it is
+    // started again. A file that cannot be opened at all is left alone.
+    if ((err as NodeJS.ErrnoException).code !== undefined) throw err;
+    clients = [];
+  }
+  const same = (c: ClientSeen): boolean => c.owner === owner && c.project === project;
+  const before = clients.find(same);
+  const age = before ? now - Date.parse(before.seenAt) : NaN;
+  if (age >= 0 && age < CLIENT_WRITE_INTERVAL_MS) return false;
+
+  const next = [...clients.filter((c) => !same(c)), { owner, project, version, seenAt: new Date(now).toISOString() }];
+  mkdirSync(home, { recursive: true });
+  const path = clientsFile(home);
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify({ clients: next }, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+  return true;
 }
 
 /** Append one audit line to the pipeline log. Never throws — this is bookkeeping. */

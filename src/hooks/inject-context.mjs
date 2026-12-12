@@ -774,13 +774,13 @@ function registeredProject(headers) {
 }
 
 /**
- * The registration's URL without its `cwd` parameter. Registered as
- * `?cwd=${PWD}` it holds that text, which only Claude Code expands; this hook
- * says its directory in a header.
+ * The registration's URL without its `cwd` parameter and the `end` marker that
+ * closes it. Registered as `?cwd=${PWD}&end` it holds that text, which only
+ * Claude Code expands; this hook says its directory in a header.
  */
 function withoutCwd(url) {
   const [base, ...rest] = url.split('?');
-  const query = rest.join('?').split('&').filter((part) => part && !part.startsWith('cwd=')).join('&');
+  const query = rest.join('?').split('&').filter((part) => part && part !== 'end' && !part.startsWith('cwd=')).join('&');
   return query ? `${base}?${query}` : base;
 }
 
@@ -791,6 +791,29 @@ function withoutCwd(url) {
 function cwdHeader(cwd) {
   if (!cwd || /\p{Cc}/u.test(cwd) || cwd.includes('${')) return '';
   return Buffer.from(cwd, 'utf8').toString('latin1');
+}
+
+/**
+ * The version of this hook, for the gateway to compare with its own: the stamp
+ * the container installer writes beside it, else the package.json of the
+ * checkout it runs from, two directories up. '' when there is neither, and then
+ * nothing is sent. Read only when a request is about to be made.
+ */
+function hookVersion() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  let version = '';
+  try {
+    version = readFileSync(join(here, '.jarilo-version'), 'utf8').trim();
+  } catch {
+    try {
+      // Named: inside a container, two directories up is somebody's home.
+      const pkg = JSON.parse(readFileSync(join(here, '..', '..', 'package.json'), 'utf8'));
+      if (pkg?.name === 'jarilo') version = String(pkg.version ?? '').trim();
+    } catch {
+      // Neither.
+    }
+  }
+  return /^[A-Za-z0-9.+-]{1,32}$/.test(version) ? version : '';
 }
 
 /**
@@ -855,6 +878,7 @@ async function fetchGateway(payload, query) {
   // calls of a registration that sends X-Jarilo-Cwd.
   const project = gateway.project || process.env.JARILO_PROJECT || '';
   const cwd = gateway.project ? '' : cwdHeader(typeof payload?.cwd === 'string' ? payload.cwd : '');
+  const version = hookVersion();
 
   let res;
   try {
@@ -867,6 +891,7 @@ async function fetchGateway(payload, query) {
         Accept: 'application/json, text/event-stream',
         ...(project ? { 'X-Jarilo-Project': project } : {}),
         ...(cwd ? { 'X-Jarilo-Cwd': cwd } : {}),
+        ...(version ? { 'X-Jarilo-Hook-Version': version } : {}),
       },
       body: JSON.stringify({
         jsonrpc: '2.0',

@@ -13,7 +13,11 @@
 // CommonJS on purpose (.cjs, `require`): fed on stdin it must not depend on the
 // module type of whatever package.json the working directory sits under.
 
-const { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync, realpathSync, statSync, chmodSync } = require("node:fs");
+const {
+  readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync, readlinkSync, statSync,
+  openSync, closeSync, fchmodSync, fsyncSync,
+} = require("node:fs");
+const { dirname, isAbsolute } = require("node:path");
 
 // The installer always passes this explicitly, pinned to the container path, so
 // a stray JARILO_CLAUDE_DIR in the containers own environment cannot redirect
@@ -163,32 +167,99 @@ if (existing === null) {
 // time, and reformatting a file to change nothing in it is not this scripts
 // business. Everything outside the hook entries belongs to the user.
 //
-// Written whole, then renamed into place: a crash half way through a plain
-// write would leave the user's settings.json or CLAUDE.md truncated, and those
-// are not this script's to lose. Through a symlink to the file it names — a
-// dotfiles checkout must not be replaced by a copy — and with the mode the
-// file had.
+// Written whole, flushed, then renamed into place: a crash half way through a
+// plain write would leave the user's settings.json or CLAUDE.md truncated, and
+// those are not this script's to lose. In every other respect it does what the
+// plain write would have done: through a symlink to the file it names — a
+// dotfiles checkout must not be replaced by a copy — with the mode the file
+// had, and not at all over a file that is read-only.
+
+// The file a plain write to `path` would land in: symlinks followed to the end,
+// also to one that names nothing yet. A relative link is joined as text, not
+// normalised, so that the kernel resolves any ".." in it as it would have.
+function targetOf(path) {
+  let current = path;
+  for (let hops = 0; hops < 40; hops++) {
+    let link;
+    try {
+      link = readlinkSync(current);
+    } catch (err) {
+      // EINVAL: not a link. ENOENT: nothing there yet.
+      if (err.code === "EINVAL" || err.code === "ENOENT") return current;
+      throw err;
+    }
+    current = isAbsolute(link) ? link : dirname(current) + "/" + link;
+  }
+  const err = new Error("ELOOP: too many symbolic links, open '" + path + "'");
+  err.code = "ELOOP";
+  throw err;
+}
+
+// targetOf(), refused with the error a plain write would get. Renaming over a
+// read-only file succeeds wherever the directory is writable, so the file is
+// opened for writing first, without truncating it.
+function writableTarget(path) {
+  const target = targetOf(path);
+  try {
+    closeSync(openSync(target, "r+"));
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+  return target;
+}
+
+function writeFlushed(path, text, mode) {
+  const fd = openSync(path, "w", mode);
+  try {
+    writeFileSync(fd, text);
+    if (mode !== undefined) fchmodSync(fd, mode);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function writeWhole(path, text) {
-  let target = path;
+  const target = writableTarget(path);
   let mode;
   try {
-    target = realpathSync(path);
     mode = statSync(target).mode & 0o777;
-  } catch {
+  } catch (err) {
     // Not there yet: a new file, with the default mode.
+    if (err.code !== "ENOENT") throw err;
   }
   const tmp = target + ".jarilo-" + process.pid + ".tmp";
   try {
-    writeFileSync(tmp, text, mode === undefined ? undefined : { mode });
-    if (mode !== undefined) chmodSync(tmp, mode);
-    renameSync(tmp, target);
+    writeFlushed(tmp, text, mode);
+    try {
+      renameSync(tmp, target);
+    } catch (err) {
+      // A file that is itself a mount point (one file bound into a container)
+      // cannot be renamed over. Written in place, which keeps its mode.
+      if (err.code !== "EBUSY" && err.code !== "EXDEV") throw err;
+      writeFlushed(target, text);
+      unlinkSync(tmp);
+    }
   } catch (err) {
     try { unlinkSync(tmp); } catch { /* never created */ }
     throw err;
   }
 }
-if (added || updated) writeWhole(settingsPath, settingsAfter);
-if (mdAfter !== null) writeWhole(claudeMdPath, mdAfter);
+
+const writes = [];
+if (added || updated) writes.push([settingsPath, settingsAfter]);
+if (mdAfter !== null) writes.push([claudeMdPath, mdAfter]);
+// Part of the validation above: a CLAUDE.md that may not be written must be
+// found out before settings.json is, or the install is left half applied.
+for (const [path] of writes) {
+  try {
+    writableTarget(path);
+  } catch (err) {
+    console.error("refusing to touch " + path + ": " + err.message);
+    process.exit(1);
+  }
+}
+for (const [path, text] of writes) writeWhole(path, text);
 
 const parts = [];
 if (added) parts.push("added " + added);

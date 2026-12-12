@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeRedis, getEmbedVersion, getRedis } from '../cache/redis.js';
 import { isMain } from '../is-main.js';
+import { clientsFile, readClients, type ClientSeen } from '../mcp/gateway-ingest.js';
 import { EMBED_VERSION } from '../memory/embeddings.js';
 import { currentOwner } from '../owner.js';
 import { PAYLOAD_INDEXES } from '../types/memory.js';
@@ -264,6 +265,40 @@ export function checkPipeline(jariloHome: string, now: number): Finding {
   return ok(check, summary);
 }
 
+/** A client not seen for this long is left out: its container may be gone. */
+const CLIENT_SEEN_WITHIN_MS = 30 * 86_400_000;
+
+/**
+ * Do the machines and containers that use this host's gateway run its version of
+ * the hooks? The gateway records what each one sends (clients.json).
+ */
+export function checkClientHooks(root: string, jariloHome: string, now: number): Finding {
+  const check = 'client hooks';
+  let clients: ClientSeen[];
+  try {
+    clients = readClients(jariloHome);
+  } catch (err) {
+    return warn(check, `cannot read ${clientsFile(jariloHome)} (${reason(err)})`,
+      `remove ${clientsFile(jariloHome)}; the gateway writes it again`);
+  }
+  const recent = clients.filter((c) => now - Date.parse(c.seenAt) <= CLIENT_SEEN_WITHIN_MS);
+  if (!recent.length) return ok(check, 'no gateway client seen in the last 30 days');
+  let version: string;
+  try {
+    version = String((JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version?: unknown }).version);
+  } catch (err) {
+    return warn(check, `cannot read this checkout's version (${reason(err)})`, `restore ${join(root, 'package.json')}`);
+  }
+  const behind = recent.filter((c) => c.version !== version);
+  if (!behind.length) return ok(check, `${recent.length} seen in the last 30 days, all with hooks of version ${version}`);
+  const listed = behind
+    .map((c) => `${c.owner}/${c.project}: ${c.version ?? 'unversioned'}, last seen ${c.seenAt}`)
+    .join('; ');
+  return warn(check, `not on this checkout's version ${version}: ${listed}`,
+    `for a container, re-run ${join(root, 'src', 'hooks', 'install-sandbox-capture.sh')} <container> [project]; `
+    + 'on a client machine, update its checkout and run `npm run install:client`');
+}
+
 // ── checks that ask a service ────────────────────────────────────────
 
 export async function checkVectorStore(): Promise<Finding> {
@@ -423,6 +458,7 @@ export async function runDoctor(now: number = Date.now()): Promise<Finding[]> {
     checkPrivateProjects(),
     checkPipeline(jariloHome, now),
     checkBackups(jariloHome, now, interval),
+    checkClientHooks(root, jariloHome, now),
   ];
 }
 

@@ -50,10 +50,15 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { buildServer, projectFromCwd } from './server-core.js';
+import { declaredProjectName, privateProjects } from '../scope.js';
 import {
   cwdFromTarget,
+  directoryProject,
   headerText,
+  hookVersionFrom,
   ingestTranscript,
+  projectCharacters,
+  recordClient,
   sanitizeCwd,
   sanitizeProject,
   sanitizeSessionId,
@@ -63,7 +68,7 @@ import {
 import { exposureWarning, readTlsSettings } from './gateway-listen.js';
 import { createLogger } from '../logger.js';
 import { authenticate, strictWhenShared } from '../identity.js';
-import { currentOwner, runAsOwner } from '../owner.js';
+import { configuredOwner, currentOwner, runAsOwner } from '../owner.js';
 
 const log = createLogger('gateway');
 
@@ -257,6 +262,77 @@ function sessionCwd(req: import('node:http').IncomingMessage): string | undefine
 }
 
 /**
+ * Note which hook version this client sends, for `npm run doctor`. It is
+ * bookkeeping: nothing that goes wrong here reaches the request.
+ */
+function noteClient(req: import('node:http').IncomingMessage, project: string): void {
+  try {
+    recordClient(currentOwner(), project, hookVersionFrom(req.headers['x-jarilo-hook-version']));
+  } catch (err) {
+    log.warn('could not record the client version', { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+/**
+ * noteClient() for each memory_load among the calls of one /mcp body that says
+ * something about the hooks. A model loads memory mid-session too, through
+ * Claude Code's own client, which sends no version: a call without one counts
+ * only when it asks for the bundle, as the inject hook does.
+ */
+function noteLoads(req: import('node:http').IncomingMessage, body: unknown, defaultProject: string | undefined): void {
+  for (const message of Array.isArray(body) ? body : [body]) {
+    const call = message as
+      { method?: unknown; params?: { name?: unknown; arguments?: { project?: unknown; format?: unknown } } } | null;
+    if (call?.method !== 'tools/call' || call.params?.name !== 'memory_load') continue;
+    if (req.headers['x-jarilo-hook-version'] === undefined && call.params.arguments?.format !== 'bundle') continue;
+    // The project the call resolves to, as resolveProject() has it. The
+    // argument is the caller's free text: only a project name is ever stored.
+    const named = projectCharacters(call.params.arguments?.project);
+    let project = named ?? defaultProject ?? 'unknown';
+    try {
+      if (named) project = declaredProjectName(named);
+    } catch {
+      // The private projects cannot be read; the call itself will say so.
+    }
+    noteClient(req, project);
+  }
+}
+
+/** Put in place of an error whose own text is about this host. */
+const WITHHELD = 'The gateway could not do this; see the gateway log';
+
+/** A system error as node words it, quoting a path: it names a place on this host. */
+const HOST_PATH_ERROR = /\bE[A-Z]{2,}\b[^\n]*'[^'\n]*[\\/][^'\n]*'/;
+
+/**
+ * A tool that threw is answered by the MCP SDK with the error's own text. Where
+ * that text is about this host — a path on it, or any error while its
+ * configuration cannot be read — a fixed sentence goes out and the text stays
+ * in the log. What a tool refuses on purpose goes out as it is.
+ */
+function withholdInternalErrors(transport: StreamableHTTPServerTransport): void {
+  const send = transport.send.bind(transport);
+  transport.send = (message, options) => {
+    const result = (message as { result?: { isError?: unknown; content?: Array<{ type?: string; text?: string }> } }).result;
+    if (result?.isError === true) {
+      const text = (result.content ?? []).map((part) => part.text ?? '').join('\n');
+      let configured = true;
+      try {
+        privateProjects();
+        configuredOwner();
+      } catch {
+        configured = false;
+      }
+      if (!configured || HOST_PATH_ERROR.test(text)) {
+        log.error('a tool failed', { error: text });
+        return send({ ...message, result: { isError: true, content: [{ type: 'text', text: WITHHELD }] } } as typeof message, options);
+      }
+    }
+    return send(message, options);
+  };
+}
+
+/**
  * POST /ingest?session=<id> — a container uploading its session transcript.
  *
  * Auth has already been checked by the caller: /ingest gets no exemption, since
@@ -276,23 +352,30 @@ async function handleIngest(
   // The header is the container's own identity, set once at registration. The
   // query param exists for curl and for a hook that cannot set headers. An
   // upload that names neither is filed by its directory, as its tool calls are.
-  let project: string | undefined;
-  let cwd: string | undefined;
+  // One with no directory either is filed under `unknown`: an upload is never
+  // refused for want of a name, since the hook does not send it again.
+  const named = projectCharacters(req.headers['x-jarilo-project'])
+    ?? projectCharacters(url.searchParams.get('project'));
+  let cwd = named ? undefined : sessionCwd(req);
+  let project: string;
   try {
-    const named = sanitizeProject(req.headers['x-jarilo-project'])
-      ?? sanitizeProject(url.searchParams.get('project'));
-    cwd = named ? undefined : sessionCwd(req);
-    project = named ?? (cwd ? projectFromCwd(cwd) : undefined);
+    project = named ? declaredProjectName(named) : (cwd ? projectFromCwd(cwd) : 'unknown');
   } catch (err) {
-    // The private projects cannot be read: the host's fault, and its path stays here.
-    log.error('could not work out the project of an upload', { error: err instanceof Error ? err.message : String(err) });
-    plainError(res, 500, 'Could not work out the project; see the gateway log');
-    return;
+    // The private projects cannot be read: the host's fault. Refusing would
+    // lose the session, which the hook does not send again. It is queued under
+    // the name as it came; the run that extracts it fails until the declaration
+    // can be read.
+    log.error('private projects unreadable: an upload is queued under the name as it came', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    project = named ?? (cwd ? directoryProject(cwd) : 'unknown');
+    // That run resolves the project from the entry's `cwd`, where it looks for a
+    // private name among the path's parts. Written as one, the name the header
+    // gave is found there and takes its declared spelling.
+    if (named) cwd = `gateway:/${named}`;
   }
-  if (!project) {
-    plainError(res, 400, 'Missing or invalid project (X-Jarilo-Project header or `project` query param)');
-    return;
-  }
+  // Noted whatever becomes of the upload: the client did say what it runs.
+  noteClient(req, project);
 
   // Refused only far past the limit: this bound is for the disk. The slot is
   // TAKEN here, before the body is read. Reading is an await, and counting
@@ -408,9 +491,8 @@ async function serve(
     try {
       await handleIngest(req, res, url);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      log.error('ingest failed', { error: message });
-      if (!res.headersSent) plainError(res, 400, `Bad request: ${message}`);
+      log.error('ingest failed', { error: err instanceof Error ? err.message : String(err) });
+      if (!res.headersSent) plainError(res, 400, 'Bad request: the upload could not be taken; see the gateway log');
       else res.end();
     }
     return;
@@ -449,6 +531,8 @@ async function serve(
     }
     const raw = await readBody(req, MAX_MCP_BODY_BYTES);
     const body = raw.length ? JSON.parse(raw) : undefined;
+    noteLoads(req, body, defaultProject);
+    withholdInternalErrors(transport);
     await server.connect(transport);
     await transport.handleRequest(req, res, body);
   } catch (err) {
@@ -460,7 +544,7 @@ async function serve(
     }
     if (!res.headersSent) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(jsonRpcError(-32700, `Bad request: ${message}`));
+      res.end(jsonRpcError(-32700, 'Bad request: the request could not be handled; see the gateway log'));
     } else {
       res.end();
     }

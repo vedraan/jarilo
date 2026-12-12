@@ -11,7 +11,9 @@
 # What it does:
 #   1. creates /home/node/.claude/hooks in the container
 #   2. copies sandbox-capture.mjs in as jarilo-capture.mjs  (write path)
-#      and  inject-context.mjs  in as jarilo-inject.mjs     (read path)
+#      and  inject-context.mjs  in as jarilo-inject.mjs     (read path),
+#      and writes this checkout's version beside them as .jarilo-version, which
+#      the hooks send to the gateway so `npm run doctor` can tell who is behind
 #   3. merges SessionEnd + PreCompact + UserPromptSubmit + SessionStart entries
 #      into the container's ~/.claude/settings.json
 #   4. writes the canonical Jarilo directive block into the container's
@@ -93,6 +95,11 @@ done
 
 CAPTURE_DEST=/home/node/.claude/hooks/jarilo-capture.mjs
 INJECT_DEST=/home/node/.claude/hooks/jarilo-inject.mjs
+VERSION_DEST=/home/node/.claude/hooks/.jarilo-version
+
+# Read before anything is copied: a checkout whose version cannot be read
+# installs nothing.
+VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version' "$HOOK_DIR/../../package.json")"
 
 # JARILO_PROJECT is baked into both commands so a container reports the same
 # project its MCP registration sends in X-Jarilo-Project. In the inject hook it
@@ -124,6 +131,8 @@ docker cp "$INJECT_SRC" "$CONTAINER:$INJECT_DEST"
 # `node` in these images. Not fatal if root exec is unavailable — the hooks only
 # need to be readable.
 docker exec -u root "$CONTAINER" chown node:node "$CAPTURE_DEST" "$INJECT_DEST" 2>/dev/null || true
+# After both copies, so that it never vouches for hooks that did not arrive.
+printf '%s\n' "$VERSION" | docker exec -i -u node "$CONTAINER" tee "$VERSION_DEST" >/dev/null
 
 # The merges run inside the container, in node, against the container's own
 # files. The script is install-merge.cjs, fed to node on stdin so nothing is left
