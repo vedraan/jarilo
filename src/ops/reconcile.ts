@@ -7,10 +7,12 @@
 //   npm run reconcile -- --apply <file>            mark exactly the records in that file as state
 //   npm run reconcile -- --undo <file>             put back what --apply <file> changed, where it is still state
 //
-// Extraction marks a fact about how things stand right now as `state`, and such
-// a fact fades in days. Facts of that kind written before the mark existed are
-// ordinary memories, and nothing reclassifies them unless something asks. This
-// asks the extraction model, about the plain facts of the configured owner.
+// Extraction marks a fact about how things stand right now as `state`; such a
+// fact is mid-tier and fades over months. One marked here, on a list an operator
+// has read, is short-tier and goes in about two weeks. Facts of that kind written
+// before the mark existed are ordinary memories, and nothing reclassifies them
+// unless something asks. This asks the extraction model, about the plain facts
+// of the configured owner.
 //
 // A run without --apply changes nothing in the store: it writes the ids the
 // model picked, with the tier each has, to $JARILO_HOME/reconcile/<stamp>.json.

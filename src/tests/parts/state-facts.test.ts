@@ -1,4 +1,4 @@
-// State facts: "how things stand right now" is stored as state — short-lived,
+// State facts: "how things stand right now" is stored as state — always mid-tier,
 // replaced by the next state, not kept alive by being shown, shown with its date.
 
 import { spawnSync } from 'node:child_process';
@@ -27,7 +27,7 @@ const UNLABELLED = {
 };
 
 export default async function (kit: TestKit): Promise<void> {
-  console.log('\n[state-facts] How things stand is stored as state: short-lived, replaced, not kept alive by being shown');
+  console.log('\n[state-facts] How things stand is stored as state: mid-tier, replaced, not kept alive by being shown');
 
   const { assert } = kit;
   const { runAsOwner } = await import('../../owner.js');
@@ -35,6 +35,7 @@ export default async function (kit: TestKit): Promise<void> {
   const { storeMemory, ensureCollection, promoteMemories, pruneMemories } = await import('../../memory/store.js');
   const { consolidateSession } = await import('../../memory/consolidation.js');
   const { multiHopRetrieve } = await import('../../memory/retrieval.js');
+  const { calculateImportance } = await import('../../memory/decay.js');
   const { buildContextBundle } = await import('../../memory/inject.js');
   const { storeLink } = await import('../../cache/redis.js');
   const { arbitrate, processSession } = await import('../../pipeline/extract.js');
@@ -113,14 +114,34 @@ export default async function (kit: TestKit): Promise<void> {
     assert(outsidePrompt !== '' && !outsidePrompt.includes('"state"'), 'the outside pass is not asked about state');
 
     const stated = (await byContent(STATE))!;
-    assert(stated.tier === 'short' && stated.state === true,
-      `a fact extracted as state with tier mid is stored short, with state: true (${stated.tier}, ${stated.state})`);
+    assert(stated.tier === 'mid' && stated.state === true,
+      `a fact extracted as state with tier mid is stored mid, with state: true (${stated.tier}, ${stated.state})`);
     const loose = (await byContent(LOOSE))!;
     assert(loose.tier === 'mid' && !('state' in loose), `"state": "yes" is not state, and the field is absent (${loose.tier})`);
     const outsideRecord = (await byContent(OUTSIDE))!;
     assert(outsideRecord.origin === 'external' && !('state' in outsideRecord) && outsideRecord.tier === 'mid',
       'a fact from the outside pass is never state, whatever the key says');
     assert(processed.state === 1, `the run counts the state facts it stored (${processed.state})`);
+
+    // ── the tier: mid, whatever the model gave ──
+    const CAPPED = 'The smew onboarding flow is half migrated at the moment.';
+    const BRIEF = 'A reply from the accountant about the quarterly filing is still outstanding.';
+    await as(() => processSession({
+      sessionId: 'stf-tiers',
+      transcriptPath: kit.writeFixture('stf-tiers.jsonl', [
+        human('What is open?'), says('Two things.'), human('Fine.'), says('Noted.'),
+      ]),
+      cwd: `/tmp/stf/${PROJECT}`, project: PROJECT, enqueuedAt: new Date().toISOString(),
+    }, {
+      runExtraction: async () => ({
+        facts: [fact(CAPPED, { tier: 'long', state: true }), fact(BRIEF, { tier: 'short', state: true })],
+        episode: null,
+      }),
+      runArbitration: async () => [],
+    }));
+    const [capped, brief] = [(await byContent(CAPPED))!, (await byContent(BRIEF))!];
+    assert(capped.state === true && capped.tier === 'mid', `one with tier long is stored mid (${capped.tier}, ${capped.state})`);
+    assert(brief.state === true && brief.tier === 'mid', `and so is one with tier short (${brief.tier}, ${brief.state})`);
 
     // ── the length guard ──
     const exactly = (length: number, start: string) => `${start.padEnd(length - 1, ' and it is still so')}.`;
@@ -140,7 +161,7 @@ export default async function (kit: TestKit): Promise<void> {
       runArbitration: async () => [],
     }));
     const atLimit = (await byContent(AT_LIMIT))!;
-    assert(AT_LIMIT.length === 250 && atLimit.state === true && atLimit.tier === 'short',
+    assert(AT_LIMIT.length === 250 && atLimit.state === true && atLimit.tier === 'mid',
       `a fact of 250 characters marked state is state (${atLimit.tier}, ${atLimit.state})`);
     const overLimit = (await byContent(OVER_LIMIT))!;
     assert(OVER_LIMIT.length === 251 && !('state' in overLimit) && overLimit.tier === 'long' && guarded.state === 1,
@@ -157,21 +178,29 @@ export default async function (kit: TestKit): Promise<void> {
     const rescued = await mk('The garganey queue holds forty jobs right now.', { state: true, importance: 0.9 });
     const used = await mk('The gadwall release is blocked on a sign-off.', { state: true, importance: 0.9 });
     const control = await mk('The scaup parser reads its input line by line.', { tier: 'short', importance: 0.9 });
-    await set(rescued.id, { accessCount: 6, createdAt: daysAgo(5), lastAccessed: daysAgo(5) });
+    // Only a short record can be rescued, and the store writes no short state
+    // record: the tier is set by hand, as `reconcile --apply` leaves one.
+    await set(rescued.id, { tier: 'short', accessCount: 6, createdAt: daysAgo(5), lastAccessed: daysAgo(5) });
     await set(used.id, { accessCount: 6 });
     await set(control.id, { accessCount: 6, createdAt: daysAgo(5), lastAccessed: daysAgo(5) });
     await as(() => promoteMemories('*'));
-    assert((await payload(rescued.id)).tier === 'short' && (await payload(used.id)).tier === 'short',
+    assert((await payload(rescued.id)).tier === 'short' && (await payload(used.id)).tier === 'mid',
       'a state fact is promoted by neither path: not rescued when backdated, not for being used');
     assert((await payload(control.id)).tier === 'mid', 'while the same record without state is');
 
-    const tenDays = await mk('The eider backfill is half done.', { state: true });
-    const twelveDays = await mk('The velvet scoter crawl is still running.', { state: true });
-    await set(tenDays.id, { lastAccessed: daysAgo(10) });
-    await set(twelveDays.id, { lastAccessed: daysAgo(12) });
+    const younger = await mk('The eider backfill is half done.', { state: true });
+    const older = await mk('The velvet scoter crawl is still running.', { state: true });
+    await set(younger.id, { lastAccessed: daysAgo(100) });
+    await set(older.id, { lastAccessed: daysAgo(120) });
     await as(() => pruneMemories());
-    assert((await payload(tenDays.id)).content !== undefined && (await payload(twelveDays.id)).content === undefined,
-      'at importance 0.5 an unused state fact is still there after 10 days and gone after 12');
+    assert((await payload(younger.id)).content !== undefined && (await payload(older.id)).content === undefined,
+      'at importance 0.5 an unused mid-tier state fact is still there after 100 days and gone after 120');
+    // The same on a fixed clock, against the decay function itself.
+    const written = '2026-01-01T00:00:00.000Z';
+    const left = (days: number) => calculateImportance(
+      { ...younger, lastAccessed: written }, new Date(Date.parse(written) + days * 86_400_000));
+    assert(younger.tier === 'mid' && left(100) >= 0.05 && left(120) < 0.05,
+      `its effective importance crosses the prune threshold between day 100 and day 120 (${left(100).toFixed(3)}, ${left(120).toFixed(3)})`);
 
     // ── being shown ──
     const TASK = 'the merganser build pipeline';
@@ -234,8 +263,21 @@ export default async function (kit: TestKit): Promise<void> {
     const movedRecord = (await byContent(MOVED))!;
     assert(moved.prompt.includes(`new fact: [state] ${MOVED}`) && moved.prompt.includes(`- [state] id: ${old.id}`) && moved.prompt.includes(RULE),
       'arbitrate labels the candidate and the neighbour it found');
-    assert(movedRecord.state === true && movedRecord.tier === 'short' && !await believed(old.id),
+    assert(movedRecord.state === true && movedRecord.tier === 'mid' && !await believed(old.id),
       'a state candidate\'s UPDATE onto a state neighbour is honoured, and the stored record is state');
+
+    // The merged text is the model's, so the length guard is asked of it too.
+    for (const [length, bird] of [[250, 'smew'], [251, 'bittern']] as const) {
+      const target = await mk(`The ${bird} certificate renewal is waiting on the registrar.`, { state: true });
+      const merged = exactly(length, `The ${bird} certificate renewal is now waiting on a signature`);
+      await decide(fact(`The ${bird} certificate renewal now needs a signature.`, { state: true }),
+        { action: 'UPDATE', targetId: target.id, content: merged });
+      const record = (await byContent(merged))!;
+      assert(merged.length === length && !await believed(target.id)
+        && (length === 250 ? record.state === true : !('state' in record)) && record.tier === 'mid',
+        `an honoured state UPDATE whose merged text is ${length} characters is stored ${length === 250 ? 'as state' : 'without state'}, `
+          + `and replaces the neighbour (${record.state}, ${record.tier})`);
+    }
 
     const decision = await mk('We decided that the shelduck exporter writes Parquet files.');
     const FAILING = 'A shelduck exporter test is failing this morning.';

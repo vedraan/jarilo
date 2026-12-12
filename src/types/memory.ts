@@ -260,9 +260,11 @@ export interface Memory {
 
   /**
    * Set on a fact about how things STAND right now, which stops being true by
-   * itself. Such a memory is short-tier, is never promoted, is not kept alive
-   * by being shown, and is replaced by the next state. Absent otherwise; never
-   * set on an external memory, a goal or a pattern.
+   * itself. One the pipeline marks is mid-tier and fades over months; one an
+   * operator marks through `npm run reconcile` is short-tier and goes in about
+   * two weeks. Either way it is never promoted, is not kept alive by being
+   * shown, and is replaced by the next state. Absent otherwise; never set on an
+   * external memory, a goal or a pattern.
    */
   state?: boolean;
 

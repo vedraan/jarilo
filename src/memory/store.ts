@@ -449,10 +449,14 @@ export async function storeMemory(input: {
     input = { ...input, tier: 'mid' };
   }
 
-  // How things stand right now is short-tier whatever the caller asked for, so
-  // that it fades in days. See isStateKind for what is never state.
+  // How things stand right now is mid-tier whatever the caller asked for, so
+  // that it fades over months. Not short: which facts are state is a small
+  // model's call, wrong often enough that the mark must not delete in two weeks,
+  // and the short tier is close to what a model calls such a fact anyway.
+  // `npm run reconcile` sets short by id, on a list an operator has read, and
+  // does not come through here. See isStateKind for what is never state.
   const state = isStateKind(input);
-  if (state) input = { ...input, tier: 'short' };
+  if (state) input = { ...input, tier: 'mid' };
 
   const embedding = input.embedding ?? await embed(input.content, 'document');
 

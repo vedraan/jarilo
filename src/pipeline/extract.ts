@@ -751,8 +751,13 @@ export async function arbitrate(
         .filter((tag) => privateTags.includes(tag));
       const merged = kept.length ? [...new Set([...base.tags, ...kept])] : base.tags;
       retire(candidate, verdict.targetId);
+      // The length guard again, on what is stored: this text is the model's, and
+      // nothing has measured it. Too long to be state, it is an ordinary fact,
+      // and replaces the neighbour all the same.
+      const tooLong = state && verdict.content.length > STATE_MAX_LENGTH;
       memories.push({
         ...base,
+        ...(tooLong ? { state: false } : {}),
         tags: sessionProject === undefined ? merged : writtenTags(sessionProject, merged),
         content: verdict.content,
         supersedes: [verdict.targetId],

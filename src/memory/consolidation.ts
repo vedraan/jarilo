@@ -156,7 +156,8 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // goals so that it cannot mint a twin.
       //
       // First against everything that is not outside content, and of that only
-      // the lasting records: how things stood fades in days, and must not be the
+      // the lasting records: how things stood fades (over months if the pipeline
+      // marked it, about two weeks if an operator did), and must not be the
       // reason a lasting fact is never written. An external fact is compared
       // with everything: one that repeats anything already stored is dropped.
       //

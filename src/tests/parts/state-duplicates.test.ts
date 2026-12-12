@@ -230,11 +230,11 @@ export default async function (kit: TestKit): Promise<void> {
     await reset();
     const used = await mk(THREE, { state: true, importance: 0.9 });
     const kept = await mk('The egret report is rendered from a template.', { tier: 'short', importance: 0.9 });
-    for (const record of [used, kept]) await set(record.id, { accessCount: 6, lastAccessed: daysAgo(16) });
-    const asUsed = { ...used, accessCount: 6, lastAccessed: daysAgo(16) };
+    for (const record of [used, kept]) await set(record.id, { accessCount: 6, lastAccessed: daysAgo(150) });
+    const asUsed = { ...used, accessCount: 6, lastAccessed: daysAgo(150) };
     const { state: _state, ...asLasting } = asUsed;
     assert(shouldPrune(asUsed) && !shouldPrune(asLasting) && calculateImportance(asLasting) > calculateImportance(asUsed),
-      'a state fact used six times and unused for 16 days is prunable, and the same record without state is not');
+      'a state fact used six times and unused for 150 days is prunable, and the same record without state is not');
     await as(() => pruneMemories());
     assert((await payload(used.id)).content === undefined && (await payload(kept.id)).content !== undefined,
       'the prune pass deletes the one and keeps the other');

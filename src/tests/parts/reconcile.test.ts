@@ -234,6 +234,13 @@ process.stdout.write(JSON.parse(readFileSync(${JSON.stringify(planFile)}, 'utf8'
     const written = `${file(log)}\n${file(join(home, 'pipeline.log'))}`;
     assert(logged().length === 3 && !written.includes('recnote-'),
       'no record text reaches jarilo.log, at debug level, or pipeline.log');
+
+    // Extracted state facts keep the model's tier up to mid; a list an operator
+    // has read and applies does not.
+    const appliedLimit = run([], '--apply', /Written to (\S+)/.exec(guarded.out)?.[1] ?? 'no-file');
+    const afterLimit = (await as(() => db.retrieve({ ids: [atLimit.id], with_payload: true })))[0]?.payload as Payload | undefined;
+    assert(appliedLimit.status === 0 && afterLimit?.state === true && afterLimit.tier === 'short',
+      `--apply still sets the short tier (${String(afterLimit?.tier)}, ${String(afterLimit?.state)})`);
   } finally {
     const left = (await as(() => db.scrollAll({ with_payload: ['owner'], limit: 200 })))
       .filter((point) => (point.payload as Payload).owner === OWNER).map((point) => point.id);
