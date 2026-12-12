@@ -8283,18 +8283,6 @@ async function testPrivateProjectIdentity() {
   }
 }
 
-// ── One version ─────────────────────────────────────────────────────
-
-async function testVersion() {
-  console.log('\n[version] One version: package.json has it, and the MCP server reports it');
-
-  await callTool('memory_pattern', { action: 'list' }); // ensures the client exists
-  const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url).pathname, 'utf8')) as { version: string };
-  const reported = (mcpClient as unknown as { getServerVersion(): { name: string; version: string } | undefined }).getServerVersion();
-  assert(/^\d+\.\d+\.\d+$/.test(pkg.version) && pkg.version !== '0.1.0' && reported?.name === 'jarilo' && reported.version === pkg.version,
-    `the MCP server reports the version written in package.json, and nothing else states one (${reported?.version} / ${pkg.version})`);
-}
-
 // ── Doctor: what is wrong, and what to run ─────────────────────────
 
 async function testDoctor() {
@@ -8496,10 +8484,55 @@ async function testBackup() {
   }
 }
 
+// ── Parts: tests that live in their own files under ./parts ────────
+
+/** What a part is given. Its type is all a part imports from this file. */
+const kit = {
+  assert, fixtureDir, TEST_COLLECTION, TEST_REDIS_PREFIX,
+  retryOnSocketError, writeFixture, runInjectHook, makeStubDist, startStubGateway, makeGatewayHome,
+  callToolParts, callTool, warmStoreClients, hookAttachment, inBatches,
+  get mcpClient() { return mcpClient; },
+};
+export type TestKit = typeof kit;
+
+const PARTS_DIR = new URL('./parts/', import.meta.url);
+
+/** The names of the parts, in file-name order. */
+function partNames(): string[] {
+  return readdirSync(PARTS_DIR).filter((file) => file.endsWith('.test.ts')).sort()
+    .map((file) => file.slice(0, -'.test.ts'.length));
+}
+
+async function runParts(names: string[]): Promise<void> {
+  for (const name of names) {
+    console.log(`\n── part: ${name} ──`);
+    try {
+      const part = await import(new URL(`${name}.test.ts`, PARTS_DIR).href) as { default?: unknown };
+      if (typeof part.default !== 'function') {
+        assert(false, `src/tests/parts/${name}.test.ts: the default export is not a function`);
+        continue;
+      }
+      await part.default(kit);
+    } catch (err) {
+      assert(false, `part ${name} threw: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
 async function main() {
   console.log('=== Jarilo Pipeline + Write Semantics Tests ===');
-  await setup();
-  try {
+
+  // JARILO_TEST_ONLY=a,b runs those parts and none of the built-in tests.
+  const only = (process.env.JARILO_TEST_ONLY ?? '').split(',').map((name) => name.trim()).filter(Boolean);
+  const parts = partNames();
+  const unknown = only.filter((name) => !parts.includes(name));
+  if (unknown.length) {
+    console.error(`JARILO_TEST_ONLY: no part named ${unknown.join(', ')}. The parts are: ${parts.join(', ')}`);
+    rmSync(fixtureDir, { recursive: true, force: true });
+    process.exit(1);
+  }
+
+  const everything = async () => {
     testTranscriptSlicing();
     testSliceOrigins();
     testTurnCounting();
@@ -8570,7 +8603,6 @@ async function main() {
     await testClientInstaller();
     await testPurge();
     await testWholeStoreReads();
-    await testVersion();
     await testPrivateProjects();
     await testPrivateProjectWrites();
     await testPrivateProjectInjection();
@@ -8579,6 +8611,7 @@ async function main() {
     await testPrivateProjectHandles();
     await testPrivateProjectDomain();
     await testPrivateProjectIdentity();
+    await runParts(parts);
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,
@@ -8590,6 +8623,11 @@ async function main() {
     await testPayloadIndexes();
     // Last: recreates the collection.
     await testEmbedVersionOnCreate();
+  };
+
+  await setup();
+  try {
+    await (only.length ? runParts(parts.filter((name) => only.includes(name))) : everything());
   } finally {
     assertRealHomeUntouched();
     await teardown();
