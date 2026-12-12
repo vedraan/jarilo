@@ -52,7 +52,7 @@ export function getRedis(): Redis {
 const KEY_NS = process.env.REDIS_PREFIX ?? 'jarilo';
 
 /** Redis key prefix for individual memory cache entries. */
-const PREFIX = `${KEY_NS}:mem:`;
+export const PREFIX = `${KEY_NS}:mem:`;
 
 /** Redis key prefix for session context cache (1-day TTL). */
 const SESSION_PREFIX = `${KEY_NS}:session:`;
@@ -163,9 +163,9 @@ export async function closeRedis(): Promise<void> {
 //   {ns}:link:{linkId}         — hash with full link object
 // where {ns} is REDIS_PREFIX (default 'jarilo').
 
-const LINK_OUT_PREFIX = `${KEY_NS}:links:out:`;
-const LINK_IN_PREFIX = `${KEY_NS}:links:in:`;
-const LINK_PREFIX = `${KEY_NS}:link:`;
+export const LINK_OUT_PREFIX = `${KEY_NS}:links:out:`;
+export const LINK_IN_PREFIX = `${KEY_NS}:links:in:`;
+export const LINK_PREFIX = `${KEY_NS}:link:`;
 
 /**
  * Store a link between two memories. Creates sorted set entries in both

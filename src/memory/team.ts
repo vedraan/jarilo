@@ -11,7 +11,7 @@
 // it. Episodes, goals and patterns are never published — they are one person's
 // narrative, commitments and tripwires, not knowledge.
 
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { db } from './db.js';
@@ -35,6 +35,17 @@ const strings = (value: unknown): string[] =>
 
 const shownLog = (): string => join(process.env.JARILO_HOME || join(homedir(), '.jarilo'), 'shown.log');
 
+/** Past this size shown.log becomes shown.log.1, replacing the one before. */
+const SHOWN_LOG_LIMIT = 5 * 1024 * 1024;
+
+function rotateShownLog(file: string): void {
+  try {
+    if (statSync(file).size > SHOWN_LOG_LIMIT) renameSync(file, `${file}.1`);
+  } catch {
+    // No log yet, or one that cannot be moved: the line is appended to what is there.
+  }
+}
+
 /**
  * Note which team records a reader was just shown: one JSON line per showing —
  * who, when, where and the ids. Never content.
@@ -52,20 +63,26 @@ export function recordShown(ids: string[], where: 'injection' | 'search', projec
     const file = shownLog();
     mkdirSync(join(file, '..'), { recursive: true });
     const line = { at: new Date().toISOString(), owner: currentOwner(), where, ...(project ? { project } : {}), ids };
+    rotateShownLog(file);
     appendFileSync(file, `${JSON.stringify(line)}\n`, { mode: 0o600 });
   } catch {
     // Unwritable log, or no owner to name: the showing itself is what matters.
   }
 }
 
-/** Every recorded showing of one team record, oldest first. */
+/**
+ * Every recorded showing of one team record, oldest first: what was rotated out,
+ * then the current log.
+ */
 export function shownTo(id: string): Array<{ at: string; owner: string; where: string }> {
-  let text = '';
-  try {
-    text = readFileSync(shownLog(), 'utf8');
-  } catch {
-    return [];
-  }
+  const read = (file: string): string => {
+    try {
+      return readFileSync(file, 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  const text = `${read(`${shownLog()}.1`)}\n${read(shownLog())}`;
   const out: Array<{ at: string; owner: string; where: string }> = [];
   for (const raw of text.split('\n')) {
     if (!raw.includes(id)) continue;
@@ -129,6 +146,36 @@ export async function followPublished(sourceIds: string[], change: 'external' | 
 }
 
 /**
+ * The team copies that go when records of one session are purged, among the
+ * caller's own. Reads only: purge withdraws them.
+ *
+ *   ofSources — copies of the records being deleted, found the way
+ *               followPublished() finds them
+ *   ofSession — others that say they were published from that session
+ *               (`publishedSession`) by the caller: the only trace left once the
+ *               source is gone. With `externalOnly`, only the external ones.
+ */
+export async function copiesOfPurged(
+  sourceIds: string[],
+  session: { id: string; externalOnly: boolean },
+): Promise<{ ofSources: string[]; ofSession: string[] }> {
+  const ofSources: string[] = [];
+  for (const sourceId of sourceIds) {
+    const copy = await ownCopyOf(sourceId);
+    if (copy) ofSources.push(String(copy.id));
+  }
+
+  const must = [
+    { key: 'publishedSession', match: { value: session.id } },
+    { key: 'publishedBy', match: { value: currentOwner() } },
+    ...(session.externalOnly ? [{ key: 'origin', match: { value: 'external' } }] : []),
+  ];
+  const points = await runAsOwner(TEAM_OWNER, () =>
+    db.scrollAll({ filter: { must }, with_payload: false, with_vector: false }));
+  return { ofSources, ofSession: points.map((p) => String(p.id)).filter((id) => !ofSources.includes(id)) };
+}
+
+/**
  * Publish a copy of one of the caller's own facts.
  *
  * The copy carries who published it and which memory it came from; the
@@ -179,13 +226,21 @@ export async function shareMemory(
     tier: (p.tier as MemoryTier | undefined) ?? 'mid',
     tags: tags.filter(isPlainTag),
     // Not the publisher's session id. Nothing that reads the copy needs it, and
-    // a session id is what addresses that person's pending transcript.
+    // a session id is what addresses that person's pending transcript. It is
+    // kept below as `publishedSession`, which no reader is ever shown.
     sessionId: 'published',
     importance: typeof p.importance === 'number' ? p.importance : undefined,
     embedding: vector,
     origin: (p.origin as MemoryOrigin | null | undefined) ?? undefined,
     temporalRef: typeof p.temporalRef === 'string' ? p.temporalRef : undefined,
-    extraPayload: { publishedBy: publisher, publishedFrom: String(source.id), publishedAt: new Date().toISOString() },
+    extraPayload: {
+      publishedBy: publisher,
+      publishedFrom: String(source.id),
+      publishedAt: new Date().toISOString(),
+      // So that a purge of that session finds this copy after its source has
+      // been pruned. Not part of Memory, so no rendering can carry it.
+      ...(typeof p.sessionId === 'string' && p.sessionId ? { publishedSession: p.sessionId } : {}),
+    },
   }));
   await db.setPayload({ points: [source.id], payload: { sharedAs: copy.id }, wait: true });
 

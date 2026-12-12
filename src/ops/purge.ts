@@ -8,6 +8,8 @@
 //                                                 delete only what came from outside content
 //   npm run purge -- --owner <id> ...             the same, for one person's records, in a
 //                                                 store several people share
+//   npm run purge -- --owner <id> --all           everything that owner has (nothing is changed)
+//   npm run purge -- --owner <id> --all --delete  remove that owner whole
 //
 // The case this exists for: a session read something hostile — a page, a
 // ticket, a pasted document — and by the time anyone notices, the capture
@@ -16,9 +18,10 @@
 // every memory_save the pipeline attributed, so "what did that session leave
 // behind" is one filter.
 //
-// Without --delete this only lists. Goals and patterns are never deleted here:
-// they have their own tools, and a purge that silently dropped a goal would be
-// worse than the thing it was cleaning up.
+// Without --delete this only lists. A purge by session never deletes goals or
+// patterns: they have their own tools, and a purge that silently dropped a goal
+// would be worse than the thing it was cleaning up. --all is the other case —
+// somebody is being removed, and nothing of theirs stays.
 
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -26,9 +29,10 @@ import { join } from 'node:path';
 import { isMain } from '../is-main.js';
 import { db } from '../memory/db.js';
 import { isGoalTagged, isPatternTagged, oneLine, type MemoryOrigin } from '../types/memory.js';
-import { isValidOwner, runAsOwner } from '../owner.js';
-import { followPublished } from '../memory/team.js';
-import { strictWhenShared } from '../identity.js';
+import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
+import { copiesOfPurged, followPublished, unshareMemory } from '../memory/team.js';
+import { loadUsers, strictWhenShared } from '../identity.js';
+import { getIncomingLinks, getOutgoingLinks, getRedis, LINK_IN_PREFIX, LINK_OUT_PREFIX, LINK_PREFIX, PREFIX as CACHE_PREFIX } from '../cache/redis.js';
 
 export interface SessionMemory {
   id: string;
@@ -120,6 +124,11 @@ function logLine(line: string): void {
   }
 }
 
+/** Which of a session's records a purge deletes. */
+function doomedBy(memories: SessionMemory[], externalOnly: boolean): SessionMemory[] {
+  return memories.filter((m) => !m.protected && (!externalOnly || m.origin === 'external'));
+}
+
 /**
  * Delete what a session left: everything, or only what came from outside content.
  *
@@ -134,10 +143,25 @@ function logLine(line: string): void {
 export async function purgeSession(
   sessionId: string,
   opts: { externalOnly?: boolean } = {},
-): Promise<{ deleted: number; restored: number; kept: number; withdrawn: number }> {
+): Promise<{
+  deleted: number;
+  restored: number;
+  kept: number;
+  /** Team copies withdrawn, and their ids. */
+  withdrawn: number;
+  withdrawnIds: string[];
+  /** How many of those were found by the session alone, not from a record deleted here. */
+  withdrawnBySession: number;
+}> {
   const all = await memoriesOfSession(sessionId);
-  const doomed = all.filter((m) => !m.protected && (!opts.externalOnly || m.origin === 'external'));
-  if (!doomed.length) return { deleted: 0, restored: 0, kept: all.length, withdrawn: 0 };
+  const externalOnly = opts.externalOnly === true;
+  const doomed = doomedBy(all, externalOnly);
+  // Before anything is deleted: a copy is followed from its source.
+  const copies = await copiesOfPurged(doomed.map((m) => m.id), { id: sessionId, externalOnly });
+  const withdrawnIds = [...copies.ofSources, ...copies.ofSession];
+  if (!doomed.length && !withdrawnIds.length) {
+    return { deleted: 0, restored: 0, kept: all.length, withdrawn: 0, withdrawnIds, withdrawnBySession: 0 };
+  }
 
   const doomedIds = new Set(doomed.map((m) => m.id));
   const replaced = [...new Set(doomed.filter((m) => m.active).flatMap((m) => m.supersedes))]
@@ -157,11 +181,118 @@ export async function purgeSession(
 
   // What a purged memory had published goes with it: the team's copy is the
   // same text shown to more people, and a search by session does not find it.
-  const withdrawn = await followPublished([...doomedIds], 'withdraw');
+  // A copy whose source is already gone is found by the session it names.
+  await followPublished([...doomedIds], 'withdraw');
+  for (const id of copies.ofSession) await unshareMemory(id, { admin: false });
+  const withdrawn = withdrawnIds.length;
 
   await db.delete({ points: [...doomedIds], wait: true });
-  logLine(`purge session=${sessionId} deleted=${doomed.length} restored=${restored} external_only=${opts.externalOnly ? 1 : 0} withdrawn=${withdrawn}`);
-  return { deleted: doomed.length, restored, kept: all.length - doomed.length, withdrawn };
+  logLine(`purge session=${sessionId} deleted=${doomed.length} restored=${restored} external_only=${externalOnly ? 1 : 0} withdrawn=${withdrawn}`);
+  return {
+    deleted: doomed.length, restored, kept: all.length - doomed.length,
+    withdrawn, withdrawnIds, withdrawnBySession: copies.ofSession.length,
+  };
+}
+
+// ── Removing an owner whole ─────────────────────────────────────────
+
+/** A removal that is refused, with the reason the operator is told. */
+export class PurgeRefusal extends Error {}
+
+export interface OwnerPurge {
+  facts: number;
+  episodes: number;
+  goals: number;
+  patterns: number;
+  /** Ids of the team copies this owner published. */
+  publications: string[];
+  /** Associative links removed; 0 when nothing was deleted. */
+  links: number;
+}
+
+function assertRemovable(owner: string): void {
+  if (owner === TEAM_OWNER) {
+    throw new PurgeRefusal(`${TEAM_OWNER} is the team space, not a person: it is not removed whole. `
+      + 'Withdraw a record with: npm run team -- withdraw <id>');
+  }
+  if (owner === configuredOwner()) {
+    throw new PurgeRefusal(`"${owner}" is the owner this installation itself runs as: `
+      + "the operator's own memory is not removed by a flag. Nothing was changed.");
+  }
+  if (loadUsers().some((user) => user.id === owner)) {
+    throw new PurgeRefusal(`"${owner}" still has a token on record. Revoke it first: npm run user -- revoke ${owner}`);
+  }
+}
+
+/** The links into and out of these records, and their cached copies. Returns how many links there were. */
+async function removeTraces(ids: string[]): Promise<number> {
+  const redis = getRedis();
+  const links = new Set<string>();
+  for (const id of ids) {
+    for (const link of [...await getOutgoingLinks(id), ...await getIncomingLinks(id)]) {
+      await redis.pipeline()
+        .del(`${LINK_PREFIX}${link.id}`)
+        .zrem(`${LINK_OUT_PREFIX}${link.sourceId}`, link.id)
+        .zrem(`${LINK_IN_PREFIX}${link.targetId}`, link.id)
+        .exec();
+      links.add(link.id);
+    }
+    await redis.del(`${LINK_OUT_PREFIX}${id}`, `${LINK_IN_PREFIX}${id}`, `${CACHE_PREFIX}${id}`);
+  }
+  return links.size;
+}
+
+/**
+ * Everything one owner has — every record of every kind, their links, and what
+ * they published to the team space. Counted; with `delete`, removed as well.
+ * What the removed records had superseded is not restored: it goes too.
+ *
+ * @throws PurgeRefusal for the configured owner, the team space, and an owner
+ *   who still has a token on record. Nothing is changed.
+ */
+export async function purgeOwner(owner: string, opts: { delete?: boolean } = {}): Promise<OwnerPurge> {
+  assertRemovable(owner);
+
+  // The owner is named in the filter as well as being the scope: on a
+  // single-user install a scope also lets through records that have no owner
+  // yet, and those are the operator's.
+  const records = await runAsOwner(owner, () => db.scrollAll({
+    filter: { must: [{ key: 'owner', match: { value: owner } }] },
+    with_payload: ['kind', 'tags'],
+    with_vector: false,
+    limit: 200,
+  }));
+  const published = await runAsOwner(TEAM_OWNER, () => db.scrollAll({
+    filter: { must: [{ key: 'publishedBy', match: { value: owner } }] },
+    with_payload: false,
+    with_vector: false,
+    limit: 200,
+  }));
+
+  const result: OwnerPurge = {
+    facts: 0, episodes: 0, goals: 0, patterns: 0, publications: published.map((p) => String(p.id)), links: 0,
+  };
+  for (const point of records) {
+    const tags = (point.payload?.tags ?? []) as string[];
+    if (point.payload?.kind === 'episode') result.episodes++;
+    else if (isPatternTagged(tags)) result.patterns++;
+    else if (isGoalTagged(tags)) result.goals++;
+    else result.facts++;
+  }
+  if (!opts.delete) return result;
+
+  // Links and cache first, the records last: a run that stops half way can
+  // still find, by the records, what is left to do.
+  const ids = records.map((point) => point.id);
+  result.links = await removeTraces([...ids.map(String), ...result.publications]);
+  await runAsOwner(owner, async () => {
+    for (const id of result.publications) await unshareMemory(id, { admin: false });
+    for (let at = 0; at < ids.length; at += 200) await db.delete({ points: ids.slice(at, at + 200), wait: true });
+  });
+
+  logLine(`purge owner=${owner} all=1 facts=${result.facts} episodes=${result.episodes} goals=${result.goals} `
+    + `patterns=${result.patterns} links=${result.links} withdrawn=${result.publications.length}`);
+  return result;
 }
 
 function describe(memory: SessionMemory): string {
@@ -198,8 +329,38 @@ if (isMain(import.meta.url)) {
   }
   // In a store several people share, the operator names whose records to act on.
   const scoped = <T>(fn: () => Promise<T>): Promise<T> => (owner ? runAsOwner(owner, fn) : fn());
+  const everything = args.includes('--all');
+  // Refused rather than ignored: a flag that narrows a purge must not be passed
+  // over by the command that removes the most.
+  if (everything && (!owner || sessionId || externalOnly)) {
+    console.error('--all goes with --owner <id>, and with --delete to remove; not with --session or --external-only');
+    process.exit(2);
+  }
 
-  if (!sessionId) {
+  if (everything && owner) {
+    const remove = args.includes('--delete');
+    try {
+      const found = await purgeOwner(owner, { delete: remove });
+      console.log(remove ? `Removed everything of ${owner}:` : `Owner ${owner} has:`);
+      console.log(`  facts     ${found.facts}`);
+      console.log(`  episodes  ${found.episodes}`);
+      console.log(`  goals     ${found.goals}`);
+      console.log(`  patterns  ${found.patterns}`);
+      if (remove) {
+        console.log(`  links     ${found.links}`);
+        console.log(`${found.publications.length} publication(s) withdrawn from the team space.`);
+        for (const id of found.publications) console.log(`  ${id}`);
+      } else {
+        console.log(`${found.publications.length} publication(s) in the team space.`);
+        console.log('\nNothing was changed. Add --delete to remove all of it.');
+      }
+      console.log('Queue, ingest and state files are keyed by session id only and are left alone; the sweep prunes them.');
+      console.log(`A session of ${owner} still waiting in the queue is processed first, and would store memories under that id again.`);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  } else if (!sessionId) {
     const sessions = await scoped(() => sessionsWithExternal());
     if (!sessions.length) {
       console.log('No session has left a memory drawn from outside content.');
@@ -212,6 +373,9 @@ if (isMain(import.meta.url)) {
     }
   } else if (!args.includes('--delete')) {
     const memories = await scoped(() => memoriesOfSession(sessionId));
+    const copies = await scoped(() => copiesOfPurged(
+      doomedBy(memories, externalOnly).map((m) => m.id), { id: sessionId, externalOnly }));
+    const published = [...copies.ofSources, ...copies.ofSession];
     if (!memories.length) {
       console.log(`Session ${sessionId} left nothing in memory.`);
     } else {
@@ -221,11 +385,23 @@ if (isMain(import.meta.url)) {
       console.log('\nNothing was changed. Add --delete to remove them, and --external-only to remove only the external ones.');
       if (memories.some((m) => m.protected)) console.log('Lines marked "kept" are goals or patterns: a purge never deletes those.');
     }
+    if (published.length) {
+      console.log(`\nWith --delete, ${published.length} team copy(ies) published from this session would be withdrawn:`);
+      for (const id of published) console.log(`  ${id}`);
+    }
   } else {
     const result = await scoped(() => purgeSession(sessionId, { externalOnly }));
     console.log(`Deleted ${result.deleted} record(s) of session ${sessionId}${externalOnly ? ' (external only)' : ''}; `
       + `${result.restored} memory(ies) they had replaced are active again; ${result.kept} record(s) of that session remain.`);
-    if (result.withdrawn) console.log(`${result.withdrawn} of them had been published: the team's copy was withdrawn too.`);
+    const ofDeleted = result.withdrawn - result.withdrawnBySession;
+    if (ofDeleted) console.log(`${ofDeleted} of them had been published: the team's copy was withdrawn too.`);
+    if (result.withdrawnBySession) {
+      console.log(`${result.withdrawnBySession} more team copy(ies) published from that session, of no record deleted here, were withdrawn.`);
+    }
+    if (result.withdrawn) {
+      console.log('Withdrawn team copies:');
+      for (const id of result.withdrawnIds) console.log(`  ${id}`);
+    }
   }
   process.exit(0);
 }
