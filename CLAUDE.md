@@ -60,16 +60,18 @@ src/
     purge.ts             — npm run purge: list / delete what one session left (memoriesOfSession, purgeSession)
     users.ts             — npm run user: add / rotate / revoke / list per-user tokens
     team.ts              — npm run team: list the team space, who was shown a record, withdraw one
+    scope.ts             — npm run scope: private projects; list, release one record, hold it again
   cache/redis.ts         — Redis cache + associative link graph (REDIS_PREFIX namespaced)
   logger.ts              — File-based logger with source tags (~/.jarilo/jarilo.log)
   is-main.ts             — isMain(import.meta.url): run or imported, by resolved path (never a substring of argv[1])
   owner.ts               — currentOwner() / runAsOwner() / configuredOwner() / callerIsAdmin(), TEAM_OWNER
+  scope.ts               — Private projects: privateProjects() / hiddenProjectTags() / hiddenFrom(), RELEASED_TAG
   identity.ts            — authenticate(token): the operator, or a user in $JARILO_HOME/users.json (hashes only)
   types/memory.ts        — All interfaces, constants, and type contracts
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1245 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1275 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -626,7 +628,7 @@ src/
   injection and intuition call, so the whole store without vectors (34–75 ms) costs less than one
   page with them did (116 ms). A new `db.scroll` call with a fixed limit and no offset loop is the
   same bug with a delay
-- `npm run doctor` (`src/ops/doctor.ts`) is the first thing to run when something seems off. Eleven
+- `npm run doctor` (`src/ops/doctor.ts`) is the first thing to run when something seems off. Twelve
   checks, each a pure function of paths or one request, each non-`ok` finding carrying its remedy;
   exit 1 only on a FAIL. It READS only — a doctor that repairs would need the judgement it exists to
   replace. A worktree always fails `hooks` and warns on `mcp server`: both are registered for the
@@ -689,6 +691,40 @@ src/
   docs name earlier releases up to v0.4.1). The MCP server reads it from there — the file sits
   two directories above `server-core` in `src/` and `dist/` alike — and a test asserts the two
   agree. Bump with `npm version <x> --no-git-tag-version`
+- Private projects (`src/scope.ts`). The operator declares them — `JARILO_PRIVATE_PROJECTS`, or
+  `privateProjects` in config.json, read on EVERY call so an edit holds from the next session; a
+  declaration that cannot be read is an error, never "nothing is private". **No real project
+  name goes in this repo**: code, tests and docs use `example-private` and the like. A record is
+  private by its `project:<name>` tag, also when it carries another project's tag as well; an
+  episode by its `project` FIELD (a tag would make episodes match project-scoped searches).
+  `hiddenFrom(sessionProject, record)` is the one predicate; `null` is a session with no project
+- What is SHOWN asks, what maintains the store never does. `SearchFilters.visibleTo` puts the rule
+  INSIDE the query (`searchByEmbedding`, `searchEpisodes`) so hidden records do not use up the
+  top-K; `getPinnedMemories` and `getRecentEpisodes` filter BEFORE they take their top few;
+  `gatherContext` filters the four buckets once more for what arrives through links, which are
+  fetched by id. The read tools pass the session's own project (`sessionProjectOf`), never one
+  named in the call. Arbitration, dedup, promotion, pruning, purge and backup leave `visibleTo`
+  undefined and see everything
+- Episodes are returned by the ordinary memory search too. The first version of the filter keyed
+  on tags only, and a private project's session narrative arrived in another project as a
+  "relevant memory" — the dry run caught it. So the query excludes by the `project` field as well,
+  and `Memory.project` exists so the last-line filter can recognise an episode that reached a
+  memory path. `retrieval.ts` builds linked memories by hand: the field is set there too
+- The project is written by CODE, because a missing tag is a leak. `stampProject` in extract.ts
+  adds the session's project to every fact the pipeline stores (a fact filed under another
+  project stays there, unless the session's own project is private — then it carries both);
+  `keepInPrivateProject` does the same for tool writes made in a private project's session;
+  an arbitration UPDATE onto a private record keeps that record's private tag whichever session
+  wrote it; `storeEpisode` records `project`. Existing episodes were given theirs from the
+  pipeline log, where it could be read
+- Two things cross on purpose. A private project's stalled goal is replaced, at gather time, by
+  `concealGoal()`: same id and dates, the text "A goal in a private project", the label `private`
+  — so every renderer downstream has nothing to leak. And one record can be RELEASED: the tag
+  `scope:everywhere`, set only by `npm run scope -- release <id>` (`src/ops/scope.ts`).
+  `storeMemory` strips `scope:*` from every write and the pipeline lists the family as
+  reserved, so no save, extraction or inherited tag can release anything; an update to a released
+  record is private again. `shareMemory` refuses an unreleased private record. The doctor's
+  `private projects` check prints a count, never the names
 - A memory QUOTED anywhere is one line, with its mark. `quoteOf(m, max)` in types/memory.ts is
   for a memory's text inside a line ABOUT it — `memory_reflect` (contradictions, orphans,
   consolidation topics), the near-duplicate notice of `memory_save` (which offers to REPLACE the
@@ -725,7 +761,7 @@ src/
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1245 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1275 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
@@ -787,6 +823,7 @@ Manual run: `node dist/pipeline/extract.js --session <id>` or `--sweep`.
 | `JARILO_EXTRACT_CMD` | *(unset)* | Override the whole headless command (documented, claude-CLI path only) |
 | `JARILO_EXTRACT_TIMEOUT_MS` | `300000` | Wall-clock ceiling per headless call; on expiry the child is SIGKILLed and the queue entry is left for `--sweep` |
 | `JARILO_TRUSTED_MCP` | *(unset)* | Comma-separated MCP server names whose tool results are not outside content (`jarilo` never is) |
+| `JARILO_PRIVATE_PROJECTS` | *(unset)* | Comma-separated projects whose records are shown only in their own sessions; falls back to `privateProjects` in `$JARILO_HOME/config.json`. Empty means none |
 | `JARILO_GOALS_ALL` | *(unset)* | `1` restores cross-project goals in the context window |
 | `JARILO_COMPACT_BUDGET` | `8000` | Bytes the compact injection may use; the measured inline limit is 10,000 (re-derive with `src/tests/measure-inline-threshold.mjs`) |
 | `JARILO_INJECT_TTL_MS` | `21600000` (6 h) | How old an injection marker may be before a new prompt reclaims it — the crashed-session case; the capture hooks release it at PreCompact and SessionEnd |

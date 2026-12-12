@@ -681,6 +681,7 @@ own notes, say.
 | `JARILO_EXTRACT_CMD` | *(unset)* | Override the whole headless command (claude-CLI path only) |
 | `JARILO_EXTRACT_TIMEOUT_MS` | `300000` | Wall-clock ceiling per headless call; on expiry the child is SIGKILLed and the queue entry is left for `--sweep` |
 | `JARILO_TRUSTED_MCP` | *(unset)* | Comma-separated MCP server names whose tool results are NOT outside content (Jarilo's own never is). See “Where a memory came from” |
+| `JARILO_PRIVATE_PROJECTS` | *(unset)* | Comma-separated projects whose memory is shown only in their own sessions; falls back to `privateProjects` in `config.json`. See “Private projects” |
 | `JARILO_GOALS_ALL` | *(unset)* | `1` restores cross-project goals in the context window |
 | `JARILO_COMPACT_BUDGET` | `8000` | Bytes the compact RENDERING may use; the hook then adds ~400 for the framing line and the expanded path, and reserves that from the budget it passes. The measured inline limit is 10,000 (see “If the CLI changes the inline limit”); the margin exists because past the limit the model gets ~2.3 KB regardless of how far over it went. **Read by the host hook and by the gateway process — not inside a container**, where the gateway's value wins |
 | `JARILO_INJECT_TTL_MS` | `21600000` (6 h) | How old an injection marker may be before a new prompt reclaims it — the crashed-session case; the capture hooks release it at PreCompact and SessionEnd |
@@ -1039,6 +1040,60 @@ tell who had already been told it.
   registration. The hooks do not have this limit. See IMPROVEMENTS.md.
 - One team per gateway.
 
+## Private projects
+
+Memory is retrieved across projects on purpose: what was learned in one is often what
+another needs. A personal project is the exception — its lines do not belong in an unrelated
+session. Declare it private and its memory is shown in its own sessions and nowhere else.
+
+```jsonc
+// ~/.jarilo/config.json
+{ "privateProjects": ["my-journal"] }
+```
+
+or `JARILO_PRIVATE_PROJECTS=my-journal,another`. A project is the name of the directory its
+sessions run in. The declaration is read at every session start, so there is nothing to
+restart; one that cannot be read is an error, never "nothing is private".
+
+What it covers, in a session of any OTHER project and in one with no project:
+
+- **Everything injected**: Core Memories, relevant context, what is reached through links, the
+  last-session narrative and the mood line.
+- **Everything asked for**: `memory_search`, `memory_episodes`, `memory_timeline`,
+  `memory_reflect` and `memory_intuition` answer for the session's own project. There is no
+  parameter that asks for a private project's memory from outside it.
+- **Publishing**: `memory_share` refuses a private project's record.
+
+A record is private by its project tag, also when it carries another project's tag too. Code
+writes that tag — on every fact the pipeline stores, on every save made in a private project's
+session whatever else it is filed under, and through an update — and an episode records the
+project of its session. A model is never asked.
+
+Two things cross on purpose:
+
+- **A stalled goal is still raised elsewhere, without its text**: *"A goal in a private
+  project — 30 days without progress"*. The nudge is kept; the content and the project's name
+  are not.
+- **A single record can be released.** Some of what is learned in a private project is general
+  — a preference, a habit of working.
+
+```bash
+npm run scope                    # the private projects and what each keeps in
+npm run scope -- list <project>  # its records with their ids, long-tier first
+npm run scope -- release <id>    # show this one in every project's sessions
+npm run scope -- hold <id>       # take that back
+```
+
+Only that command releases a record: the tag it sets is stripped from every save, extraction
+and update, so a model cannot let anything out. An update to a released record is private
+again until it is released again.
+
+Worth knowing: maintenance sees everything — arbitration, duplicate detection, pruning — so a
+fact said in another project can still be merged into a private record, and then it is
+private. Episodes stored before projects were recorded have none and are not private; the
+pipeline log can name the project of most of them. On a gateway the declaration is the
+installation's, not each person's.
+
 ## Project structure
 
 ```
@@ -1071,16 +1126,18 @@ src/
     purge.ts             — `npm run purge`: list and remove what one session left in memory
     users.ts             — `npm run user`: issue, rotate and revoke per-user tokens
     team.ts              — `npm run team`: the team space, for the operator
+    scope.ts             — `npm run scope`: private projects; release one record, or take that back
   cache/redis.ts         — Redis cache + associative link graph
   logger.ts              — File-based logger with source tags (~/.jarilo/jarilo.log)
   is-main.ts             — Was this module run as a script, or imported?
   owner.ts               — Who a memory operation runs as (process-wide, or per request)
+  scope.ts               — Private projects: who declares them, which records they cover
   identity.ts            — Who a bearer token belongs to: the operator, or a user on record
   types/memory.ts        — All interfaces, constants, and type contracts
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1245 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1275 tests)
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
@@ -1124,7 +1181,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1245 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1275 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)
