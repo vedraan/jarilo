@@ -15,8 +15,9 @@
 //   - exit 0 on every path, always. A hook that fails breaks session teardown,
 //     and losing one session's capture is much cheaper than that.
 //   - no stdout. SessionEnd output would be injected as context.
-//   - bounded. One 5 s fetch against a host on the docker bridge; the hook's
-//     registered timeout is 10 s.
+//   - bounded. A 5 s fetch against a host on the docker bridge, sent again only
+//     for a gateway that says it is busy for a moment, and over 8 s after the
+//     process started in any case; the hook's registered timeout is 10 s.
 //
 // The bearer token is NEVER stored here. It lives in exactly one place in the
 // container — the `claude mcp add` registration in ~/.claude.json — and this
@@ -27,6 +28,43 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+
+/** One attempt at the upload. */
+const ATTEMPT_MS = 5_000;
+/** Attempts, and the time since the process started after which none is running. */
+const MAX_ATTEMPTS = 3;
+const DEADLINE_MS = 8_000;
+/** The longest Retry-After, in seconds, that is waited for; and the one meant by none. */
+const MAX_RETRY_AFTER_S = 3;
+const DEFAULT_RETRY_AFTER_S = 2;
+
+/**
+ * How long to wait before sending again, in ms, or null when this answer is not
+ * to be retried: only a 429 or a 503 whose Retry-After is short. A longer one,
+ * or one that is not a number of seconds, is more than this hook has.
+ */
+function retryDelay(res) {
+  if (res.status !== 429 && res.status !== 503) return null;
+  const header = (res.headers.get('retry-after') ?? '').trim();
+  if (header && !/^\d+$/.test(header)) return null;
+  const seconds = header ? Number(header) : DEFAULT_RETRY_AFTER_S;
+  return seconds <= MAX_RETRY_AFTER_S ? seconds * 1000 : null;
+}
+
+/**
+ * fetch(), sent again while the answer asks for a short wait: at most
+ * MAX_ATTEMPTS times, and with every wait and attempt over by DEADLINE_MS. The
+ * last answer is returned. A request that throws is not sent again.
+ */
+async function fetchRetrying(url, init) {
+  for (let attempt = 1; ; attempt += 1) {
+    const left = Math.max(1, Math.floor(DEADLINE_MS - performance.now()));
+    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(Math.min(ATTEMPT_MS, left)) });
+    const delay = retryDelay(res);
+    if (delay === null || attempt >= MAX_ATTEMPTS || performance.now() + delay >= DEADLINE_MS) return res;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
 
 /**
  * One-line diagnostic, on stderr and never stdout: SessionEnd stdout is
@@ -214,7 +252,7 @@ async function main() {
   url.searchParams.set('session', sessionId);
   const version = hookVersion();
   try {
-    const res = await fetch(url, {
+    const res = await fetchRetrying(url, {
       method: 'POST',
       headers: {
         Authorization: gateway.authorization,
@@ -227,7 +265,6 @@ async function main() {
       // A redirect is a failure and is never followed: the transcript, the
       // project and possibly the token would go wherever it points.
       redirect: 'error',
-      signal: AbortSignal.timeout(5000),
     });
 
     // A rejected upload leaves no trace on the host — the request never reached
@@ -238,7 +275,7 @@ async function main() {
     if (!res.ok) note(`jarilo-capture: gateway refused the transcript (HTTP ${res.status})`);
   } catch (err) {
     // Gateway down, token rotated, bridge unreachable — all the same from here.
-    // There is no retry: the host is the only place that can recover, and it
+    // There is no retry of this: the host is the only place that can recover, and it
     // cannot recover a transcript it never received. Still worth one line.
     // Without the query: a kept parameter is the registration's own business.
     const { origin, pathname } = gateway.ingestUrl;

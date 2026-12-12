@@ -38,7 +38,7 @@
 // Two routes, both POST, both behind a bearer token that says who is calling:
 //
 //   /mcp     — MCP requests, stateless, one server per request, 1 MB body cap,
-//              at most 64 in flight (one more: 503).
+//              at most 16 in flight per owner and 64 in all (one more: 503).
 //   /ingest  — a container's session transcript, queued for the same extractor
 //              host sessions use, 25 MB body cap, at most 4 being received per
 //              owner and 16 in all (one more: 429). This is what makes sandbox
@@ -158,10 +158,19 @@ function giveBack(list: Map<string, number[]>, owner: string, at: number): void 
  */
 const UPLOADS_RECEIVING_PER_OWNER = 4;
 const UPLOADS_RECEIVING = 16;
+const MCP_IN_FLIGHT_PER_OWNER = 16;
 const MCP_IN_FLIGHT = 64;
+/**
+ * The Retry-After of a refusal for what is open at once, in seconds. Short: an
+ * upload being received is done in about a second, and the capture hook, which
+ * has ten in all, sends again only for a short one.
+ */
+const BUSY_RETRY_AFTER = '2';
 /** Per owner, and in all: uploads whose body is still arriving. */
 const receiving = new Map<string, number>();
 let receivingAll = 0;
+/** Per owner, and in all: /mcp requests being answered. */
+const calling = new Map<string, number>();
 let mcpInFlight = 0;
 
 /**
@@ -181,6 +190,27 @@ function takeUploadPlace(owner: string): (() => void) | null {
     const left = (receiving.get(owner) ?? 1) - 1;
     if (left > 0) receiving.set(owner, left);
     else receiving.delete(owner);
+  };
+}
+
+/**
+ * A place among the /mcp requests in flight, or null when there is none for this
+ * owner or for anyone. The function returned gives the place back, once. The
+ * per-owner limit is what keeps one caller from taking every place there is.
+ */
+function takeCallPlace(owner: string): (() => void) | null {
+  const own = calling.get(owner) ?? 0;
+  if (own >= MCP_IN_FLIGHT_PER_OWNER || mcpInFlight >= MCP_IN_FLIGHT) return null;
+  calling.set(owner, own + 1);
+  mcpInFlight += 1;
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    mcpInFlight -= 1;
+    const left = (calling.get(owner) ?? 1) - 1;
+    if (left > 0) calling.set(owner, left);
+    else calling.delete(owner);
   };
 }
 
@@ -433,7 +463,7 @@ async function handleIngest(
   if (!leave) {
     refusals.note('ingest refused: too many uploads at once', { owner });
     refuseUnread(req, res, 429, JSON.stringify({ error: 'Too many uploads at once; try again shortly' }),
-      { 'Retry-After': '10' });
+      { 'Retry-After': BUSY_RETRY_AFTER });
     return;
   }
   const slot = note(uploadsTaken, owner);
@@ -588,13 +618,17 @@ async function serve(
 
   // One more than the gateway holds open is turned away before its body is read.
   // The place is given back when the response closes, however that comes about.
-  if (mcpInFlight >= MCP_IN_FLIGHT) {
-    refusals.note('request refused: too many in flight', { limit: MCP_IN_FLIGHT });
-    refuseUnread(req, res, 503, jsonRpcError(-32000, 'The gateway is busy; try again shortly'));
+  const owner = currentOwner();
+  const leave = takeCallPlace(owner);
+  if (!leave) {
+    refusals.note('request refused: too many in flight', {
+      owner, limitPerOwner: MCP_IN_FLIGHT_PER_OWNER, limit: MCP_IN_FLIGHT,
+    });
+    refuseUnread(req, res, 503, jsonRpcError(-32000, 'The gateway is busy; try again shortly'),
+      { 'Retry-After': BUSY_RETRY_AFTER });
     return;
   }
-  mcpInFlight += 1;
-  res.once('close', () => { mcpInFlight -= 1; });
+  res.once('close', leave);
 
   // Which project this caller's session is: the one its header names, else the
   // one its directory is. Node lowercases incoming header names. Absent or

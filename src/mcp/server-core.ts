@@ -28,7 +28,7 @@ import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
-import { ensureCollection, storeMemory, searchMemories, searchEpisodes, searchByTimeRange, findNearDuplicate, touchMemory, patternIdsAmong, LOG_CONTENT_LIMIT } from '../memory/store.js';
+import { ensureCollection, storeMemory, searchMemories, searchEpisodes, searchByTimeRange, findNearDuplicate, touchMemory, patternIdsAmong } from '../memory/store.js';
 import { embed } from '../memory/embeddings.js';
 import { updateGoal, createOrUpdateGoal } from '../memory/goals.js';
 import {
@@ -49,7 +49,7 @@ import { projectNameFromPath } from '../project.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { GOAL_TAGS, TEAM_LEGEND, oneLine, originMark, quoteOf, shownContent, shownTags, stateMark } from '../types/memory.js';
 import { createLogger } from '../logger.js';
-import { projectNameFromBase, sanitizeProject } from './gateway-ingest.js';
+import { forLog, LOG_TEXT_CHARS, projectNameFromBase, sanitizeProject } from './gateway-ingest.js';
 
 const log = createLogger('mcp');
 
@@ -58,6 +58,24 @@ const POINT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 
 /** The one refusal of an id-addressed call: no such id, not yours, or another project's. */
 const NO_SUCH_HERE = 'No memory with that id in this project.';
+
+/**
+ * A caller's arguments as they may be logged: text cut to LOG_TEXT_CHARS,
+ * saying how long it was; a list as its length and its first three items; an
+ * object value by value. Every log line of this file that carries an argument,
+ * or a part of one, is built with it: an argument can be as large as the
+ * request. It bounds what is logged and does not make anything safe to log.
+ */
+function forLogArgs(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value.length > LOG_TEXT_CHARS ? `${forLog(value)}… [cut; ${value.length} characters]` : value;
+  }
+  if (Array.isArray(value)) return { length: value.length, first: value.slice(0, 3).map(forLogArgs) };
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, forLogArgs(item)]));
+  }
+  return value;
+}
 
 // ─── Project Detection ──────────────────────────────────────────────
 // Which project a memory belongs to, from strongest signal to weakest:
@@ -306,11 +324,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       // favour of the session's own, as a write that names it is.
       const asked = resolveProject(project, defaultProject);
       const resolvedProject = projectNamed(detectProject(defaultProject), asked) ?? detectProject(defaultProject);
-      log.info('memory_load called', {
-        currentTask: currentTask.slice(0, LOG_CONTENT_LIMIT),
-        project: resolvedProject,
-        format: format ?? 'full',
-      });
+      log.info('memory_load called', forLogArgs({ currentTask, project: resolvedProject, format: format ?? 'full' }));
       await ensureCollection();
 
       // The bundle format exists for the inject hook over the gateway, and the
@@ -323,15 +337,19 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       if (format === 'bundle') {
         // What is SHOWN is decided by the session's own project, not by the
         // `project` parameter: any session can say a name.
+        // Exemplar vectors are about 6 KB each and only tier-2 matching reads
+        // them, which never runs on a gateway's clients: left in, they are what
+        // can push an answer past the most the inject hook reads.
         const bundle = await buildContextBundle(currentTask, 20, resolvedProject, {
           consolidate: false, sessionProject: sessionProjectOf(defaultProject) ?? null,
+          exemplarVectors: !IS_GATEWAY,
         });
-        log.info('memory_load returning bundle', {
+        log.info('memory_load returning bundle', forLogArgs({
           compactLength: bundle.compact.length,
           fullLength: bundle.full.length,
           patternsLength: bundle.patterns.length,
           project: resolvedProject,
-        });
+        }));
         // The patterns snapshot is the THIRD part, appended rather than
         // inserted: a v0.3.6 hook reads parts[0] and parts[1] and ignores the
         // rest, so an old container keeps working against this gateway.
@@ -345,7 +363,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       }
 
       const context = await buildContextWindow(currentTask, 20, resolvedProject, sessionProjectOf(defaultProject) ?? null);
-      log.info('memory_load returning', { contextLength: context.length, project: resolvedProject });
+      log.info('memory_load returning', forLogArgs({ contextLength: context.length, project: resolvedProject }));
       return { content: [{ type: 'text' as const, text: context }] };
     },
   );
@@ -387,7 +405,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       // The memory is saved as the fact it is; the answer says how to make it a goal.
       const goalTagged = tags.some((t) => t.startsWith('goal:'));
       const resolvedTags = ensureProjectTag(tags.filter((t) => !t.startsWith('goal:')), undefined, defaultProject);
-      log.info('memory_save called', { tier, tags: resolvedTags, importance, sentiment, supersedes });
+      log.info('memory_save called', forLogArgs({ tier, tags: resolvedTags, importance, sentiment, supersedes }));
       await ensureCollection();
       // Which of the named ids this session may change: only those are replaced,
       // and only those are reported as replaced.
@@ -457,11 +475,11 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
           // refinement, or a genuinely separate fact — and only the caller knows
           // which. Silently dropping it is what made corrections impossible, so
           // hand back the target and the two ways forward.
-          log.info('memory_save near-duplicate needs arbitration', {
+          log.info('memory_save near-duplicate needs arbitration', forLogArgs({
             existingId: duplicate.memory.id,
             score: duplicate.score,
-            content: content.slice(0, LOG_CONTENT_LIMIT),
-          });
+            content,
+          }));
           // On one line and with its mark: the caller is about to be told how to
           // REPLACE this memory, and should first see whether it is one of their
           // own or something a page said.
@@ -524,7 +542,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       maxHops: z.number().int().min(1).max(3).optional().describe('Link-following depth when followLinks=true (default 1)'),
     },
     async ({ query, topK, followLinks, maxHops }) => {
-      log.info('memory_search called', { query: query.slice(0, LOG_CONTENT_LIMIT), topK, followLinks, maxHops });
+      log.info('memory_search called', forLogArgs({ query, topK, followLinks, maxHops }));
       await ensureCollection();
       // Private projects: a tool answers for the project of the session that
       // calls it — its directory, or the gateway header — never for one named
@@ -590,7 +608,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       topK: z.number().int().min(1).max(20).optional().describe('Number of results (default 5)'),
     },
     async ({ query, topK }) => {
-      log.info('memory_episodes called', { query: query.slice(0, LOG_CONTENT_LIMIT), topK });
+      log.info('memory_episodes called', forLogArgs({ query, topK }));
       await ensureCollection();
       const results = await searchEpisodes(query, topK ?? 5, { visibleTo: sessionProjectOf(defaultProject) ?? null });
 
@@ -643,7 +661,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       surprises: z.array(z.string()).optional().describe('Things that were unexpected or challenged prior assumptions'),
     },
     async ({ sessionId, memories, sessionSummary, keyDecisions, newFacts, sentiment, mood, turningPoints, surprises }) => {
-      log.info('memory_consolidate called', { sessionId, count: memories.length, hasEpisode: !!sessionSummary });
+      log.info('memory_consolidate called', forLogArgs({ sessionId, count: memories.length, hasEpisode: !!sessionSummary }));
       await ensureCollection();
 
       // Asked once for every id named, before anything is written.
@@ -717,7 +735,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       query: z.string().optional().describe('Optional query to assess retrieval confidence and familiarity for'),
     },
     async ({ query }) => {
-      log.info('memory_intuition called', { query: query?.slice(0, LOG_CONTENT_LIMIT) });
+      log.info('memory_intuition called', forLogArgs({ query }));
       await ensureCollection();
       // The explicit tool gets everything, including the signals injection
       // deliberately omits: recurring patterns and the unfiltered fading list.
@@ -751,7 +769,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       scope: z.enum(['full', 'recent']).optional().describe('Scope: "full" scans all memories, "recent" (default) scans last 7 days'),
     },
     async ({ scope }) => {
-      log.info('memory_reflect called', { scope });
+      log.info('memory_reflect called', forLogArgs({ scope }));
       await ensureCollection();
       const report = await generateReflectionReport(scope as 'full' | 'recent' ?? 'recent', sessionProjectOf(defaultProject) ?? null);
       const formatted = formatReflectionReport(report);
@@ -770,7 +788,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       query: z.string().optional().describe('Optional semantic query to filter results within the time range'),
     },
     async ({ startDate, endDate, query }) => {
-      log.info('memory_timeline called', { startDate, endDate, query });
+      log.info('memory_timeline called', forLogArgs({ startDate, endDate, query }));
       await ensureCollection();
       const results = await searchByTimeRange(startDate, endDate, query, {
         includeShared: true, visibleTo: sessionProjectOf(defaultProject) ?? null,
@@ -812,7 +830,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       strength: z.number().min(0).max(1).optional().describe('Link strength 0.0–1.0 (default 0.7)'),
     },
     async ({ sourceId, targetId, linkType, strength }) => {
-      log.info('memory_link called', { sourceId, targetId, linkType, strength });
+      log.info('memory_link called', forLogArgs({ sourceId, targetId, linkType, strength }));
       // Both ends must be records this session may change. The link graph is one
       // namespace for everyone who uses the store, and retrieval follows links: a
       // link onto a record other people are shown puts the linked text in front
@@ -872,7 +890,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       project: z.string().optional().describe('Project this goal belongs to (auto-detected if omitted)'),
     },
     async ({ description, status, progress, goalId, project }) => {
-      log.info('memory_goal called', { status, goalId, description: description.slice(0, LOG_CONTENT_LIMIT) });
+      log.info('memory_goal called', forLogArgs({ status, goalId, description }));
       await ensureCollection();
 
       if (goalId) {
@@ -953,7 +971,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       verbose: z.boolean().optional().describe('list only: include cues, reaction, exemplars and links'),
     },
     async ({ action, name, patternId, description, cues, reaction, exemplars, links, project, verbose }) => {
-      log.info('memory_pattern called', { action, name, patternId });
+      log.info('memory_pattern called', forLogArgs({ action, name, patternId }));
       await ensureCollection();
 
       const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
@@ -996,9 +1014,10 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
             reaction: reaction ?? '',
             exemplars,
             links,
-            // A project named here is held to the rule every other write is,
-            // and a private project's session files the pattern under it.
-            project,
+            // A project named here is held to the rule every other write is
+            // (one that is no project name is ignored), and a private
+            // project's session files the pattern under it.
+            project: isProjectName(project) ? project : undefined,
             sessionProject: detectProject(defaultProject),
           });
           return text(`Pattern created: ${label(created)} — ${created.cues.length} cue(s), `
@@ -1047,7 +1066,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       + 'never an episode, a goal or a pattern. Call this only when the user asks for something to be shared with the team.',
     { id: z.string().describe('Id of your memory to publish (from memory_save, memory_search or the injected context)') },
     async ({ id }) => {
-      log.info('memory_share called', { id });
+      log.info('memory_share called', forLogArgs({ id }));
       await ensureCollection();
       // Publishing marks the source as published: a change to it, so it is
       // asked like every other change made by id.
@@ -1077,7 +1096,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       + "The publisher's own private memory is not touched.",
     { id: z.string().describe('Id of the team record, or of your own memory it was published from') },
     async ({ id }) => {
-      log.info('memory_unshare called', { id });
+      log.info('memory_unshare called', forLogArgs({ id }));
       await ensureCollection();
       const elsewhere = new Error(NO_SUCH_HERE);
       // Withdrawing changes the memory the record was published from, so it is

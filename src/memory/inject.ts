@@ -1144,13 +1144,13 @@ export interface ContextBundle {
 }
 
 /** One pattern as the hook sees it. Key order is fixed: the snapshot must be
- *  byte-identical whichever mode fetched it. */
+ *  byte-identical whichever mode fetched it, the vectors aside. */
 export interface PatternSnapshotEntry {
   name: string;
   cues: string[];
   reaction: string;
   links: string[];
-  /** Present only when the pattern has exemplars (tier 2 anchors). */
+  /** Present only when the pattern has exemplars (tier 2 anchors), and never from a gateway. */
   exemplarVectors?: number[][];
 }
 
@@ -1166,8 +1166,15 @@ export interface PatternSnapshotEntry {
  *
  * A failed fetch is NOT a failed injection — the session's memory is fine, only
  * the tripwire is off — so it degrades to an empty list rather than throwing.
+ *
+ * `exemplarVectors: false` leaves the vectors out, for a caller that will not
+ * match against them.
  */
-export async function patternsSnapshot(visibleTo?: string | null, privates?: readonly string[]): Promise<string> {
+export async function patternsSnapshot(
+  visibleTo?: string | null,
+  privates?: readonly string[],
+  exemplarVectors = true,
+): Promise<string> {
   try {
     const active = await listPatterns({ status: 'active', visibleTo, privates });
     const entries: PatternSnapshotEntry[] = active.map((p) => ({
@@ -1179,7 +1186,7 @@ export async function patternsSnapshot(visibleTo?: string | null, privates?: rea
       // the hook parses the snapshot on every prompt, and containers receive it
       // too. Cosine at this precision moves in the 4th decimal — far below the
       // threshold's resolution. Both modes round identically, so parity holds.
-      ...(p.exemplarVectors.length
+      ...(exemplarVectors && p.exemplarVectors.length
         ? { exemplarVectors: p.exemplarVectors.map((v) => v.map((x) => Math.round(x * 1e4) / 1e4)) }
         : {}),
     }));
@@ -1203,6 +1210,8 @@ export interface BundleOptions {
    * projects' records may be shown; `null` is a session with no project.
    */
   sessionProject?: string | null;
+  /** FALSE leaves the exemplar vectors out of the patterns snapshot: a gateway's answer. */
+  exemplarVectors?: boolean;
 }
 
 /**
@@ -1223,7 +1232,7 @@ export async function buildContextBundle(
   const privates = privateProjects();
   const [parts, patterns] = await Promise.all([
     gatherContext(sessionQuery, topK, project, opts.consolidate ?? true, opts.sessionProject, privates),
-    patternsSnapshot(servedSession(project, opts.sessionProject), privates),
+    patternsSnapshot(servedSession(project, opts.sessionProject), privates, opts.exemplarVectors ?? true),
   ]);
   return {
     full: renderFull(parts),

@@ -288,17 +288,34 @@ export const LOG_TEXT_CHARS = 300;
 
 export const forLog = (text: string): string => text.slice(0, LOG_TEXT_CHARS);
 
+/** A directory or file name, as far as a path is recognised by one. */
+const PATH_NAME = '[\\p{L}\\p{M}\\p{N}._~-]+';
+
 /**
- * A tool's error text as its caller may see it: the head of it, with every run
- * that looks like an absolute path (`/…`, or a drive letter and `:\`), up to
- * the next whitespace or quote, replaced by `<path>`.
+ * An absolute path: `/name/name`, or a drive letter, `:\` and `name\name`, and
+ * then whatever follows up to the next whitespace or quote. A run of slashes is
+ * one separator. A single name is not a path, so a regular expression quoted in
+ * a refusal is left as it is.
+ *
+ * A match may begin only where a run of slashes does, or the pass over a long
+ * run would start again at each of its characters.
+ */
+const HOST_PATH = new RegExp(
+  `(?<!/)(?:/+${PATH_NAME}/+|/*[A-Za-z]:\\\\+${PATH_NAME}[\\\\/]+)`
+    + `[\\p{L}\\p{M}\\p{N}._~-][^\\s'"\`]*`,
+  'gu',
+);
+
+/**
+ * A tool's error text as its caller may see it: the head of it, with every
+ * absolute path (HOST_PATH) replaced by `<path>`.
  *
  * The text quotes the caller — an unknown tool's name is in it — so it is cut
- * first, and the pattern is one repetition of one character class with nothing
- * after it: there is nothing to backtrack into, and the pass is linear.
+ * first. Neighbouring repetitions of the pattern share no character, so there
+ * is nothing to backtrack into, and the pass is linear.
  */
 export function withoutHostPaths(text: string): string {
-  return text.slice(0, ERROR_ANSWER_CHARS).replace(/(?:[A-Za-z]:\\|\/)[^\s'"`]*/g, '<path>');
+  return text.slice(0, ERROR_ANSWER_CHARS).replace(HOST_PATH, '<path>');
 }
 
 /** How many refused requests are logged one by one within a minute. */

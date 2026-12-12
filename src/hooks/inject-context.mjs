@@ -148,6 +148,8 @@ const REMEDIES = {
     + 'container — {operator} needs to start it there.',
   registration: 'This session\'s jarilo MCP registration is incomplete; it needs re-registering '
     + 'with `claude mcp add` (or the container installer re-run).',
+  // 429 and 503: the gateway's own refusals for too much at once.
+  'gateway busy': 'The Jarilo gateway is overloaded or starting; the next session will try again.',
   'gateway response too large': 'The gateway answered with more than 2 MB, which this hook does not read; '
     + 'the registration may point at something that is not the Jarilo gateway.',
 };
@@ -947,7 +949,9 @@ async function fetchGateway(payload, query) {
   if (!res.ok) {
     // A 401 after a token rotation and a 404 after a route change look identical
     // from the session's side — silence — so say which one it was.
-    throw fail(`gateway HTTP ${res.status}`, `gateway answered HTTP ${res.status}`);
+    // A busy gateway is not a stale token, and gets a category of its own.
+    const category = res.status === 429 || res.status === 503 ? 'gateway busy' : `gateway HTTP ${res.status}`;
+    throw fail(category, `gateway answered HTTP ${res.status}`);
   }
 
   const parsed = parseRpcResponse(res.headers.get('content-type') ?? '', await readResponse(res));

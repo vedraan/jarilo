@@ -432,7 +432,8 @@ async function testRequests(kit: TestKit, dir: string): Promise<void> {
     const stall = await gateway.tool(`EAA '${'/'.repeat(200_000)}`, {});
     const took = Math.round(performance.now() - began);
     kit.assert(stall.status === 200 && took < 1_000, `a tool name of 200,000 slashes is answered in under a second (${took} ms)`);
-    kit.assert(stall.raw.length < 1_000 && stall.raw.includes('<path>'), `with the path taken out (${stall.raw.length} bytes)`);
+    kit.assert(stall.raw.length < 2_500 && stall.raw.includes("EAA '////") && !stall.raw.includes('<path>'),
+      `cut to its beginning, and a run of slashes with no name is no path (${stall.raw.length} bytes)`);
     began = performance.now();
     const next = await gateway.tool('nothing_of_the_kind', {});
     kit.assert(next.status === 200 && performance.now() - began < 1_000, `and the next request is answered too (${next.status})`);
@@ -440,7 +441,7 @@ async function testRequests(kit: TestKit, dir: string): Promise<void> {
     const quoting = await gateway.tool("x '/home/someone/x' 'C:\\Users\\x'", {});
     kit.assert(quoting.raw.split('<path>').length === 3 && !quoting.raw.includes('/home/someone') && !quoting.raw.includes('Users'),
       `an error text quoting two paths goes out with <path> twice (${quoting.raw.slice(0, 200)})`);
-    await gateway.tool(`/zz-long ${'q'.repeat(5_000)}`, {});
+    await gateway.tool(`/zz/long ${'q'.repeat(5_000)}`, {});
     const logged = lines(gateway.log).filter((l) => l.includes('a tool failed'));
     kit.assert(logged.length > 0 && logged.every((l) => l.length < 500),
       `no log line holds more than 300 characters of it (${logged.map((l) => l.length)})`);
@@ -574,11 +575,12 @@ async function testInFlight(kit: TestKit, dir: string): Promise<void> {
     for (const r of again) r.abort();
 
     // ── /mcp ──
-    const calling = () => { const one = stalled(gateway.port, '/mcp', gateway.token); open.push(one); return one; };
+    const calling = (token: string) => { const one = stalled(gateway.port, '/mcp', token); open.push(one); return one; };
+    const holders = [gateway.token, ...users.slice(0, 3)];
     for (let round = 1; round <= 2; round += 1) {
-      const calls = Array.from({ length: 64 }, calling);
+      const calls = holders.flatMap((token) => Array.from({ length: 16 }, () => calling(token)));
       await sleep(1_000);
-      const more = calling();
+      const more = calling(users[3]);
       await until(() => more.state.status !== undefined, 5_000);
       kit.assert(calls.every((r) => r.state.status === undefined) && more.state.status === 503,
         round === 1

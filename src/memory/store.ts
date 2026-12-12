@@ -21,9 +21,9 @@ import { DUPLICATE_SIMILARITY } from '../types/memory.js';
 
 const log = createLogger('store');
 
-/** Max characters of memory content to include in log lines. Set very high
- *  for human debugging — truncation is a safety net, not a normal occurrence. */
-export const LOG_CONTENT_LIMIT = 20000;
+/** Max characters of memory content, or of a query, to include in a log line.
+ *  The text can be a gateway caller's, and as large as the request. */
+export const LOG_CONTENT_LIMIT = 300;
 
 // Points are read and written through `db` (src/memory/db.ts), which scopes every
 // operation to the current owner. `rawQdrant()` is for collection administration
