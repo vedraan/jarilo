@@ -5813,6 +5813,33 @@ async function testGatewayIdentities() {
     await until(() => /run session=gwid-bob-0001 status=/.test(gatewayLog()), 90_000);
     const indigo = (await records()).filter((r) => r.content.includes('indigo'));
     assert(indigo.length === 1 && indigo[0].owner === 'bob', `bob's upload is extracted as bob's (owner ${JSON.stringify(indigo.map((r) => r.owner))})`);
+
+    // ── publishing and withdrawing, over HTTP, between the same two people ──
+    const shared = await tool(ann.token, 'memory_share', { id: savedId });
+    const teamId = /^Published to the team space as ([0-9a-f-]{36})/.exec(shared.text)?.[1] ?? '';
+    assert(shared.status === 200 && !!teamId, `ann publishes her memory through the gateway (${shared.text.slice(0, 60)})`);
+    const bobFinds = await tool(bob.token, 'memory_search', question);
+    assert(bobFinds.text.includes('(team: ann) The amber ledger is kept in the oak drawer.'),
+      `bob now finds it, marked as hers (${bobFinds.text.slice(0, 90)})`);
+    const bobTold = await runInjectHook('gateway',
+      { session_id: 'gwid-inject-bob-2', prompt: 'where is the amber ledger kept', cwd: '/workspace/gwteam' },
+      { TMPDIR: tmp, HOME: bobHome });
+    assert(contextOf(bobTold).includes('(team: ann) The amber ledger is kept in the oak drawer.'),
+      `and his next session is told it, marked (${contextOf(bobTold).slice(0, 80)})`);
+    let shownLog = '';
+    try {
+      shownLog = readFileSync(join(gatewayHome, 'shown.log'), 'utf8');
+    } catch {
+      // Asserted on below: an absent log fails the assertion.
+    }
+    assert(shownLog.includes('"owner":"bob"') && shownLog.includes(teamId) && !shownLog.includes('amber ledger'),
+      'the gateway recorded that bob was shown it, by id and without its content');
+    const bobWithdraws = await tool(bob.token, 'memory_unshare', { id: teamId });
+    assert(bobWithdraws.text.includes('only they or an admin'), 'bob, who is neither the publisher nor an admin, cannot withdraw it');
+    const operatorWithdraws = await tool(operatorToken, 'memory_unshare', { id: teamId });
+    assert(operatorWithdraws.text.includes('Withdrawn from the team space')
+      && !(await tool(bob.token, 'memory_search', question)).text.includes('oak drawer'),
+      "the operator's token is an admin's and can; after that bob no longer finds it");
   } finally {
     if (gateway.exitCode === null) {
       gateway.kill('SIGTERM');
