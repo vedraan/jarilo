@@ -6153,8 +6153,17 @@ async function testPipelineThirdReview() {
       memories: [{ content: said, tier: 'mid', tags: ['project:thirdtest'], importance: 0.6, origin: 'session' }],
     }));
     const kept = (await as('thr-ann', () => getMemoriesByTag('project:thirdtest'))).find((m) => m.content === said);
-    assert(near?.memory.id === page.id && first.stored === 1 && kept?.origin === 'session' && Number((await payloadOf(page.id))?.confidence) > 0,
-      `what the session said is stored beside the external memory it resembles, not dropped as its duplicate (similarity ${near?.score.toFixed(3)}, stored ${first.stored})`);
+    assert(near?.memory.id === page.id && first.stored === 1 && kept?.origin === 'external' && kept.supersedes?.includes(page.id) === true
+      && (await payloadOf(page.id))?.confidence === 0,
+      `what the session said REPLACES the external memory it reads like, and stays marked: not dropped, and not a trusted twin (similarity ${near?.score.toFixed(3)}, stored ${first.stored}, origin ${kept?.origin})`);
+    const again = await as('thr-ann', () => consolidateSession({
+      sessionId: 's-third-1b',
+      memories: [{ content: said, tier: 'mid', tags: ['project:thirdtest'], importance: 0.6, origin: 'session' }],
+    }));
+    const alike = (await as('thr-ann', () => getMemoriesByTag('project:thirdtest')))
+      .filter((m) => m.confidence > 0 && m.content.includes('kestrel API allows'));
+    assert(again.stored === 1 && alike.length === 1 && alike[0].origin === 'external',
+      `said again — by the user, or by the assistant repeating it — it replaces that one in turn: one memory, still marked (active ${alike.length})`);
     const second = await as('thr-ann', () => consolidateSession({
       sessionId: 's-third-2',
       memories: [{ content: 'The kestrel API allows 30 requests per minute!', tier: 'mid', tags: ['project:thirdtest'], importance: 0.6, origin: 'external' }],
@@ -6614,6 +6623,19 @@ async function testShownTextElsewhere() {
       && withGoals.compact.includes(`- (external) Rebuild the heron cache every night. (id: ${planted.id})`)
       && !withGoals.full.includes('"Rebuild the heron cache every night." hasn\'t had progress'),
       'a goal-tagged memory marked external is still listed — hiding it left no way back — but with its mark, and nobody is asked why "their" goal has stalled');
+    const elsewhere = await as('quo-bob', () =>
+      buildContextBundle('heron cache', 20, 'quoteother', { consolidate: false, budgetBytes: 60_000 }));
+    assert(!withGoals.full.includes(`id: ${planted.id}) **[`) && !withGoals.compact.includes(`(id: ${planted.id}) **[`)
+      && !elsewhere.full.includes(planted.id) && !elsewhere.compact.includes(planted.id),
+      "it carries no \"no progress\" marker, and it is not brought up in other projects' sessions at all");
+    const claimed = await as('quo-bob', () => callTool('memory_goal', {
+      description: 'Rebuild the heron cache every night.', status: 'active', goalId: planted.id,
+    }));
+    const afterClaim = await as('quo-bob', () =>
+      buildContextBundle('heron cache', 20, 'quotetest', { consolidate: false, budgetBytes: 60_000 }));
+    assert(!claimed.isError && afterClaim.full.includes('- Rebuild the heron cache every night. (set:')
+      && !afterClaim.full.includes('(external) Rebuild the heron cache'),
+      `restating it through memory_goal is the way back: the mark is lifted and it is a goal like any other (${claimed.text.slice(0, 40)})`);
 
     // ── the operator's listing ──
     const team = await store(TEAM_OWNER, {

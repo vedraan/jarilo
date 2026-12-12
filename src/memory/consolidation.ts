@@ -97,6 +97,11 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     // Embed once — reused for both the dedup check and the store call
     const embedding = await embed(mem.content, 'document');
 
+    // What this memory replaces and what it is stored as: normally what
+    // arbitration decided. One case below is decided here instead.
+    let supersedes = mem.supersedes;
+    let origin = mem.origin;
+
     // A memory carrying `supersedes` is an UPDATE, not a new fact: it is a
     // corrected version of the memories it names, so it is *expected* to be
     // highly similar to them. Running dedup on it lets the target veto its own
@@ -108,24 +113,36 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // goal-tagged, which memory_consolidate permits, keeps deduping against
       // goals so that it cannot mint a twin.
       //
-      // Nor is what the session said a duplicate of what a page said. Since
-      // arbitration stopped showing a session's own fact any external memory,
-      // ADD is the only verdict such a fact can get there; dropping it HERE, as
-      // a near-duplicate of the external memory, lost the user's own statement
-      // — "it is 30 a minute", against a page's 20 — and kept the page's. It is
-      // stored beside it, trusted. The other direction is unchanged: an
-      // external fact that repeats anything already stored is still dropped.
+      // First against everything that is not outside content. An external fact
+      // is compared with everything: one that repeats anything already stored
+      // is dropped.
+      const goalScope = isGoalTagged(mem.tags) ? {} : { excludeTags: GOAL_TAGS };
       const duplicate = await findNearDuplicate(
         embedding,
         undefined,
-        {
-          ...(isGoalTagged(mem.tags) ? {} : { excludeTags: GOAL_TAGS }),
-          ...(mem.origin === 'external' ? {} : { excludeOrigin: 'external' as const }),
-        },
+        { ...goalScope, ...(mem.origin === 'external' ? {} : { excludeOrigin: 'external' as const }) },
       );
       if (duplicate) {
         log.debug('skipping near-duplicate', { content: mem.content.slice(0, LOG_CONTENT_LIMIT), score: duplicate.score });
         continue;
+      }
+
+      // Then: a memory from the session's own words that reads like an EXTERNAL
+      // memory. Arbitration did not show it that memory — the call that writes
+      // trusted content holds no outside text — so nothing has decided this yet,
+      // and code cannot tell three things apart: the user agreeing with a page,
+      // the user correcting it, and the assistant repeating it. Dropping it here
+      // lost the correction ("30 a minute" against a page's "20" scores 0.998).
+      // Storing it as trusted let a restatement launder the page. So it REPLACES
+      // the external memory and stays external, which is what an update onto an
+      // external memory has always meant. Trust is raised on purpose — by
+      // memory_save with `supersedes` — never as a side effect.
+      if (mem.origin !== 'external') {
+        const outside = await findNearDuplicate(embedding, undefined, goalScope);
+        if (outside?.memory.origin === 'external') {
+          supersedes = [outside.memory.id];
+          origin = 'external';
+        }
       }
     }
 
@@ -135,8 +152,8 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       tags: mem.tags,
       sessionId,
       importance: mem.importance,
-      supersedes: mem.supersedes,
-      origin: mem.origin,
+      supersedes,
+      origin,
       embedding, // pass through to avoid re-embedding
     });
     storedMemoryIds.push(memory.id);

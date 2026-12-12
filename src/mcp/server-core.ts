@@ -719,6 +719,19 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
   // goal:{status} tags, but this tool reduces friction for creating and
   // updating them. Goals are surfaced at every session start in the
   // Active Goals section.
+  // Setting or restating a goal through this tool is the deliberate act that
+  // makes it the user's. If the record it landed on had been marked external by
+  // the pipeline — saved through memory_save with a goal tag, after an outside
+  // read — the mark is lifted here, as memory_save with `supersedes` raises
+  // trust. The key is REMOVED rather than set to `tool`: the session that saved
+  // the record may be attributed again, and attribution touches only `tool`.
+  const claimGoal = async (id: string): Promise<void> => {
+    const [point] = await db.retrieve({ ids: [id], with_payload: true, with_vector: false });
+    if ((point?.payload as Record<string, unknown> | undefined)?.origin === 'external') {
+      await db.setPayload({ points: [id], payload: { origin: null }, wait: true });
+    }
+  };
+
   server.tool(
     'memory_goal',
     'Create or update a goal. Goals persist across sessions and are surfaced at every session start for accountability. ' +
@@ -746,6 +759,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
             }],
           };
         }
+        await claimGoal(updated.id);
         return {
           content: [{
             type: 'text' as const,
@@ -761,6 +775,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         tags: ensureProjectTag([`goal:${status}`], project, defaultProject),
       });
 
+      await claimGoal(result.id);
       return {
         content: [{
           type: 'text' as const,

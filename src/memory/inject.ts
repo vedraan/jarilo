@@ -299,7 +299,9 @@ function formatGoals(goals: Memory[]): string | null {
     const idle = daysSinceProgress(goal, now);
 
     let staleness = '';
-    if (idle >= 30) {
+    if (goal.origin === 'external') {
+      // Listed with its mark. Nobody is to be asked why it has not moved.
+    } else if (idle >= 30) {
       staleness = ` **[${idle} days without progress — ask if this should be kept or abandoned]**`;
     } else if (idle >= 7) {
       staleness = ` **[${idle} days without progress — ask what's blocking progress]**`;
@@ -644,7 +646,9 @@ export async function gatherContext(
       // The dropped goals are not discarded: the stalled ones come back as the
       // compact cross-project accountability view further down.
       const kept = new Set(goals.map((g) => g.id));
-      otherGoals = allGoals.filter((g) => !kept.has(g.id));
+      // Not the goal-tagged memories the pipeline marked external: those are
+      // listed, with their mark, in their own project's sessions and nowhere else.
+      otherGoals = allGoals.filter((g) => !kept.has(g.id) && g.origin !== 'external');
       log.debug('goals scoped to project', { project, kept: goals.length, elsewhere: otherGoals.length });
     }
   } catch (err) {
@@ -869,7 +873,7 @@ function compactGoals(goals: Memory[], now: number): string | null {
 
   const lines = shown.map((goal) => {
     const idle = daysSinceProgress(goal, now);
-    const staleness = idle >= 7 ? ` **[${idle}d no progress]**` : '';
+    const staleness = idle >= 7 && goal.origin !== 'external' ? ` **[${idle}d no progress]**` : '';
     return `- ${originMark(goal)}${clip(shownContent(goal), COMPACT_GOAL_CHARS)} (id: ${goal.id})${staleness}`;
   });
 
