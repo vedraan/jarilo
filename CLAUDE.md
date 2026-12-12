@@ -69,7 +69,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1244 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1245 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -685,6 +685,10 @@ src/
   gone a quarter of a second later. The store never drops an index. The suite's index test does,
   to stand in for an old collection, so it runs after every test that takes a snapshot — keep it
   there. It killed one whole suite run with no Results line before it was understood
+- The version is written ONCE, in package.json (0.5.0 since owners, origins and team mode; the
+  docs name earlier releases up to v0.4.1). The MCP server reads it from there — the file sits
+  two directories above `server-core` in `src/` and `dist/` alike — and a test asserts the two
+  agree. Bump with `npm version <x> --no-git-tag-version`
 - A memory QUOTED anywhere is one line, with its mark. `quoteOf(m, max)` in types/memory.ts is
   for a memory's text inside a line ABOUT it — `memory_reflect` (contradictions, orphans,
   consolidation topics), the near-duplicate notice of `memory_save` (which offers to REPLACE the
@@ -721,7 +725,7 @@ src/
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1244 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1245 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
