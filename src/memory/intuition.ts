@@ -22,7 +22,7 @@ import type { Memory, MemorySearchResult } from '../types/memory.js';
 import { shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { currentOwner } from '../owner.js';
-import { hiddenFrom, hiddenProjectTags } from '../scope.js';
+import { asSeenBy, hiddenFrom, hiddenProjectTags } from '../scope.js';
 
 const log = createLogger('intuition');
 
@@ -314,7 +314,9 @@ export async function detectFadingTopics(
 ): Promise<FadingTopic[]> {
   const all = await getAllMemories(undefined, { withVector: false });
   const hidden = opts.visibleTo === undefined ? [] : hiddenProjectTags(opts.visibleTo);
-  const active = all.filter((m) => m.confidence > 0 && (m.kind ?? 'fact') === 'fact' && !hiddenFrom(opts.visibleTo, m, hidden));
+  const active = all
+    .filter((m) => m.confidence > 0 && (m.kind ?? 'fact') === 'fact' && !hiddenFrom(opts.visibleTo, m, hidden))
+    .map((m) => asSeenBy(opts.visibleTo, m, hidden));
 
   const clusters = new Map<string, Memory[]>();
   for (const mem of active) {

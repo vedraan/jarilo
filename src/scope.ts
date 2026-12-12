@@ -13,10 +13,18 @@
 //                 operator's command sets it; no save, no extraction and no
 //                 update can.
 //
-// This module only answers questions. What is SHOWN asks them: injection and
-// the read tools. So does whatever CHANGES a record for a session: the tools
-// that name an id, the goal fold, arbitration, consolidation. Maintenance —
-// promotion, pruning, purge, backup — never does, and sees everything.
+// This module only answers questions. Which one is asked depends on what is
+// about to happen to a record:
+//
+//   showing it    hiddenFrom(): may the session see it at all? And then
+//                 asSeenBy(): a released record is anonymous outside its
+//                 project. Both are asked where records are LOADED for a
+//                 session, so that no renderer has to remember either.
+//   changing it   sameDomain(): the tools that name an id, publishing to the
+//                 team, the goal fold, arbitration, what consolidation
+//                 replaces.
+//   neither       promotion, pruning, purge, backup and export see every
+//                 record, as stored.
 
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -76,6 +84,28 @@ export function privateProjects(): string[] {
  */
 export function isProjectName(name: unknown): name is string {
   return typeof name === 'string' && PROJECT_PATTERN.test(name) && name !== 'unknown';
+}
+
+/**
+ * A project name as a write is to carry it: one that equals a declared private
+ * project in everything but letter case is that project, spelled as declared.
+ * Tags are compared exactly, so any other spelling would be stored as an
+ * ordinary public project beside the private one. Every other name is returned
+ * as it came.
+ */
+export function declaredProjectName(name: string, privates: readonly string[] = privateProjects()): string {
+  if (privates.includes(name)) return name;
+  const lower = name.toLowerCase();
+  return privates.find((declared) => declared.toLowerCase() === lower) ?? name;
+}
+
+/** declaredProjectName() over `project:` tags. The same array when nothing needed rewriting. */
+export function declaredProjectTags(tags: string[]): string[] {
+  const privates = privateProjects();
+  const spelled = tags.map((tag) => (tag.startsWith('project:')
+    ? `project:${declaredProjectName(tag.slice('project:'.length), privates)}`
+    : tag));
+  return spelled.every((tag, i) => tag === tags[i]) ? tags : [...new Set(spelled)];
 }
 
 /**
@@ -174,26 +204,56 @@ export function domainConditions(sessionProject: string | null): {
  * project's directory or lies anywhere inside it, compared without regard to
  * case. A session's project is otherwise the name of the directory it runs in,
  * and a session started one level down would be a different, public project.
+ * Inside the directories of two of them, the deeper one decides.
  */
 export function privateProjectAt(cwd: string | null | undefined): string | undefined {
   if (!cwd) return undefined;
   const names = privateProjects();
   if (!names.length) return undefined;
   const parts = cwd.split(/[\\/]+/).filter(Boolean).map((part) => part.toLowerCase());
-  return names.find((name) => parts.includes(name.toLowerCase()));
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const name = names.find((declared) => declared.toLowerCase() === parts[i]);
+    if (name) return name;
+  }
+  return undefined;
+}
+
+/** What a private project is called wherever one of its records is shown outside it. */
+export const PRIVATE_LABEL = 'private';
+
+/**
+ * A private record's tags outside its project: the tag that names the project
+ * reads `project:private`, and the mark that released it is left off.
+ */
+function tagsShownTo(tags: readonly string[], hidden: readonly string[]): string[] {
+  return [...new Set(tags
+    .filter((tag) => !tag.startsWith(SCOPE_TAG_PREFIX))
+    .map((tag) => (hidden.includes(tag) ? `project:${PRIVATE_LABEL}` : tag)))];
 }
 
 /**
- * A record's tags as a session in `sessionProject` may see them. A RELEASED
- * record of a private project is shown everywhere, but not under its project's
- * name: the tag that names the project and the mark that released it are left
- * off. With no private project to hide, the tags are returned as they are.
+ * A loaded record as a session in `sessionProject` is to see it. A record of a
+ * private project other than the session's own reaches it only because it was
+ * released, and is shown anonymous: the project's tag reads `project:private`,
+ * `scope:*` tags are gone, and an episode's `project` reads `private`. Any other
+ * record is returned as it is.
+ *
+ * For what is about to be SHOWN, and after hiddenFrom() has had its say: what
+ * comes out no longer says which project it is in, so it must neither be asked
+ * about again nor written back. Pass `hidden` when asking about many records,
+ * or `[]` for a caller that is not a session.
  */
-export function tagsShownTo(
+export function asSeenBy<T extends { tags?: readonly string[]; project?: string }>(
   sessionProject: string | null | undefined,
-  tags: readonly string[],
+  record: T,
   hidden: readonly string[] = hiddenProjectTags(sessionProject),
-): string[] {
-  if (!hidden.length || !tags.some((tag) => hidden.includes(tag))) return [...tags];
-  return tags.filter((tag) => !hidden.includes(tag) && !tag.startsWith(SCOPE_TAG_PREFIX));
+): T {
+  if (!hidden.length) return record;
+  const byProject = record.project !== undefined && hidden.includes(`project:${record.project}`);
+  if (!byProject && !record.tags?.some((tag) => hidden.includes(tag))) return record;
+  return {
+    ...record,
+    ...(record.tags ? { tags: tagsShownTo(record.tags, hidden) } : {}),
+    ...(byProject ? { project: PRIVATE_LABEL } : {}),
+  };
 }

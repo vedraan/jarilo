@@ -40,7 +40,7 @@ import type { IntuitionSignals } from './intuition.js';
 import type { Memory } from '../types/memory.js';
 import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, oneLine, originMark, shownContent, shownTags } from '../types/memory.js';
 import { recordShown } from './team.js';
-import { hiddenFrom, hiddenProjectTags, tagsShownTo } from '../scope.js';
+import { asSeenBy, hiddenFrom, hiddenProjectTags, sameDomain } from '../scope.js';
 import type { Episode } from '../types/memory.js';
 import { calculateImportance } from './decay.js';
 import { listPatterns, recentPatternStats } from './patterns.js';
@@ -97,12 +97,8 @@ async function getPinnedMemories(sessionProject: string | null = null): Promise<
     .sort((a, b) => b.effective - a.effective)
     .slice(0, 5)
     .map((item) => item.memory)
-    // A released record of a private project is core everywhere, but not under
-    // its project's name.
-    .map((m) => {
-      const tags = tagsShownTo(sessionProject, m.tags, hidden);
-      return tags.length === m.tags.length ? m : { ...m, tags };
-    });
+    // A released record of a private project is core everywhere, and anonymous.
+    .map((m) => asSeenBy(sessionProject, m, hidden));
 }
 
 /** Format a memory as a markdown bullet point with optional tags, score, and metadata. */
@@ -245,6 +241,18 @@ function scopeGoalsToProject(goals: Memory[], project?: string): Memory[] {
   });
 }
 
+/**
+ * A goal as the board carries it. `readOnly` marks one this session may not
+ * change (sameDomain()): it is listed without its id, and nobody is asked about
+ * it — memory_goal would refuse whatever the answer was.
+ */
+type BoardGoal = Memory & { readOnly?: boolean };
+
+/** What stands on a goal's line where its id goes. */
+function goalHandle(goal: BoardGoal): string {
+  return goal.readOnly ? 'read-only here' : `id: ${goal.id}`;
+}
+
 /** Trim long goal content for the compact cross-project listing. */
 function trimContent(content: string, max = 140): string {
   const cut = clipChars(content, max);
@@ -286,7 +294,7 @@ const CROSS_PROJECT_NAG_LIMIT = 5;
  *
  * JARILO_GOALS_NAG=0 disables the section and its prompts.
  */
-function formatCrossProjectGoals(otherGoals: Memory[], now: number): string | null {
+function formatCrossProjectGoals(otherGoals: BoardGoal[], now: number): string | null {
   if (process.env.JARILO_GOALS_NAG === '0') return null;
 
   const stalled = otherGoals
@@ -298,7 +306,7 @@ function formatCrossProjectGoals(otherGoals: Memory[], now: number): string | nu
   if (!stalled.length) return null;
 
   const lines = stalled.map(({ goal, idle }) =>
-    `- [${projectLabel(goal)}] ${trimContent(goal.content)} — ${idle} days without progress (id: ${goal.id})`);
+    `- [${projectLabel(goal)}] ${trimContent(goal.content)} — ${idle} days without progress (${goalHandle(goal)})`);
 
   return '## Other Projects — Stalled Goals\n' + lines.join('\n');
 }
@@ -310,7 +318,7 @@ function formatCrossProjectGoals(otherGoals: Memory[], now: number): string | nu
  * Each line carries its full goalId so the model can update the goal in place
  * via memory_goal rather than creating a near-duplicate of it.
  */
-function formatGoals(goals: Memory[]): string | null {
+function formatGoals(goals: BoardGoal[]): string | null {
   if (!goals.length) return null;
 
   const now = Date.now();
@@ -321,15 +329,17 @@ function formatGoals(goals: Memory[]): string | null {
     const idle = daysSinceProgress(goal, now);
 
     let staleness = '';
-    if (goal.origin === 'external') {
-      // Listed with its mark. Nobody is to be asked why it has not moved.
+    if (goal.origin === 'external' || goal.readOnly) {
+      // Listed — with its mark, or without its id. Nobody is to be asked why it
+      // has not moved.
     } else if (idle >= 30) {
       staleness = ` **[${idle} days without progress — ask if this should be kept or abandoned]**`;
     } else if (idle >= 7) {
       staleness = ` **[${idle} days without progress — ask what's blocking progress]**`;
     }
 
-    lines.push(`- ${originMark(goal)}${shownContent(goal)} (set: ${created}, id: ${goal.id})${staleness}`);
+    const set = goal.readOnly ? `(set: ${created}) (${goalHandle(goal)})` : `(set: ${created}, ${goalHandle(goal)})`;
+    lines.push(`- ${originMark(goal)}${shownContent(goal)} ${set}${staleness}`);
   }
 
   return '## Active Goals\n' + lines.join('\n');
@@ -356,8 +366,8 @@ function patternSignalsLine(stats: PatternStat[] | undefined): string | null {
  * Tone: trusted collaborator who cares, not cautious assistant.
  */
 function buildEngagementPrompts(
-  goals: Memory[],
-  otherGoals: Memory[],
+  goals: BoardGoal[],
+  otherGoals: BoardGoal[],
   episodes: Episode[],
   now: number,
   patternStats?: PatternStat[],
@@ -368,7 +378,8 @@ function buildEngagementPrompts(
   for (const goal of goals) {
     // Nobody is asked about "a goal you set" when the pipeline marked it as
     // drawn from outside content. It is listed, with its mark, and that is all.
-    if (goal.origin === 'external') continue;
+    // Nor about one this session cannot change.
+    if (goal.origin === 'external' || goal.readOnly) continue;
     const idle = daysSinceProgress(goal, now);
 
     if (idle >= 30) {
@@ -388,6 +399,7 @@ function buildEngagementPrompts(
   // above already lists the stalled goals; this is the voice that asks.
   if (process.env.JARILO_GOALS_NAG !== '0') {
     const crossStalled = otherGoals
+      .filter((goal) => !goal.readOnly)
       .map((goal) => ({ goal, idle: daysSinceProgress(goal, now) }))
       .filter((e) => e.idle >= 14)
       .sort((a, b) => b.idle - a.idle)
@@ -533,8 +545,8 @@ export interface ContextParts {
   crossProjectDirect: RetrievalResult[];
   crossProjectLinked: RetrievalResult[];
   intuitionSignals: IntuitionSignals | null;
-  goals: Memory[];
-  otherGoals: Memory[];
+  goals: BoardGoal[];
+  otherGoals: BoardGoal[];
   /** Pattern fires over the last 7 days (v0.4). Optional: absent renders as before. */
   patternStats?: PatternStat[];
 }
@@ -581,26 +593,14 @@ export async function gatherContext(
   // The team space is read here and by the search tool — where memory is shown
   // — and nowhere else.
   // Private projects: the project this session may see, `null` when it has none.
-  // Everything gathered below is for showing, so everything is filtered — inside
-  // the query where there is one, and once more as the last line for what
-  // arrives through links.
+  // Everything gathered below is for showing, so every load is told that project:
+  // what it may not see is left out there, and what it sees from outside the
+  // project arrives anonymous (asSeenBy()).
   // The SESSION's project where the caller knows it, and not the one the
   // context is built around: memory_load takes a `project` parameter, and what
   // a session may be shown must not depend on a name it can simply say.
   const visibleTo = sessionProject !== undefined ? sessionProject : (project ?? null);
   const hiddenTags = hiddenProjectTags(visibleTo);
-  // What passes is a record this session may be shown: its own, a public one,
-  // or a RELEASED record of a private project — and that last one without the
-  // tag that names its project or the mark that released it.
-  const shown = <T extends { memory: Memory }>(results: T[]): T[] =>
-    (hiddenTags.length
-      ? results
-        .filter((r) => !hiddenFrom(visibleTo, r.memory, hiddenTags))
-        .map((r) => {
-          const tags = tagsShownTo(visibleTo, r.memory.tags, hiddenTags);
-          return tags.length === r.memory.tags.length ? r : { ...r, memory: { ...r.memory, tags } };
-        })
-      : results);
 
   const projectFilter = project
     ? { tags: [`project:${project}`], includeShared: true, visibleTo }
@@ -632,19 +632,19 @@ export async function gatherContext(
     ...pinned.map((m: Memory) => m.id),
     ...episodes.map((e: Episode) => e.id),
   ]);
-  const uniqueDirect = shown(retrieved.direct).filter((r) => !excludeIds.has(r.memory.id));
+  const uniqueDirect = retrieved.direct.filter((r) => !excludeIds.has(r.memory.id));
   // Re-add to excludeIds now that we've filtered
   uniqueDirect.forEach((r) => excludeIds.add(r.memory.id));
 
-  const uniqueLinked = shown(retrieved.linked).filter((r) => !excludeIds.has(r.memory.id));
+  const uniqueLinked = retrieved.linked.filter((r) => !excludeIds.has(r.memory.id));
   uniqueLinked.forEach((r) => excludeIds.add(r.memory.id));
 
   // Merge cross-project results (if any), excluding already-shown
   const crossProjectDirect = crossProjectResults
-    ? shown(crossProjectResults.direct).filter((r) => !excludeIds.has(r.memory.id))
+    ? crossProjectResults.direct.filter((r) => !excludeIds.has(r.memory.id))
     : [];
   const crossProjectLinked = crossProjectResults
-    ? shown(crossProjectResults.linked).filter((r) => !excludeIds.has(r.memory.id))
+    ? crossProjectResults.linked.filter((r) => !excludeIds.has(r.memory.id))
     : [];
 
   // ── Step 6: Touch shown memories, WITHOUT counting the access ──
@@ -677,8 +677,8 @@ export async function gatherContext(
   // progressAt, and resetting their decay clock on display is backwards: a goal
   // nobody has moved in two months *should* decay, and refreshing it on sight
   // is how a stalled goal kept looking healthy.
-  let goals: Memory[] = [];
-  let otherGoals: Memory[] = [];
+  let goals: BoardGoal[] = [];
+  let otherGoals: BoardGoal[] = [];
   try {
     // A goal-tagged memory the pipeline marked external — saved through
     // memory_save with a goal tag, after an outside read — is NOT filtered out
@@ -703,11 +703,16 @@ export async function gatherContext(
     // project's. It stays on the board as a line without its text or its
     // project's name: the nudge is kept, the content is not.
     const concealed = [...goals, ...otherGoals].filter((g) => hiddenFrom(visibleTo, g, hiddenTags));
-    if (concealed.length) {
-      const ids = new Set(concealed.map((g) => g.id));
-      goals = goals.filter((g) => !ids.has(g.id));
-      otherGoals = [...otherGoals.filter((g) => !ids.has(g.id)), ...concealed.map(concealGoal)];
-    }
+    const ids = new Set(concealed.map((g) => g.id));
+
+    // The rest is listed. Whether the session may CHANGE each is asked of the
+    // record as stored; after that it is shown as asSeenBy() has it.
+    const listed = (from: Memory[]): BoardGoal[] => from.filter((g) => !ids.has(g.id)).map((g) => {
+      const seen = asSeenBy(visibleTo, g, hiddenTags);
+      return sameDomain(visibleTo, g) ? seen : { ...seen, readOnly: true };
+    });
+    goals = listed(goals);
+    otherGoals = [...listed(otherGoals), ...concealed.map(concealGoal)];
   } catch (err) {
     log.warn('goal fetch failed', { error: err instanceof Error ? err.message : err });
   }
@@ -915,7 +920,7 @@ function clip(text: string, max: number): string {
  * may exceed the per-line trim — the trim applies to the CONTENT, which is the
  * part that can be long without being load-bearing.
  */
-function compactGoals(goals: Memory[], now: number): string | null {
+function compactGoals(goals: BoardGoal[], now: number): string | null {
   if (!goals.length) return null;
 
   // Capped, stalest first. Every other section is bounded — stalled goals at 5,
@@ -931,8 +936,8 @@ function compactGoals(goals: Memory[], now: number): string | null {
 
   const lines = shown.map((goal) => {
     const idle = daysSinceProgress(goal, now);
-    const staleness = idle >= 7 && goal.origin !== 'external' ? ` **[${idle}d no progress]**` : '';
-    return `- ${originMark(goal)}${clip(shownContent(goal), COMPACT_GOAL_CHARS)} (id: ${goal.id})${staleness}`;
+    const staleness = idle >= 7 && goal.origin !== 'external' && !goal.readOnly ? ` **[${idle}d no progress]**` : '';
+    return `- ${originMark(goal)}${clip(shownContent(goal), COMPACT_GOAL_CHARS)} (${goalHandle(goal)})${staleness}`;
   });
 
   if (ordered.length > shown.length) {
@@ -943,7 +948,7 @@ function compactGoals(goals: Memory[], now: number): string | null {
 }
 
 /** Other projects' stalled goals, compactly. Same rule about ids. */
-function compactStalledGoals(otherGoals: Memory[], now: number): string | null {
+function compactStalledGoals(otherGoals: BoardGoal[], now: number): string | null {
   if (process.env.JARILO_GOALS_NAG === '0') return null;
 
   const stalled = otherGoals
@@ -955,7 +960,7 @@ function compactStalledGoals(otherGoals: Memory[], now: number): string | null {
   if (!stalled.length) return null;
 
   const lines = stalled.map(({ goal, idle }) =>
-    `- [${projectLabel(goal)}] ${clip(goal.content, COMPACT_GOAL_CHARS)} — ${idle}d idle (id: ${goal.id})`);
+    `- [${projectLabel(goal)}] ${clip(goal.content, COMPACT_GOAL_CHARS)} — ${idle}d idle (${goalHandle(goal)})`);
 
   return `## Other Projects — Stalled Goals\n${lines.join('\n')}`;
 }

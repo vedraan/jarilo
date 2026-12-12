@@ -44,7 +44,7 @@ import { consolidateSession, type ExtractedMemory } from '../memory/consolidatio
 import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/team.js';
 import { callerIsAdmin } from '../owner.js';
 import { db } from '../memory/db.js';
-import { hiddenFrom, isProjectName, privateProjectAt, privateProjects, sameDomain, tagsShownTo } from '../scope.js';
+import { declaredProjectName, declaredProjectTags, isProjectName, privateProjectAt, privateProjects, sameDomain } from '../scope.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { GOAL_TAGS, TEAM_LEGEND, oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
@@ -139,7 +139,8 @@ export function resolveProject(
   // this replaced used `project ?? detectProject()`. Treating '' as absent
   // would look like an improvement while quietly changing what a stdio session
   // stores for that call — empty used to mean "no project tag at all".
-  return explicit ?? detectProject(defaultProject);
+  // A private project's name in another letter case is that project's name.
+  return declaredProjectName(explicit ?? detectProject(defaultProject));
 }
 
 /** The project of the session this server runs for, when it has a name that can stand in a tag. */
@@ -158,8 +159,20 @@ function sessionProjectOf(defaultProject?: string): string | undefined {
 function keepInPrivateProject(tags: string[], defaultProject?: string): string[] {
   const here = sessionProjectOf(defaultProject);
   const privates = privateProjects();
-  const kept = tags.filter((t) => !privates.some((name) => name !== here && t === `project:${name}`));
+  // Spelled as declared first, so that the rules below see the project meant.
+  const kept = declaredProjectTags(tags).filter((t) => !privates.some((name) => name !== here && t === `project:${name}`));
   return here && privates.includes(here) && !kept.includes(`project:${here}`) ? [...kept, `project:${here}`] : kept;
+}
+
+/**
+ * The project a call may file under when it NAMES one: spelled as declared, and
+ * a private project only from its own sessions — from any other, the session's
+ * own project takes its place.
+ */
+function namedProject(name: string, defaultProject?: string): string {
+  const spelled = declaredProjectName(name);
+  if (spelled !== sessionProjectOf(defaultProject) && privateProjects().includes(spelled)) return detectProject(defaultProject);
+  return spelled;
 }
 
 /** Ensure a project tag exists in a tag array. Adds `project:{name}` if missing. */
@@ -168,9 +181,7 @@ function ensureProjectTag(tags: string[], project?: string, defaultProject?: str
   const hasProjectTag = kept.some(t => t.startsWith('project:'));
   if (hasProjectTag) return kept;
 
-  let name = resolveProject(project, defaultProject);
-  // A private project named from another session: the session's own instead.
-  if (name !== sessionProjectOf(defaultProject) && privateProjects().includes(name)) name = detectProject(defaultProject);
+  const name = namedProject(resolveProject(project, defaultProject), defaultProject);
   if (name && name !== 'unknown') {
     return [...kept, `project:${name}`];
   }
@@ -232,14 +243,6 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     return { ids: allowed, goals, leftOut: named.length - allowed.length };
   };
 
-  /**
-   * A result as the calling session may see it: a released record of a private
-   * project without the tag that names its project. See tagsShownTo().
-   */
-  const unnamed = <T extends { memory: Memory }>(result: T): T => {
-    const tags = tagsShownTo(sessionProjectOf(defaultProject) ?? null, result.memory.tags);
-    return tags.length === result.memory.tags.length ? result : { ...result, memory: { ...result.memory, tags } };
-  };
   const server = new McpServer(
     { name: 'jarilo', version: VERSION },
     {
@@ -554,13 +557,10 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
 
       if (followLinks) {
         // Multi-hop retrieval: vector search + link graph expansion
-        const found = await multiHopRetrieve(query, {
+        const { direct, linked } = await multiHopRetrieve(query, {
           maxDirectHits: topK ?? 10,
           maxHops: maxHops ?? 1,
         }, { includeShared: true, visibleTo });
-        // What a link leads to is fetched by id, past the filter in the query.
-        const direct = found.direct.map(unnamed);
-        const linked = found.linked.filter((r) => !hiddenFrom(visibleTo, r.memory)).map(unnamed);
 
         if (!direct.length && !linked.length) {
           return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
@@ -587,7 +587,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       }
 
       // Standard vector-only search
-      const results = (await searchMemories(query, topK ?? 10, 0.1, { includeShared: true, visibleTo })).map(unnamed);
+      const results = await searchMemories(query, topK ?? 10, 0.1, { includeShared: true, visibleTo });
       if (!results.length) {
         return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
       }
@@ -789,9 +789,9 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     async ({ startDate, endDate, query }) => {
       log.info('memory_timeline called', { startDate, endDate, query });
       await ensureCollection();
-      const here = sessionProjectOf(defaultProject) ?? null;
-      const results = (await searchByTimeRange(startDate, endDate, query, { includeShared: true }))
-        .filter((r) => !hiddenFrom(here, r.memory)).map(unnamed);
+      const results = await searchByTimeRange(startDate, endDate, query, {
+        includeShared: true, visibleTo: sessionProjectOf(defaultProject) ?? null,
+      });
 
       if (!results.length) {
         return { content: [{ type: 'text' as const, text: 'No memories found in that time range.' }] };
@@ -1003,6 +1003,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         }
 
         if (action === 'create') {
+          // A project named here is held to the rule every other write is.
+          const target = project === undefined ? undefined : namedProject(project, defaultProject);
           const created = await createPattern({
             name: name ?? '',
             description: description ?? '',
@@ -1010,7 +1012,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
             reaction: reaction ?? '',
             exemplars,
             links,
-            project,
+            project: target === 'unknown' ? undefined : target,
           });
           return text(`Pattern created: ${label(created)} — ${created.cues.length} cue(s), `
             + `${created.exemplars.length} exemplar(s). Active from the next injection.`);
@@ -1047,6 +1049,11 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     async ({ id }) => {
       log.info('memory_share called', { id });
       await ensureCollection();
+      // Publishing marks the source as published: a change to it, so it is
+      // asked like every other change made by id.
+      if (!(await writableHere([id])).ids.length) {
+        return { content: [{ type: 'text' as const, text: NO_SUCH_HERE }], isError: true };
+      }
       try {
         const result = await shareMemory(id);
         const said = result.status === 'published'

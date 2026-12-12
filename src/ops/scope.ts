@@ -16,7 +16,7 @@ import { strictWhenShared } from '../identity.js';
 import { isMain } from '../is-main.js';
 import { db } from '../memory/db.js';
 import { isValidOwner, runAsOwner } from '../owner.js';
-import { RELEASED_TAG, privateProjects } from '../scope.js';
+import { RELEASED_TAG, declaredProjectName, privateProjects } from '../scope.js';
 import { oneLine } from '../types/memory.js';
 
 const USAGE = 'usage: npm run scope | npm run scope -- list <project> | release <id> | hold <id>   [--owner <id>]';
@@ -45,6 +45,28 @@ export async function projectRecords(project: string): Promise<ScopedRecord[]> {
       return { id: String(point.id), tier: String(p.tier ?? ''), released: tags.includes(RELEASED_TAG), content: String(p.content ?? '') };
     })
     .sort((a, b) => (TIER_ORDER[a.tier] ?? 9) - (TIER_ORDER[b.tier] ?? 9) || a.content.localeCompare(b.content));
+}
+
+/**
+ * How many active records carry a private project's name in another letter case
+ * and not as declared. Tags are compared exactly, so these are NOT private. A
+ * count and nothing else; 0 for a project that is not declared private.
+ */
+export async function caseStrays(project: string): Promise<number> {
+  const declared = privateProjects();
+  if (!declared.includes(project)) return 0;
+  const own = `project:${project}`;
+  const points = await db.scrollAll({
+    filter: { must: [{ key: 'confidence', range: { gt: 0 } }] },
+    with_payload: ['tags'],
+    with_vector: false,
+    limit: 250,
+  });
+  return points.filter((point) => {
+    const raw = ((point.payload ?? {}) as Record<string, unknown>).tags;
+    const tags = Array.isArray(raw) ? (raw as unknown[]).filter((t): t is string => typeof t === 'string') : [];
+    return !tags.includes(own) && tags.some((t) => t.toLowerCase() === own.toLowerCase());
+  }).length;
 }
 
 /** How many episodes narrate a session of this project. */
@@ -111,6 +133,9 @@ if (isMain(import.meta.url)) {
         const flat = oneLine(r.content);
         console.log(`${r.id}  ${r.tier.padEnd(5)} ${r.released ? 'released' : '        '}  ${flat.length > 100 ? `${flat.slice(0, 100)}…` : flat}`);
       }
+      const name = declaredProjectName(target);
+      const strays = await scoped(() => caseStrays(name));
+      if (strays) console.log(`${strays} record(s) carry a tag that differs from project:${name} only in letter case: they are NOT private until retagged.`);
     } else if ((command === 'release' || command === 'hold') && target) {
       const result = await scoped(() => setReleased(target, command === 'release'));
       console.log(command === 'release'

@@ -14,6 +14,7 @@
 
 import { appendFileSync, chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { declaredProjectName } from '../scope.js';
 
 /**
  * Max /mcp body. Memory content is prose; anything larger is a mistake or an
@@ -56,11 +57,12 @@ export function sanitizeSessionId(v: unknown): string | null {
 /**
  * Accept a project name only if it is safe as a tag fragment and as a path
  * component. Rejecting is always safe: an absent project leaves the gateway at
- * 'unknown', which tags nothing rather than tagging wrongly.
+ * 'unknown', which tags nothing rather than tagging wrongly. A private project's
+ * name in another letter case is returned as declared.
  */
 export function sanitizeProject(v: unknown): string | null {
   if (typeof v !== 'string') return null;
-  return /^[A-Za-z0-9._-]{1,64}$/.test(v) ? v : null;
+  return /^[A-Za-z0-9._-]{1,64}$/.test(v) ? declaredProjectName(v) : null;
 }
 
 /** Append one audit line to the pipeline log. Never throws — this is bookkeeping. */

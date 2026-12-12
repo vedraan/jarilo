@@ -43,7 +43,7 @@ import { isMain } from '../is-main.js';
 import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { followPublished } from '../memory/team.js';
 import { strictWhenShared } from '../identity.js';
-import { isProjectName, privateProjectAt, privateProjects, sameDomain } from '../scope.js';
+import { asSeenBy, declaredProjectTags, isProjectName, privateProjectAt, privateProjects, sameDomain } from '../scope.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
 import { DUPLICATE_SIMILARITY } from '../types/memory.js';
@@ -714,9 +714,11 @@ function stampProject(memories: ExtractedMemory[], project: string): ExtractedMe
   const own = isProjectName(project) ? `project:${project}` : undefined;
   const isPrivate = privates.includes(project);
   return memories.map((memory) => {
-    const tags = memory.tags.some((tag) => foreign.includes(tag))
-      ? memory.tags.filter((tag) => !foreign.includes(tag))
-      : memory.tags;
+    // Spelled as declared first, so that the rules below see the project meant.
+    const spelled = declaredProjectTags(memory.tags);
+    const tags = spelled.some((tag) => foreign.includes(tag))
+      ? spelled.filter((tag) => !foreign.includes(tag))
+      : spelled;
     const filedElsewhere = tags.some((tag) => tag.startsWith('project:'));
     const stamped = !own || tags.includes(own) || (filedElsewhere && !isPrivate) ? tags : [...tags, own];
     return stamped === memory.tags ? memory : { ...memory, tags: stamped };
@@ -972,7 +974,10 @@ export async function processSession(
     // private project's session cannot write its progress onto a public goal.
     // The list below is also the allowlist for goalUpdates.
     const here = isProjectName(entry.project) ? entry.project : null;
-    const goals = (await getMemoriesByTag('goal:active')).filter((g) => g.origin !== 'external' && sameDomain(here, g));
+    const goals = (await getMemoriesByTag('goal:active'))
+      .filter((g) => g.origin !== 'external' && sameDomain(here, g))
+      // A record in the domain can still be another private project's too.
+      .map((g) => asSeenBy(here, g));
     activeGoals = goals.map((g) => ({
       id: g.id,
       content: g.content,

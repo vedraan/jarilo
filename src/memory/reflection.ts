@@ -7,7 +7,7 @@ import { getAllMemories, getActiveMemoryCount, searchMemories } from './store.js
 import { getLinkedMemoryIds, getLinkCount } from '../cache/redis.js';
 import { calculateImportance } from './decay.js';
 import type { Memory, MemoryTier, SearchFilters } from '../types/memory.js';
-import { hiddenFrom, hiddenProjectTags } from '../scope.js';
+import { asSeenBy, hiddenFrom, hiddenProjectTags } from '../scope.js';
 import { quoteOf, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { CONTRADICTION_MIN_SIMILARITY, CONTRADICTION_MAX_SIMILARITY, CONTRADICTION_UNSIGNALLED_SIMILARITY } from '../types/memory.js';
@@ -63,7 +63,9 @@ export async function generateReflectionReport(
   // the neighbours it compares them with alike.
   const hidden = visibleTo === undefined ? [] : hiddenProjectTags(visibleTo);
   const scoped: SearchFilters | undefined = visibleTo === undefined ? undefined : { visibleTo };
-  const allMemories = (await getAllMemories()).filter((m) => !hiddenFrom(visibleTo, m, hidden));
+  const allMemories = (await getAllMemories())
+    .filter((m) => !hiddenFrom(visibleTo, m, hidden))
+    .map((m) => asSeenBy(visibleTo, m, hidden));
   const now = new Date();
   const sevenDaysAgo = new Date(now.getTime() - 7 * 86400000);
 

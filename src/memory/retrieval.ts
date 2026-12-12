@@ -15,6 +15,7 @@ import { calculateImportance } from './decay.js';
 import type { Memory, MemorySearchResult, SearchFilters } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { db } from './db.js';
+import { asSeenBy, hiddenFrom, hiddenProjectTags } from '../scope.js';
 
 const log = createLogger('retrieval');
 
@@ -98,6 +99,9 @@ export async function multiHopRetrieve(
 
   // ── Step 3: Batch-fetch linked memories from Qdrant by ID ──
   const linkedMemories: Memory[] = [];
+  // Private projects. What a link leads to is fetched by id, past the filter in
+  // the query, so the same two questions are asked of each record here.
+  const hidden = filters?.visibleTo === undefined ? [] : hiddenProjectTags(filters.visibleTo);
   if (linkedIds.size > 0) {
     const idsToFetch = [...linkedIds].slice(0, cfg.maxLinkedExpansion);
     const points = await db.retrieve({
@@ -111,7 +115,7 @@ export async function multiHopRetrieve(
       // Skip superseded memories
       if ((p.confidence as number) <= 0) continue;
 
-      linkedMemories.push({
+      const memory: Memory = {
         id: point.id as string,
         content: p.content as string,
         embedding: point.vector as number[],
@@ -132,7 +136,9 @@ export async function multiHopRetrieve(
         publishedBy: (p.publishedBy as string | null) ?? undefined,
         publishedFrom: (p.publishedFrom as string | null) ?? undefined,
         project: typeof p.project === 'string' ? p.project : undefined,
-      });
+      };
+      if (hiddenFrom(filters?.visibleTo, memory, hidden)) continue;
+      linkedMemories.push(asSeenBy(filters?.visibleTo, memory, hidden));
     }
   }
 
