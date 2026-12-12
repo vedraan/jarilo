@@ -14,7 +14,8 @@
 //                 update can.
 //
 // This module only answers questions. What is SHOWN asks them: injection and
-// the read tools. What maintains the store — arbitration, duplicate detection,
+// the read tools. So does whatever CHANGES a record for a session: the tools
+// that name an id, the goal fold, arbitration, consolidation. Maintenance —
 // promotion, pruning, purge, backup — never does, and sees everything.
 
 import { readFileSync } from 'node:fs';
@@ -104,22 +105,67 @@ export function hiddenFrom(
 }
 
 /**
- * May a session in `sessionProject` MERGE INTO this record — fold a goal into
- * it, update it in place, record progress on it, hand it to a model as
- * something to update?
+ * May a session in `sessionProject` CHANGE this record — update it, replace or
+ * retire it, merge into it, fold a goal into it, record progress on it, link it?
  *
- * Narrower than "may be shown". The record must be one the session may be shown;
- * and if the session's own project is private, the record must be that
- * project's. Text written in a private project's session must not come to rest
- * in a record every other session is shown.
+ * Narrower than "may be shown". A session whose project is not private, or has
+ * no project, changes only records of NO private project: a released record is
+ * shown outside its project but is read-only there. A private project's session
+ * changes only that project's own records, and of those only what it may be
+ * shown. Text written in such a session must not come to rest in a record every
+ * other session is shown.
+ *
+ * Dropping a NEW fact because something already stored says the same changes
+ * nothing that is stored, and is governed by hiddenFrom() alone.
  */
 export function sameDomain(
   sessionProject: string | null | undefined,
   record: { tags?: readonly string[]; project?: string },
 ): boolean {
-  if (hiddenFrom(sessionProject, record)) return false;
-  if (!sessionProject || !privateProjects().includes(sessionProject)) return true;
-  return (record.tags ?? []).includes(`project:${sessionProject}`) || record.project === sessionProject;
+  const privates = privateProjects();
+  const of = (name: string): boolean => (record.tags ?? []).includes(`project:${name}`) || record.project === name;
+  if (!sessionProject || !privates.includes(sessionProject)) return !privates.some(of);
+  return of(sessionProject) && !hiddenFrom(sessionProject, record);
+}
+
+/**
+ * sameDomain() as conditions of a store query, for a search that picks the
+ * record to merge into. Asked of the single best hit afterwards, a nearer
+ * record outside the domain would hide the right one just behind it. With
+ * nothing declared private there is no condition.
+ */
+export function domainConditions(sessionProject: string | null): {
+  must: Array<Record<string, unknown>>;
+  mustNot: Array<Record<string, unknown>>;
+} {
+  const privates = privateProjects();
+  if (!privates.length) return { must: [], mustNot: [] };
+  if (!sessionProject || !privates.includes(sessionProject)) {
+    return {
+      must: [],
+      mustNot: [
+        { key: 'tags', match: { any: privates.map((name) => `project:${name}`) } },
+        { key: 'project', match: { any: privates } },
+      ],
+    };
+  }
+  // The project's own records, less what hiddenFrom() hides from it: a record
+  // that is also another private project's, unless released.
+  const own = {
+    should: [
+      { key: 'tags', match: { value: `project:${sessionProject}` } },
+      { key: 'project', match: { value: sessionProject } },
+    ],
+  };
+  const others = privates.filter((name) => name !== sessionProject);
+  const released = { key: 'tags', match: { value: RELEASED_TAG } };
+  return {
+    must: [own],
+    mustNot: others.length ? [
+      { must: [{ key: 'tags', match: { any: others.map((name) => `project:${name}`) } }], must_not: [released] },
+      { must: [{ key: 'project', match: { any: others } }], must_not: [released] },
+    ] : [],
+  };
 }
 
 /**

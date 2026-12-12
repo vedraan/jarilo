@@ -46,11 +46,17 @@ import { callerIsAdmin } from '../owner.js';
 import { db } from '../memory/db.js';
 import { hiddenFrom, isProjectName, privateProjectAt, privateProjects, sameDomain, tagsShownTo } from '../scope.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
-import { oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
+import { GOAL_TAGS, oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { basename } from 'node:path';
 
 const log = createLogger('mcp');
+
+/** The shape of a point id. Every record this store writes has a UUID. */
+const POINT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The one refusal of an id-addressed call: no such id, not yours, or another project's. */
+const NO_SUCH_HERE = 'No memory with that id in this project.';
 
 // ─── Project Detection ──────────────────────────────────────────────
 // Which project a memory belongs to, from strongest signal to weakest:
@@ -145,11 +151,15 @@ function sessionProjectOf(defaultProject?: string): string | undefined {
 /**
  * What is written in a private project's session always carries that project's
  * tag, whatever else the tags or a `project` param say: nothing saved there is
- * filed under another project only, where every session would be shown it.
+ * filed under another project only, where every session would be shown it. And
+ * a private project is named only by its own sessions: from any other, its tag
+ * is dropped.
  */
 function keepInPrivateProject(tags: string[], defaultProject?: string): string[] {
   const here = sessionProjectOf(defaultProject);
-  return here && privateProjects().includes(here) && !tags.includes(`project:${here}`) ? [...tags, `project:${here}`] : tags;
+  const privates = privateProjects();
+  const kept = tags.filter((t) => !privates.some((name) => name !== here && t === `project:${name}`));
+  return here && privates.includes(here) && !kept.includes(`project:${here}`) ? [...kept, `project:${here}`] : kept;
 }
 
 /** Ensure a project tag exists in a tag array. Adds `project:{name}` if missing. */
@@ -158,7 +168,9 @@ function ensureProjectTag(tags: string[], project?: string, defaultProject?: str
   const hasProjectTag = kept.some(t => t.startsWith('project:'));
   if (hasProjectTag) return kept;
 
-  const name = resolveProject(project, defaultProject);
+  let name = resolveProject(project, defaultProject);
+  // A private project named from another session: the session's own instead.
+  if (name !== sessionProjectOf(defaultProject) && privateProjects().includes(name)) name = detectProject(defaultProject);
   if (name && name !== 'unknown') {
     return [...kept, `project:${name}`];
   }
@@ -193,38 +205,31 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
   const { defaultProject } = opts;
 
   /**
-   * Is this record one the calling session may not be shown — a record of a
-   * private project other than the session's own? An id is a handle, and a
-   * handle that reached a tool call must not work where the record is hidden.
+   * The named ids the calling session may CHANGE: its caller's own records, of
+   * the session's domain (sameDomain()). Every id-addressed write asks here. An
+   * id is a handle on a record, and knowing one is not being in its project.
+   *
+   * What is left out is only counted. No answer may say why, or "not yours" and
+   * "of another project" would confirm that an id exists somewhere else.
+   *
+   * THROWS when the store cannot be asked, so that the call fails instead of
+   * going ahead. A string that is no point id is not asked about: the store
+   * would refuse the whole question for it.
    */
-  const hiddenHere = async (id: string): Promise<boolean> => {
-    let point: { payload?: Record<string, unknown> | null } | undefined;
-    try {
-      [point] = await db.retrieve({ ids: [id], with_payload: true, with_vector: false });
-    } catch {
-      return false; // not an id the store knows how to look up: nothing to hide
+  const writableHere = async (ids: string[]): Promise<{ ids: string[]; goals: string[]; leftOut: number }> => {
+    const named = [...new Set(ids.map((id) => id.toLowerCase()))];
+    const points = await db.retrieve({ ids: named.filter((id) => POINT_ID.test(id)), with_payload: true, with_vector: false });
+    const here = sessionProjectOf(defaultProject) ?? null;
+    const allowed: string[] = [];
+    const goals: string[] = [];
+    for (const point of points) {
+      const p = (point.payload ?? {}) as Record<string, unknown>;
+      const tags = Array.isArray(p.tags) ? (p.tags as string[]) : [];
+      if (!sameDomain(here, { tags, project: typeof p.project === 'string' ? p.project : undefined })) continue;
+      allowed.push(String(point.id));
+      if (tags.some((t) => t.startsWith('goal:'))) goals.push(String(point.id));
     }
-    const p = (point?.payload ?? {}) as Record<string, unknown>;
-    return hiddenFrom(sessionProjectOf(defaultProject) ?? null, {
-      tags: Array.isArray(p.tags) ? (p.tags as string[]) : [],
-      project: typeof p.project === 'string' ? p.project : undefined,
-    });
-  };
-
-  /** May the calling session write INTO this record? See sameDomain(). An id the store cannot look up is left to the caller. */
-  const mergeableHere = async (id: string): Promise<boolean> => {
-    let point: { payload?: Record<string, unknown> | null } | undefined;
-    try {
-      [point] = await db.retrieve({ ids: [id], with_payload: true, with_vector: false });
-    } catch {
-      return true;
-    }
-    if (!point) return true;
-    const p = (point.payload ?? {}) as Record<string, unknown>;
-    return sameDomain(sessionProjectOf(defaultProject) ?? null, {
-      tags: Array.isArray(p.tags) ? (p.tags as string[]) : [],
-      project: typeof p.project === 'string' ? p.project : undefined,
-    });
+    return { ids: allowed, goals, leftOut: named.length - allowed.length };
   };
 
   /**
@@ -411,23 +416,31 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       const resolvedTags = ensureProjectTag(tags.filter((t) => !t.startsWith('goal:')), undefined, defaultProject);
       log.info('memory_save called', { tier, tags: resolvedTags, importance, sentiment, supersedes });
       await ensureCollection();
-      // Which of the named ids are the caller's own: only those are replaced, and
-      // only those are reported as replaced.
-      const owned = supersedes?.length ? (await db.ownedIds([...new Set(supersedes)])).map(String) : [];
-      // ...and that are not records of a private project this session may not
-      // be shown: knowing an id is not being in the project.
-      const replaced: string[] = [];
-      for (const id of owned) if (!(await hiddenHere(id))) replaced.push(id);
+      // Which of the named ids this session may change: only those are replaced,
+      // and only those are reported as replaced.
+      const named = await writableHere(supersedes ?? []);
+      const replaced = named.ids;
 
       // Refused before anything is embedded or written: a pattern changes only
-      // through memory_pattern, and a half-applied call would still have stored
-      // (and logged) the new text as an ordinary fact.
-      const patternTargets = await patternIdsAmong(supersedes ?? []);
+      // through memory_pattern and a goal only through memory_goal, and a
+      // half-applied call would still have stored (and logged) the new text as
+      // an ordinary fact. Asked about the ids this session may change only: a
+      // refusal names them.
+      const patternTargets = await patternIdsAmong(replaced);
       if (patternTargets.length) {
         return {
           content: [{
             type: 'text' as const,
             text: `memory_save: ${patternTargets.join(', ')} is a pattern; change it with memory_pattern update. Nothing was saved.`,
+          }],
+          isError: true,
+        };
+      }
+      if (named.goals.length) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `memory_save: ${named.goals.join(', ')} is a goal; change a goal with memory_goal and its goalId. Nothing was saved.`,
           }],
           isError: true,
         };
@@ -439,7 +452,11 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       // An explicit supersedes is a declared update: the new content is meant to
       // resemble what it replaces, so the duplicate check would only block it.
       if (!supersedes?.length) {
-        const duplicate = await findNearDuplicate(embedding, undefined, { visibleTo: sessionProjectOf(defaultProject) ?? null });
+        // Goals are left out: this call stores no goal, and a notice offering a
+        // goal's id as something to supersede is how a goal got retired.
+        const duplicate = await findNearDuplicate(embedding, undefined, {
+          excludeTags: GOAL_TAGS, visibleTo: sessionProjectOf(defaultProject) ?? null,
+        });
         if (duplicate) {
           // Byte-identical content carries no new information — nothing to record
           // but the fact that this memory came up again.
@@ -470,13 +487,15 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
           // REPLACE this memory, and should first see whether it is one of their
           // own or something a page said.
           const preview = quoteOf(duplicate.memory, 120);
+          // What may be shown is wider than what may be changed: no offer to
+          // replace a record this session cannot replace.
+          const offer = sameDomain(sessionProjectOf(defaultProject) ?? null, duplicate.memory)
+            ? `To update/replace it, re-call memory_save with supersedes: ["${duplicate.memory.id}"]. To keep both, rephrase.`
+            : 'That memory belongs to another project and cannot be replaced from here. Rephrasing keeps both.';
           return {
             content: [{
               type: 'text' as const,
-              text:
-                `Near-duplicate of ${duplicate.memory.id} (similarity: ${duplicate.score.toFixed(3)}): '${preview}'. ` +
-                `To update/replace it, re-call memory_save with supersedes: ["${duplicate.memory.id}"]. ` +
-                'To keep both, rephrase.',
+              text: `Near-duplicate of ${duplicate.memory.id} (similarity: ${duplicate.score.toFixed(3)}): '${preview}'. ${offer}`,
             }],
           };
         }
@@ -497,13 +516,12 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         // later, from the transcript, whether it followed an outside read.
         origin: 'tool',
       });
-      const passedBy = supersedes?.length ? new Set(supersedes).size - replaced.length : 0;
-      const supersededMsg = (replaced.length ? `, superseded: ${replaced.join(', ')}` : '')
-        + (passedBy ? `; ${passedBy} named id(s) were not yours to replace and were left as they are` : '');
+      const supersededMsg = replaced.length ? `, superseded: ${replaced.join(', ')}` : '';
       return {
         content: [{
           type: 'text' as const,
           text: `Memory saved: ${memory.id} (tier: ${memory.tier}, importance: ${memory.importance}${supersededMsg})`
+            + (named.leftOut ? ` ${named.leftOut} named id(s) were not replaced: not found in this project.` : '')
             + (goalTagged ? ' The goal tag was left off: a goal is set with memory_goal, which updates the one that already exists.' : ''),
         }],
       };
@@ -652,7 +670,10 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       log.info('memory_consolidate called', { sessionId, count: memories.length, hasEpisode: !!sessionSummary });
       await ensureCollection();
 
-      const patternTargets = await patternIdsAmong(memories.flatMap((m) => m.supersedes ?? []));
+      // Asked once for every id named, before anything is written.
+      const named = await writableHere(memories.flatMap((m) => m.supersedes ?? []));
+      const mayReplace = new Set(named.ids);
+      const patternTargets = await patternIdsAmong(named.ids);
       if (patternTargets.length) {
         return {
           content: [{
@@ -663,11 +684,23 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
           isError: true,
         };
       }
+      if (named.goals.length) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `memory_consolidate: ${named.goals.join(', ')} is a goal; change a goal with memory_goal and its goalId. `
+              + 'Nothing was consolidated.',
+          }],
+          isError: true,
+        };
+      }
       const result = await consolidateSession({
         sessionId,
         // No goal tags here either: goals have one door, memory_goal.
         memories: memories.map((m) => ({
           ...m, tags: keepInPrivateProject(m.tags.filter((t) => !t.startsWith('goal:')), defaultProject), origin: 'tool' as const,
+          supersedes: m.supersedes?.map((id) => id.toLowerCase()).filter((id) => mayReplace.has(id)),
+          declaresUpdate: !!m.supersedes?.length,
         })) as ExtractedMemory[],
         project: sessionProjectOf(defaultProject),
         visibleTo: sessionProjectOf(defaultProject) ?? null,
@@ -683,7 +716,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       return {
         content: [{
           type: 'text' as const,
-          text: `Consolidation complete: ${result.stored} stored, ${result.promoted} promoted, ${result.pruned} pruned${episodeMsg}.`,
+          text: `Consolidation complete: ${result.stored} stored, ${result.promoted} promoted, ${result.pruned} pruned${episodeMsg}.`
+            + (named.leftOut ? ` ${named.leftOut} named id(s) were not replaced: not found in this project.` : ''),
         }],
       };
     },
@@ -791,22 +825,14 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     },
     async ({ sourceId, targetId, linkType, strength }) => {
       log.info('memory_link called', { sourceId, targetId, linkType, strength });
-      // Both ends must be the caller's own. The link graph is one namespace for
-      // everyone who uses the store, and retrieval follows links: a link onto a
-      // record other people are shown puts the linked text in front of them
-      // too, and a hundred thousand links are walked at every injection.
+      // Both ends must be records this session may change. The link graph is one
+      // namespace for everyone who uses the store, and retrieval follows links: a
+      // link onto a record other people are shown puts the linked text in front
+      // of them too, and a hundred thousand links are walked at every injection.
       await ensureCollection();
-      let own = new Set<string>();
-      try {
-        own = new Set((await db.ownedIds([sourceId, targetId])).map(String));
-      } catch {
-        // An id the store will not even look up is not the caller's either.
-      }
-      if (!own.has(sourceId) || !own.has(targetId)) {
-        return {
-          content: [{ type: 'text' as const, text: 'memory_link: both memories must exist and be your own. Nothing was linked.' }],
-          isError: true,
-        };
+      const allowed = new Set((await writableHere([sourceId, targetId])).ids);
+      if (!allowed.has(sourceId) || !allowed.has(targetId)) {
+        return { content: [{ type: 'text' as const, text: NO_SUCH_HERE }], isError: true };
       }
       const link = await storeLink({
         sourceId,
@@ -865,15 +891,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         // A goal of a private project is changed from that project's sessions.
         // Elsewhere it is a line with no text and no id; an id that reached this
         // call anyway does not open it.
-        if (!(await mergeableHere(goalId))) {
-          return {
-            content: [{
-              type: 'text' as const,
-              text: 'That goal is outside this session\'s project: it belongs to a private project, or this session does and '
-                + 'the goal does not. Open a session in the goal\'s own project to change it.',
-            }],
-            isError: true,
-          };
+        if (!(await writableHere([goalId])).ids.length) {
+          return { content: [{ type: 'text' as const, text: NO_SUCH_HERE }], isError: true };
         }
         const updated = await updateGoal({ goalId, status, description, progress });
         if (!updated) {

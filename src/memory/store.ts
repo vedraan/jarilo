@@ -14,7 +14,7 @@ import { embed, EMBED_VERSION } from './embeddings.js';
 import { calculateImportance, shouldPrune, shouldPromote, nextTier } from './decay.js';
 import { cacheMemory, recacheMemory, storeLink, getEmbedVersion, setEmbedVersion } from '../cache/redis.js';
 import { createLogger } from '../logger.js';
-import { RELEASED_TAG, SCOPE_TAG_PREFIX, hiddenProjectTags } from '../scope.js';
+import { RELEASED_TAG, SCOPE_TAG_PREFIX, domainConditions, hiddenProjectTags } from '../scope.js';
 import { db, rawQdrant, COLLECTION } from './db.js';
 import { DUPLICATE_SIMILARITY } from '../types/memory.js';
 
@@ -188,7 +188,14 @@ export async function ensureCollection(): Promise<void> {
 export async function findNearDuplicate(
   embedding: number[],
   threshold = DUPLICATE_SIMILARITY,
-  filters?: { tags?: string[]; excludeTags?: readonly string[]; excludeOrigin?: MemoryOrigin; visibleTo?: string | null },
+  filters?: {
+    tags?: string[];
+    excludeTags?: readonly string[];
+    excludeOrigin?: MemoryOrigin;
+    visibleTo?: string | null;
+    /** Only records a session of this project may change. See SearchFilters.domainOf. */
+    domainOf?: string | null;
+  },
 ): Promise<MemorySearchResult | null> {
 
   // Only compare against active memories (confidence > 0).
@@ -207,9 +214,8 @@ export async function findNearDuplicate(
   const mustNot: Array<Record<string, unknown>> = [...PATTERN_TAGS, ...(filters?.excludeTags ?? [])]
     .map((tag) => ({ key: 'tags', match: { value: tag } }));
   // Private projects, for a caller that will QUOTE the match to a session:
-  // memory_save names its near-duplicate and offers to replace it. A record the
-  // session may not be shown is no match at all. Consolidation and the goal
-  // match leave this unset and compare with everything.
+  // memory_save names its near-duplicate. A record the session may not be shown
+  // is no match at all. A caller that leaves this unset compares with everything.
   if (filters?.visibleTo !== undefined) {
     const hidden = hiddenProjectTags(filters.visibleTo);
     if (hidden.length) {
@@ -221,6 +227,13 @@ export async function findNearDuplicate(
   // See consolidateSession: what the session said is not a duplicate of what a
   // page said.
   if (filters?.excludeOrigin) mustNot.push({ key: 'origin', match: { value: filters.excludeOrigin } });
+  // For a caller that will CHANGE the match: the nearest record of the domain,
+  // not the nearest record and then a question about it.
+  if (filters?.domainOf !== undefined) {
+    const domain = domainConditions(filters.domainOf);
+    must.push(...domain.must);
+    mustNot.push(...domain.mustNot);
+  }
 
   const results = await db.query({
     query: embedding,
@@ -905,6 +918,11 @@ export async function searchByEmbedding(
       // session narrative was a "relevant memory" in every other project.
       mustNot.push({ key: 'project', match: { any: hidden.map((tag) => tag.slice('project:'.length)) } });
     }
+  }
+  if (filters?.domainOf !== undefined) {
+    const domain = domainConditions(filters.domainOf);
+    must.push(...domain.must);
+    mustNot.push(...domain.mustNot);
   }
 
   const results = await db.query({

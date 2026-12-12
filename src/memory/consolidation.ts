@@ -17,6 +17,7 @@
 import { storeMemory, storeEpisode, promoteMemories, pruneMemories, findNearDuplicate, LOG_CONTENT_LIMIT } from './store.js';
 import { embed } from './embeddings.js';
 import { storeLink, pruneWeakLinks } from '../cache/redis.js';
+import { hiddenProjectTags } from '../scope.js';
 import { GOAL_TAGS, isGoalTagged, type Memory, type MemoryOrigin, type MemoryTier, type SessionSentiment } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { AUTO_LINK_SIMILARITY } from '../types/memory.js';
@@ -37,6 +38,11 @@ export interface ExtractedMemory {
   supersedes?: string[];
   /** Where the content came from. Set by the capture pipeline, never from model output. */
   origin?: MemoryOrigin;
+  /**
+   * The caller said this replaces something, whether or not any id it named
+   * could be replaced. It is not then dropped as a duplicate.
+   */
+  declaresUpdate?: boolean;
 }
 
 export interface ConsolidationInput {
@@ -66,7 +72,8 @@ export interface ConsolidationInput {
    * The project of the session, for private projects: `null` when it has none.
    * The duplicate check compares with what that session may be shown, so a
    * fact stated in one project is not dropped because a private project's
-   * record already says it. Undefined compares with everything.
+   * record already says it; and only a record of that session's own domain is
+   * ever replaced. Undefined compares with everything.
    */
   visibleTo?: string | null;
 }
@@ -102,6 +109,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
   let stored = 0;
   const storedMemoryIds: string[] = [];
   const storedEmbeddings: Map<string, number[]> = new Map();
+  const foreign = input.visibleTo === undefined ? [] : hiddenProjectTags(input.visibleTo);
 
   for (const mem of memories) {
     // Embed once — reused for both the dedup check and the store call
@@ -117,7 +125,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     // corrected version of the memories it names, so it is *expected* to be
     // highly similar to them. Running dedup on it lets the target veto its own
     // replacement, which made corrections impossible to record.
-    if (!mem.supersedes?.length) {
+    if (!mem.supersedes?.length && !mem.declaresUpdate) {
       // A fact is not a duplicate of a goal, however alike they read: "the
       // exporter shipped on Friday" scores 0.94 against "Ship the exporter", and
       // dropping it loses the only record of that. A memory that is itself
@@ -149,12 +157,20 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // the external memory and stays external, which is what an update onto an
       // external memory has always meant. Trust is raised on purpose — by
       // memory_save with `supersedes` — never as a side effect.
+      //
+      // Only a record of the session's own domain is replaced. One it may be
+      // shown but not change is left exactly as it is, and the memory is stored
+      // beside it, still external.
       if (mem.origin !== 'external') {
-        const outside = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope });
-        if (outside?.memory.origin === 'external') {
-          supersedes = [outside.memory.id];
+        const domain = input.visibleTo !== undefined ? { domainOf: input.visibleTo } : {};
+        const mine = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope, ...domain });
+        if (mine?.memory.origin === 'external') {
+          supersedes = [mine.memory.id];
           origin = 'external';
-          replaced = outside.memory;
+          replaced = mine.memory;
+        } else if (input.visibleTo !== undefined) {
+          const outside = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope });
+          if (outside?.memory.origin === 'external') origin = 'external';
         }
       }
     }
@@ -166,7 +182,9 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     const memory = await storeMemory({
       content: mem.content,
       tier: mem.tier,
-      tags: replaced ? [...new Set([...mem.tags, ...replaced.tags])] : mem.tags,
+      // Never the name of a private project the session is not in: a released
+      // record can carry a second one.
+      tags: replaced ? [...new Set([...mem.tags, ...replaced.tags.filter((t) => !foreign.includes(t))])] : mem.tags,
       sessionId,
       importance: replaced ? Math.max(mem.importance ?? 0.7, replaced.importance) : mem.importance,
       supersedes,

@@ -7015,10 +7015,10 @@ async function testPublishedFollows() {
     assert(!linked.isError && linked.text.startsWith('Link created:'), `a caller links two of their own memories (${linked.text.slice(0, 50)})`);
     const ontoTeam = await as('fol-ann', () => callTool('memory_link', { sourceId: a.id, targetId: keptCopy.id, linkType: 'related_to' }));
     const others = await as('fol-bob', () => callTool('memory_link', { sourceId: a.id, targetId: b.id, linkType: 'related_to' }));
-    assert(ontoTeam.isError && ontoTeam.text.includes('must exist and be your own') && others.isError,
+    assert(ontoTeam.isError && ontoTeam.text.includes('No memory with that id in this project.') && others.isError,
       "a link onto a team record, or between somebody else's memories, is refused");
     const nonsense = await as('fol-ann', () => callTool('memory_link', { sourceId: 'not-an-id', targetId: b.id, linkType: 'related_to' }));
-    assert(nonsense.isError && nonsense.text.includes('must exist and be your own'), 'and an id that is not one is refused, not a crash');
+    assert(nonsense.isError && nonsense.text.includes('No memory with that id in this project.'), 'and an id that is not one is refused, not a crash');
   } finally {
     await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
   }
@@ -7159,7 +7159,7 @@ async function testGoalDoor() {
     const replacing = await as('gdr-ann', () => callTool('memory_save', {
       content: 'The wheatear exporter writes parquet and a manifest.', tier: 'mid', tags: ['project:goaldoor'], supersedes: [mine.id, theirs.id],
     }));
-    assert(replacing.text.includes(`superseded: ${mine.id}`) && !replacing.text.includes(theirs.id) && replacing.text.includes('1 named id(s) were not yours'),
+    assert(replacing.text.includes(`superseded: ${mine.id}`) && !replacing.text.includes(theirs.id) && replacing.text.includes('1 named id(s) were not replaced'),
       `a save reports the ids it replaced, and that it passed one by (${replacing.text.slice(50, 170)})`);
   } finally {
     for (const owner of ['gdr-ann', 'gdr-bob']) {
@@ -8089,7 +8089,7 @@ async function testPrivateProjectHandles() {
 
     // ── an id is not a way in ──
     const forced = await tool('memory_goal', { goalId: goal.id, description: 'Overwritten from outside.', status: 'active' });
-    assert(forced.isError && forced.text.includes('private project') && (await payloadOf(goal.id))?.content === 'Finish the pipit ledger audit by June.',
+    assert(forced.isError && forced.text === 'No memory with that id in this project.' && (await payloadOf(goal.id))?.content === 'Finish the pipit ledger audit by June.',
       `memory_goal does not change a private project's goal from a session elsewhere, even given its id (${forced.text.slice(0, 50)})`);
 
     const alike = await tool('memory_save', { content: 'The pipit ledger is closed on the last Friday!', tier: 'mid', tags: ['project:example-open'] });

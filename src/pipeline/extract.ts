@@ -421,12 +421,11 @@ export async function arbitrate(
     // project it is not in, and — from a private project's session — nothing
     // but that project's own. `sessionProject` undefined is a caller that is
     // not a session, and it compares with everything.
-    const found = await searchByEmbedding(embedding, ARBITRATION_NEIGHBORS, 0.0, {
+    const neighbors = await searchByEmbedding(embedding, ARBITRATION_NEIGHBORS, 0.0, {
       excludeKind: 'episode',
       excludeTags: [...PATTERN_TAGS, ...GOAL_TAGS],
-      ...(sessionProject !== undefined ? { visibleTo: sessionProject } : {}),
+      ...(sessionProject !== undefined ? { domainOf: sessionProject } : {}),
     });
-    const neighbors = sessionProject !== undefined ? found.filter((n) => sameDomain(sessionProject, n.memory)) : found;
     withNeighbors.push({
       index: i,
       fact,
@@ -591,14 +590,20 @@ export async function arbitrate(
       // (memory_save with supersedes), never as a side effect. Since the calls
       // were split, a candidate in the session's own words is not shown external
       // memories and cannot name one here; the rule stays as the last line.
-      // An update onto a record of a private project stays in that project,
-      // whichever session wrote it: the merged text is that record's text too,
-      // and the new fact's own tags may name another project only.
+      // An update onto a record of a private project stays in that project:
+      // the merged text is that record's text too, and the new fact's own tags
+      // may name another project only. But no session writes the name of a
+      // private project it is not in.
+      const foreign = sessionProject === undefined
+        ? []
+        : privateTags.filter((tag) => tag !== `project:${sessionProject}`);
       const kept = (candidate.neighbors.find((n) => n.id === verdict.targetId)?.tags ?? [])
         .filter((tag) => privateTags.includes(tag));
       memories.push({
         ...base,
-        tags: kept.length ? [...new Set([...base.tags, ...kept])] : base.tags,
+        tags: kept.length || base.tags.some((tag) => foreign.includes(tag))
+          ? [...new Set([...base.tags, ...kept])].filter((tag) => !foreign.includes(tag))
+          : base.tags,
         content: verdict.content,
         supersedes: [verdict.targetId],
         origin: externalTargets.has(verdict.targetId) ? 'external' : origin,
@@ -686,16 +691,22 @@ const isReservedFactTag = (tag: unknown): boolean =>
  * the model filed under ANOTHER project stays there, since sessions do report
  * on other projects; unless this session's project is private, in which case it
  * carries this one as well: nothing said in a private project's session leaves
- * it by being filed elsewhere.
+ * it by being filed elsewhere. And a private project is named only by its own
+ * sessions: from any other the name is dropped, and the fact is filed as if the
+ * model had not given it.
  */
 function stampProject(memories: ExtractedMemory[], project: string): ExtractedMemory[] {
-  if (!isProjectName(project)) return memories;
-  const own = `project:${project}`;
-  const isPrivate = privateProjects().includes(project);
+  const privates = privateProjects();
+  const foreign = privates.filter((name) => name !== project).map((name) => `project:${name}`);
+  const own = isProjectName(project) ? `project:${project}` : undefined;
+  const isPrivate = privates.includes(project);
   return memories.map((memory) => {
-    if (memory.tags.includes(own)) return memory;
-    const filedElsewhere = memory.tags.some((tag) => tag.startsWith('project:'));
-    return filedElsewhere && !isPrivate ? memory : { ...memory, tags: [...memory.tags, own] };
+    const tags = memory.tags.some((tag) => foreign.includes(tag))
+      ? memory.tags.filter((tag) => !foreign.includes(tag))
+      : memory.tags;
+    const filedElsewhere = tags.some((tag) => tag.startsWith('project:'));
+    const stamped = !own || tags.includes(own) || (filedElsewhere && !isPrivate) ? tags : [...tags, own];
+    return stamped === memory.tags ? memory : { ...memory, tags: stamped };
   });
 }
 

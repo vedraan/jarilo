@@ -452,10 +452,18 @@ export interface SearchFilters {
    * The project of the session these results are SHOWN to; `null` for a session
    * whose project is not known. Records of a private project other than that
    * one are left out unless released — see src/scope.ts. Undefined, the
-   * default, applies no such rule: arbitration, duplicate detection, promotion
-   * and pruning must see everything the owner has.
+   * default, applies no such rule: promotion and pruning must see everything
+   * the owner has.
    */
   visibleTo?: string | null;
+
+  /**
+   * The project of the session that may CHANGE what is found; `null` for a
+   * session with none. Only records of that session's own domain match — see
+   * sameDomain() in src/scope.ts. Set where a search picks the record to merge
+   * into. Undefined, the default, applies no such rule.
+   */
+  domainOf?: string | null;
 }
 
 // ─── Pattern tripwires (v0.4) ───────────────────────────────────────

@@ -19,7 +19,7 @@ import { isPatternTagged } from '../types/memory.js';
 import { DUPLICATE_SIMILARITY } from '../types/memory.js';
 import { embed } from './embeddings.js';
 import { storeMemory, findNearDuplicate, LOG_CONTENT_LIMIT } from './store.js';
-import { SCOPE_TAG_PREFIX, sameDomain } from '../scope.js';
+import { SCOPE_TAG_PREFIX } from '../scope.js';
 import { recacheMemory } from '../cache/redis.js';
 import { createLogger } from '../logger.js';
 import { db } from './db.js';
@@ -95,8 +95,9 @@ export interface GoalRecord {
  *
  * @param input.description - Restated description. Omit to keep the existing one.
  * @param input.progress - New progress note. Omit to keep the existing content's note.
- * @returns The updated record, or null if `goalId` does not exist (never guess
- *   which goal was meant — the caller should report the miss).
+ * @returns The updated record, or null if `goalId` does not exist or is not a
+ *   goal that is still believed (never guess which goal was meant — the caller
+ *   should report the miss).
  */
 export async function updateGoal(input: {
   goalId: string;
@@ -123,6 +124,14 @@ export async function updateGoal(input: {
   // id would rewrite its content and tags and disarm it (v0.4).
   if (isPatternTagged(payload.tags as string[] | undefined)) {
     log.warn('updateGoal: refused, the id is a pattern', { goalId: input.goalId });
+    return null;
+  }
+
+  // Only a goal, and only one still believed. An ordinary fact handed in here
+  // became a goal, and a retired record was rewritten and reported as updated.
+  const isGoal = (payload.tags as string[] | undefined)?.some((t) => t.startsWith('goal:')) === true;
+  if (!isGoal || !(Number(payload.confidence ?? 0) > 0)) {
+    log.warn('updateGoal: refused, the id is not an active-set goal', { goalId: input.goalId });
     return null;
   }
 
@@ -206,7 +215,7 @@ export async function createOrUpdateGoal(input: {
   /**
    * The project of the session that states the goal; `null` when it has none.
    * A goal is folded only into one of the same domain — see sameDomain().
-   * Undefined compares with every goal, as before.
+   * Undefined compares with every goal.
    */
   sessionProject?: string | null;
 }): Promise<GoalRecord> {
@@ -219,13 +228,12 @@ export async function createOrUpdateGoal(input: {
   for (const status of ['active', 'completed', 'abandoned'] as const) {
     const match = await findNearDuplicate(embedding, DUPLICATE_SIMILARITY, {
       tags: [`goal:${status}`],
-      ...(input.sessionProject !== undefined ? { visibleTo: input.sessionProject } : {}),
+      // Folding writes this session's words into that record and answers with
+      // what the record says. Only inside one domain: not into a private
+      // project's goal from elsewhere, and not into a public goal from a
+      // private project's session. Otherwise it is a new goal.
+      ...(input.sessionProject !== undefined ? { domainOf: input.sessionProject } : {}),
     });
-    // Folding writes this session's words into that record and answers with
-    // what the record says. Only inside one domain: not into a private
-    // project's goal from elsewhere, and not into a public goal from a private
-    // project's session. Otherwise it is a new goal.
-    if (match && input.sessionProject !== undefined && !sameDomain(input.sessionProject, match.memory)) continue;
     if (match) {
       log.info('goal create folded into existing goal', {
         goalId: match.memory.id,
