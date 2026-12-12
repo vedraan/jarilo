@@ -24,6 +24,7 @@
 //
 // The `instructions` field is sent to Claude at connection time.
 
+import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
@@ -153,6 +154,13 @@ export interface BuildServerOptions {
 }
 
 /**
+ * The version this checkout reports. package.json is the one place it is
+ * written: it sits two directories above this module in `src/` and in `dist/`
+ * alike. A second, hardcoded copy here kept its first value through four releases.
+ */
+const VERSION = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+
+/**
  * Construct a fully-registered Jarilo MCP server.
  *
  * Call once per stdio process, or once per request in stateless HTTP mode.
@@ -160,7 +168,7 @@ export interface BuildServerOptions {
 export function buildServer(opts: BuildServerOptions = {}): McpServer {
   const { defaultProject } = opts;
   const server = new McpServer(
-    { name: 'jarilo', version: '0.1.0' },
+    { name: 'jarilo', version: VERSION },
     {
       capabilities: {
         tools: {},

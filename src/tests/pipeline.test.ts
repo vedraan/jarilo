@@ -7523,6 +7523,18 @@ async function testPayloadIndexes() {
   assert(Array.isArray(found), 'searches still run against the re-indexed collection');
 }
 
+// ── One version ─────────────────────────────────────────────────────
+
+async function testVersion() {
+  console.log('\n[version] One version: package.json has it, and the MCP server reports it');
+
+  await callTool('memory_pattern', { action: 'list' }); // ensures the client exists
+  const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url).pathname, 'utf8')) as { version: string };
+  const reported = (mcpClient as unknown as { getServerVersion(): { name: string; version: string } | undefined }).getServerVersion();
+  assert(/^\d+\.\d+\.\d+$/.test(pkg.version) && pkg.version !== '0.1.0' && reported?.name === 'jarilo' && reported.version === pkg.version,
+    `the MCP server reports the version written in package.json, and nothing else states one (${reported?.version} / ${pkg.version})`);
+}
+
 // ── Doctor: what is wrong, and what to run ─────────────────────────
 
 async function testDoctor() {
@@ -7796,6 +7808,7 @@ async function main() {
     await testClientInstaller();
     await testPurge();
     await testWholeStoreReads();
+    await testVersion();
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,
