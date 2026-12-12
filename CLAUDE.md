@@ -69,7 +69,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1216 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1233 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -494,7 +494,14 @@ src/
   is itself external — otherwise the VERDICT is refused and the fact is stored beside its target, as
   external. An UPDATE onto an external memory stays external whoever wrote the update: the assistant
   restating an external memory in a clean position would otherwise launder it. Trust is raised
-  deliberately (`memory_save` with `supersedes`), never as a side effect. `consolidateSession`'s
+  deliberately (`memory_save` with `supersedes`), never as a side effect. Arbitration is TWO
+  calls, like extraction. The session's own candidates are decided in a call that holds no
+  outside text — no outside fact, and external memories are filtered out of the neighbours they
+  are shown — because an UPDATE there stores the MODEL'S content as a trusted memory; one shared
+  prompt was where a page's words and a trusted write still met. The outside candidates go in a
+  second call, and a verdict counts only for a candidate that was in the call that returned it
+  (indexes stay global, so the filter is one `Set`). The cost: a session fact can no longer
+  merge into or retire an external memory; it is stored beside it. `consolidateSession`'s
   dedup is unchanged on purpose: a session fact that duplicates an external memory is dropped, which
   is conservative in the same direction
 - `storeMemory` caps an external memory at the mid tier, `promoteMemories` lets one climb short → mid
@@ -625,9 +632,13 @@ src/
   exception that escapes the async listener is an unhandled rejection, which ends the process —
   for everybody, from one request by anyone holding a token. URL parsing answers 400,
   `authenticate()` is wrapped (an error there refuses the request), and the
-  `runAsOwner(… serve …)` call has a last catch that answers 500. `/ingest` is limited per owner:
-  `JARILO_INGEST_LIMIT` (60) uploads in a ten-minute sliding window, then 429 with `Retry-After`,
-  because every upload starts an extractor and model calls on the operator's login. Uploaded
+  `runAsOwner(… serve …)` call has a last catch that answers 500, and the gateway process logs an
+  unhandled rejection instead of dying of it. `/ingest` is limited per owner, in two tiers over
+  a ten-minute window: past `JARILO_INGEST_LIMIT` (60) an upload is still stored and queued but
+  starts NO extractor — the entry waits for the next sweep — and only past ten times that is it
+  refused (429, `Retry-After`). The first version refused at the limit, and a refused upload is
+  a session lost: the container hook does not retry, and every container of one operator is one
+  owner. A request that fails validation takes no slot; `0` switches the limit off. Uploaded
   transcripts and queue entries are written 0600 in 0700 directories (a mode applies on creation
   only), the logger chmods `jarilo.log` to 0600 once per process, and the intuition baseline
   cache is keyed by owner
@@ -654,10 +665,30 @@ src/
   gone a quarter of a second later. The store never drops an index. The suite's index test does,
   to stand in for an old collection, so it runs after every test that takes a snapshot — keep it
   there. It killed one whole suite run with no Results line before it was understood
+- A memory QUOTED anywhere is one line, with its mark. `quoteOf(m, max)` in types/memory.ts is
+  for a memory's text inside a line ABOUT it — `memory_reflect` (contradictions, orphans,
+  consolidation topics), the near-duplicate notice of `memory_save` (which offers to REPLACE the
+  memory, so it must show whether it is a marked one) — and the operator listings of
+  `npm run team` and `npm run purge` print `oneLine()`. `oneLine` collapses control characters
+  too (`\p{Cc}`: NEL, escape) and drops the bidirectional overrides; `\s` alone missed them. The
+  COMPACT view's lines go through `shownContent` — its `clip()` only collapsed newlines, so a
+  bare carriage return or a line separator survived in the one rendering that is actually
+  injected. `memory_timeline` flattens the date reference (a free string), and fading topics and
+  stale clusters read `shownTags`. A `goal:active` memory whose origin is `external` is filtered
+  out where goals are gathered for injection: it is not a commitment the user made, and it used
+  to be rendered as "You set a goal"
+- Ownership, the second pass. `storeMemory` writes `superseded_by` links only for the ids
+  `db.ownedIds` returns, each once, and both tools cap `supersedes` at 100: a link used to be
+  written for every id NAMED, which was the hole `memory_link` had just had closed. `ownerClause`
+  in db.ts never counts a record with no owner as a reserved owner's (`@team`), strict or not —
+  the operator's team command runs non-strict. `attributeToolWrites` calls `followPublished`
+  BEFORE it demotes the source, so a failure between the two is retried instead of leaving the
+  copy unmarked for good. `npm run user -- add` also refuses an id that still has publications
+  (`publishedBy`), and an id that begins with `-`
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1216 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1233 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
@@ -686,7 +717,8 @@ SessionEnd / PreCompact hook
   → slice transcript (drop tool output, thinking, plumbing; keep prose + tool names; mark outside content)
   → extract candidate facts            (headless Claude, JARILO_EXTRACT_MODEL)
   → extract from outside content       (a second call, only when the slice has any; stored as external)
-  → arbitrate against stored neighbours (one batched call): ADD / UPDATE / DELETE / NOOP
+  → arbitrate against stored neighbours (one batched call per kind of candidate — the session's
+    own, then the outside ones): ADD / UPDATE / DELETE / NOOP
   → consolidateSession: store facts + episode, auto-link, promote, prune
   → append a summary line to ~/.jarilo/pipeline.log
 ```
@@ -735,7 +767,7 @@ Manual run: `node dist/pipeline/extract.js --session <id>` or `--sweep`.
 | `JARILO_GATEWAY` | *(unset)* | `1` disables CWD-based project tagging (gateway mode) |
 | `JARILO_GATEWAY_TOKEN` | *(none — required for gateway)* | Bearer token; gateway refuses to start without it |
 | `JARILO_GATEWAY_HOST` / `JARILO_GATEWAY_PORT` | `172.17.0.1` / `8801` | Gateway bind address |
-| `JARILO_INGEST_LIMIT` | `60` | Transcript uploads one owner may make in ten minutes before the gateway answers 429 |
+| `JARILO_INGEST_LIMIT` | `60` | Uploads by one owner that may start an extractor within ten minutes; past it they are queued for the next sweep, past ten times it refused (429). `0` = no limit |
 
 ## Performance (measured at 5.6K vectors)
 - Embedding: ~20ms (GPU, warm)

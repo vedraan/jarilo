@@ -559,6 +559,7 @@ SessionEnd / PreCompact hook
   → extract candidate facts            (headless Claude, JARILO_EXTRACT_MODEL)
   → extract from outside content       (a second call, only when there is any)
   → arbitrate against stored neighbours: ADD / UPDATE / DELETE / NOOP
+                                       (your own facts and outside facts in separate calls)
   → consolidateSession: store facts + episode, auto-link, promote, prune
   → append a line to ~/.jarilo/pipeline.log
 ```
@@ -608,6 +609,14 @@ call gets only the external messages, each run led by what you had asked, and
 everything it returns is stored as `external`. A session that read nothing
 outside costs one call, as before.
 
+Deciding what each candidate does to the store is split the same way. Your own
+facts are arbitrated in a call that contains no outside text — no outside fact,
+and no external memory among the neighbours it is shown — because an update
+there is stored, in the model's words, as a trusted memory. Outside facts are
+arbitrated in a second call, and a verdict counts only for a candidate that was
+in the call that returned it. A fact of yours therefore never merges into an
+external memory: it is stored beside it, trusted.
+
 An `external` memory
 
 - cannot `UPDATE` or `DELETE` a memory that is not external itself — the verdict
@@ -617,6 +626,8 @@ An `external` memory
   purpose, with `memory_save` and `supersedes`;
 - is capped at the mid tier, is never promoted to long, and is never a Core
   Memory;
+- is never shown as a goal, whatever tags it carries: a goal is a commitment
+  you made;
 - is shown with an `(external)` mark in the injected context and by the search
   tools, with one line saying what the mark means. The directive block in
   `CLAUDE.md` says the same, so re-run the installer after upgrading.
@@ -873,7 +884,7 @@ extractor, the queue entry survives and the next `--sweep` retries it.
 | `JARILO_GATEWAY_HOST` | `172.17.0.1` | Bind address (the docker bridge) |
 | `JARILO_GATEWAY_PORT` | `8801` | Bind port |
 | `JARILO_GATEWAY` | `1` via `npm run gateway` | Disables CWD-based project tagging |
-| `JARILO_INGEST_LIMIT` | `60` | Transcript uploads one caller may make in ten minutes; past it the gateway answers 429 with `Retry-After` |
+| `JARILO_INGEST_LIMIT` | `60` | Uploads by one caller that may start an extraction within ten minutes. Past it an upload is still stored, and waits for the next sweep; past ten times it, the gateway answers 429. `0` switches the limit off |
 | `JARILO_HOME` | `~/.jarilo` | Where `/ingest` writes transcripts and queue entries |
 | `QDRANT_COLLECTION` | `jarilo_memories` | Set explicitly to opt into isolation mode |
 | `REDIS_PREFIX` | `jarilo` | Set explicitly to opt into isolation mode |
@@ -903,10 +914,11 @@ Tokens are stored as SHA-256 hashes in `~/.jarilo/users.json` (mode 0600): a cop
 lets nobody in. A user id is letters, digits and `. _ @ -`; it may not begin with `@`, and it
 may not be the operator's own owner id.
 
-An id is all that ties a memory to a person, and removing a user leaves their memories in the
-store. So `add` asks the store first and refuses an id that already owns memories — the new
-person would be handed all of them — unless you add `--inherit`. It also refuses when the
-store cannot be asked; `--inherit` skips the question.
+An id is all that ties a memory to a person, and removing a user leaves their memories — and
+whatever they published — in the store. So `add` asks the store first and refuses an id that
+already owns memories or still has publications: the new person would be handed all of them.
+Add `--inherit` if that is what you mean. It also refuses when the store cannot be asked;
+`--inherit` skips the question. The id comes first, then the options.
 
 The operator's token (`JARILO_GATEWAY_TOKEN`) keeps working. It is the owner the installation
 is configured as — a team of one — with admin rights. A running gateway picks up a change to
@@ -949,6 +961,8 @@ file, wherever they are started — the host's own hooks start an extractor too.
 A memory that carries a mark — `(team: name)` or `(external)` — is always shown as ONE line,
 with only plain tags. Its text was written by somebody else, or drawn from a page, and a line
 break in it could otherwise pass for a separate, unmarked entry or a heading of the context.
+The same holds wherever a memory is quoted — search results, the timeline, the reflection
+report, and the notice that offers to replace a near-duplicate, which shows the mark too.
 
 ### Publishing and withdrawing
 
@@ -996,10 +1010,14 @@ tell who had already been told it.
   For people on other machines, put it behind a reverse proxy that terminates TLS, or on a
   private network (a VPN, a tailnet): a bearer token sent in clear is a token for anyone on
   the path.
-- Uploads are limited per person — 60 in ten minutes, `JARILO_INGEST_LIMIT` — because each one
-  starts an extraction on the host. Uploaded transcripts, queue entries and the log are created
-  readable by the gateway's account only. A directory that already existed keeps its mode: on a
-  host that ran the gateway before, `chmod 700 ~/.jarilo/ingest ~/.jarilo/queue` once.
+- Each upload starts an extraction on the host, so they are limited per person: 60 in ten
+  minutes, `JARILO_INGEST_LIMIT`. Past the limit an upload is still stored and queued — nothing
+  a session said is dropped — but it waits for the next sweep instead of starting an extraction
+  of its own. Only past ten times the limit is an upload refused. All the containers of one
+  operator count as one person.
+- Uploaded transcripts, queue entries and the log are created readable by the gateway's account
+  only. A directory that already existed keeps its mode: on a host that ran the gateway before,
+  `chmod 700 ~/.jarilo/ingest ~/.jarilo/queue` once.
 - Signing in through a company identity provider is not built. `authenticate()` in
   `src/identity.ts` is the one place it would go.
 - Memory tools called from a teammate's machine are filed under project `unknown` unless the
@@ -1048,7 +1066,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1216 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1233 tests)
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
@@ -1092,7 +1110,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1216 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1233 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)
