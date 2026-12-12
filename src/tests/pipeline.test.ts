@@ -4921,7 +4921,7 @@ async function testTier2Semantic() {
   assert(calls.length === 1 && calls[0].mode === 'document', 'one embedding, with the DOCUMENT prefix');
   assert(readFileSync(join(tmp, `jarilo-injected-${on.sessionId}.fired`), 'utf8') === '["example-semantic"]',
     'the same .fired rules apply');
-  assert(auditLines().some((l) => / inject pattern=example-semantic semscore=0\.850$/.test(l)),
+  assert(auditLines().some((l) => / inject pattern=example-semantic semscore=0\.850 mode=live would_fire=1$/.test(l)),
     'the score sits in the [0.60, 0.95] calibration band, so it is logged: name and score only');
   assert(auditLines().every((l) => !l.includes('paraphrase')), 'and the prompt never is');
   const again = await runDetect('local', paraphrase, { tmp, snapshot, sessionId: on.sessionId, env: env({ JARILO_PATTERN_SEMANTIC: '1' }) });
@@ -4931,7 +4931,7 @@ async function testTier2Semantic() {
   const before = auditLines().length;
   const strict = await runDetect('local', paraphrase, { tmp, snapshot, env: env({ JARILO_PATTERN_SEMANTIC: '1', JARILO_PATTERN_THRESHOLD: '0.9' }) });
   assert(strict.stdout === '', 'JARILO_PATTERN_THRESHOLD=0.9: a 0.85 paraphrase does not fire');
-  assert(auditLines().slice(before).some((l) => /semscore=0\.850$/.test(l)), 'but its score is still logged for calibration');
+  assert(auditLines().slice(before).some((l) => /semscore=0\.850 mode=live would_fire=0$/.test(l)), 'but its score is still logged for calibration');
   const far = await runDetect('local', long('something entirely unrelated'), { tmp, snapshot, env: env({ JARILO_PATTERN_SEMANTIC: '1' }) });
   assert(far.stdout === '', 'an unrelated prompt does not fire');
 

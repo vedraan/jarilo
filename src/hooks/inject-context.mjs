@@ -1325,7 +1325,8 @@ function renderSignal(pattern, matched) {
 
 // ─── Pattern tripwires: tier-2 semantic match ───────────────────────
 //
-// Optional and host-only. Only with JARILO_PATTERN_SEMANTIC=1, only in
+// Optional and host-only. Only when set to `1` or `audit` (JARILO_PATTERN_SEMANTIC,
+// or `patternSemantic` in config.json), only in
 // `--mode local` (a container has no route to Ollama — giving it one is a new
 // authenticated gateway surface, its own decision), only when tier 1 missed,
 // and only for prompts long enough to carry a meaning worth 20 ms. Still no
@@ -1352,6 +1353,28 @@ function semanticThreshold() {
   return Number.isFinite(n) && n > 0 && n <= 1 ? n : SEMANTIC_DEFAULT_THRESHOLD;
 }
 
+/**
+ * How tier 2 is set: 'live' (signals), 'audit' (scores and logs, never signals)
+ * or null (off).
+ *
+ * JARILO_PATTERN_SEMANTIC when it is set — an empty string included, which means
+ * off — otherwise `patternSemantic` in $JARILO_HOME/config.json. Anything but
+ * "audit" and "1" (or 1) is off. Never throws.
+ */
+function semanticSetting() {
+  let value = process.env.JARILO_PATTERN_SEMANTIC;
+  if (value === undefined) {
+    try {
+      const home = process.env.JARILO_HOME || join(homedir(), '.jarilo');
+      value = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))?.patternSemantic;
+    } catch {
+      // No config file is the normal case, and a broken one means not set.
+    }
+  }
+  if (value === 'audit') return 'audit';
+  return value === '1' || value === 1 ? 'live' : null;
+}
+
 function cosine(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || !a.length) return -1;
   let dot = 0;
@@ -1371,6 +1394,9 @@ function cosine(a, b) {
  * prompt, at or above the threshold. Highest score wins; snapshot order breaks
  * an exact tie.
  *
+ * In audit mode the scores are computed and logged the same way, and the answer
+ * is always null: no signal, nothing in `.fired`.
+ *
  * Any failure — no dist, no Ollama, a timeout, a malformed vector — returns
  * null and says so on stderr only. Never a failure marker: the session's
  * memory is fine, only the tripwire blinked.
@@ -1378,12 +1404,17 @@ function cosine(a, b) {
  * @returns { pattern, score } or null.
  */
 async function matchTier2(mode, snapshot, fired, prompt) {
-  if (process.env.JARILO_PATTERN_SEMANTIC !== '1' || mode !== 'local') return null;
+  if (mode !== 'local') return null;
   if (Array.from(prompt.trim()).length < SEMANTIC_MIN_CHARS) return null;
 
   const candidates = snapshot.filter((p) => p && PATTERN_NAME.test(p.name ?? '') && !fired.includes(p.name)
     && Array.isArray(p.exemplarVectors) && p.exemplarVectors.length);
   if (!candidates.length) return null;
+
+  // Asked last: from config.json this is a file read, which a prompt that tier 2
+  // could not run on does not pay.
+  const setting = semanticSetting();
+  if (!setting) return null;
 
   let vector;
   try {
@@ -1411,13 +1442,15 @@ async function matchTier2(mode, snapshot, fired, prompt) {
     const score = Math.max(...pattern.exemplarVectors.map((ex) => cosine(vector, ex)));
     // Calibration data, the findNearDuplicate precedent: the threshold gets
     // retuned from what real prompts score, not argued about. Name and score
-    // only.
-    if (score >= SEMANTIC_LOG_BAND[0] && score <= SEMANTIC_LOG_BAND[1]) {
-      audit(mode, `pattern=${pattern.name} semscore=${score.toFixed(3)}`);
+    // only. An audit run logs every would-be fire, however far above the band.
+    const wouldFire = score >= threshold;
+    const inBand = score >= SEMANTIC_LOG_BAND[0] && score <= SEMANTIC_LOG_BAND[1];
+    if (inBand || (setting === 'audit' && wouldFire)) {
+      audit(mode, `pattern=${pattern.name} semscore=${score.toFixed(3)} mode=${setting} would_fire=${wouldFire ? 1 : 0}`);
     }
-    if (score >= threshold && (!best || score > best.score)) best = { pattern, score };
+    if (wouldFire && (!best || score > best.score)) best = { pattern, score };
   }
-  return best;
+  return setting === 'live' ? best : null;
 }
 
 /**
