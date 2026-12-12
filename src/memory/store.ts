@@ -9,7 +9,7 @@
 
 import { v4 as uuid } from 'uuid';
 import type { Memory, MemoryTier, MemorySearchResult, SearchFilters, Episode, MemoryKind, MemoryOrigin, SessionSentiment } from '../types/memory.js';
-import { EMBEDDING_DIM, MAX_ACTIVE_MEMORIES, MEMORY_CAP_WARNING_THRESHOLD, PATTERN_TAGS, isPatternTagged } from '../types/memory.js';
+import { EMBEDDING_DIM, MAX_ACTIVE_MEMORIES, MEMORY_CAP_WARNING_THRESHOLD, PATTERN_TAGS, PAYLOAD_INDEXES, isPatternTagged } from '../types/memory.js';
 import { embed, EMBED_VERSION } from './embeddings.js';
 import { calculateImportance, shouldPrune, shouldPromote, nextTier } from './decay.js';
 import { cacheMemory, recacheMemory, storeLink, getEmbedVersion, setEmbedVersion } from '../cache/redis.js';
@@ -83,34 +83,9 @@ export async function ensureCollection(): Promise<void> {
       vectors: { size: EMBEDDING_DIM, distance: 'Cosine' },
     });
 
-    await qdrant.createPayloadIndex(COLLECTION, {
-      field_name: 'tier',
-      field_schema: 'keyword',
-    });
-    await qdrant.createPayloadIndex(COLLECTION, {
-      field_name: 'tags',
-      field_schema: 'keyword',
-    });
-    await qdrant.createPayloadIndex(COLLECTION, {
-      field_name: 'importance',
-      field_schema: 'float',
-    });
-    await qdrant.createPayloadIndex(COLLECTION, {
-      field_name: 'kind',
-      field_schema: 'keyword',
-    });
-    await qdrant.createPayloadIndex(COLLECTION, {
-      field_name: 'sentiment',
-      field_schema: 'keyword',
-    });
-    await qdrant.createPayloadIndex(COLLECTION, {
-      field_name: 'temporalRef',
-      field_schema: 'keyword',
-    });
-    await qdrant.createPayloadIndex(COLLECTION, {
-      field_name: 'owner',
-      field_schema: 'keyword',
-    });
+    for (const { field, schema } of PAYLOAD_INDEXES) {
+      await qdrant.createPayloadIndex(COLLECTION, { field_name: field, field_schema: schema, wait: true });
+    }
     // A collection created now can only ever receive prefixed vectors, so record
     // the current scheme rather than leaving the marker unset and warning about a
     // migration that has nothing to migrate. Best-effort: Redis is a cache, and
@@ -127,18 +102,22 @@ export async function ensureCollection(): Promise<void> {
   } else {
     log.debug('collection already exists', { name: COLLECTION });
 
-    // The owner index, for a collection created before records had owners.
+    // Whichever indexes this collection lacks: one created before a field was
+    // indexed never gained it, and searched that field unindexed from then on.
     // Checked rather than simply re-created: asking Qdrant to create an index
     // that exists is accepted, but takes a few hundred milliseconds, and this
-    // function runs in front of every injection.
+    // function runs in front of every injection. `wait`, so that the index is
+    // there when this returns: without it the call comes back first, and the
+    // next process to look still finds it missing and creates it again.
     try {
       const info = await qdrant.getCollection(COLLECTION);
-      if (!info.payload_schema?.owner) {
-        await qdrant.createPayloadIndex(COLLECTION, { field_name: 'owner', field_schema: 'keyword' });
-        log.info('owner index created');
+      const missing = PAYLOAD_INDEXES.filter(({ field }) => !info.payload_schema?.[field]);
+      for (const { field, schema } of missing) {
+        await qdrant.createPayloadIndex(COLLECTION, { field_name: field, field_schema: schema, wait: true });
       }
+      if (missing.length) log.info('payload indexes created', { fields: missing.map(({ field }) => field) });
     } catch (err) {
-      log.warn('could not ensure the owner index', { error: err instanceof Error ? err.message : err });
+      log.warn('could not ensure the payload indexes', { error: err instanceof Error ? err.message : err });
     }
 
     // Scalar quantization trigger: when the collection exceeds 3000 vectors,

@@ -6839,6 +6839,38 @@ async function testWholeStoreReads() {
     `and the most recent are the ones stored last (got ${recent.map((e) => e.summary).join(' | ')})`);
 }
 
+// ── Payload indexes: the same list for a new collection and an old one ──
+
+async function testPayloadIndexes() {
+  console.log('\n[indexes] Payload indexes: an existing collection is given whichever it lacks');
+
+  const { PAYLOAD_INDEXES } = await import('../types/memory.js');
+  const doctor = await import('../ops/doctor.js');
+  const indexed = async () => Object.keys((await qdrant.getCollection(TEST_COLLECTION)).payload_schema ?? {});
+
+  assert(PAYLOAD_INDEXES.some((index) => index.field === 'confidence' && index.schema === 'float')
+    && doctor.EXPECTED_INDEXES.join(',') === PAYLOAD_INDEXES.map((index) => index.field).join(','),
+    'every search filters on confidence, so it is indexed; and the doctor checks the list the store creates from');
+
+  // A collection from before some of these fields were indexed.
+  await qdrant.deletePayloadIndex(TEST_COLLECTION, 'sentiment', { wait: true });
+  await qdrant.deletePayloadIndex(TEST_COLLECTION, 'kind', { wait: true });
+  const before = await indexed();
+  assert(!before.includes('sentiment') && !before.includes('kind'), 'setup: two indexes are gone');
+  const finding = await doctor.checkVectorStore();
+  assert(finding.level === 'warn' && finding.detail.includes('kind') && finding.detail.includes('sentiment'),
+    `the doctor says which are missing (${finding.detail})`);
+
+  await ensureCollection();
+  const after = await indexed();
+  assert(PAYLOAD_INDEXES.every((index) => after.includes(index.field)),
+    `ensureCollection creates whichever an existing collection lacks (now: ${after.sort().join(', ')})`);
+  assert((await doctor.checkVectorStore()).level === 'ok', 'and then the doctor has nothing to say about indexes');
+
+  const found = await searchByEmbedding(await embed('anything at all', 'query'), 3, 0.0, { excludeKind: 'episode' });
+  assert(Array.isArray(found), 'searches still run against the re-indexed collection');
+}
+
 // ── Doctor: what is wrong, and what to run ─────────────────────────
 
 async function testDoctor() {
@@ -7105,6 +7137,7 @@ async function main() {
     await testClientInstaller();
     await testPurge();
     await testWholeStoreReads();
+    await testPayloadIndexes();
     await testDoctor();
     await testBackup();
     // Last: recreates the collection.

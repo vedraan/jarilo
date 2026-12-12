@@ -18,6 +18,7 @@ import { closeRedis, getEmbedVersion, getRedis } from '../cache/redis.js';
 import { isMain } from '../is-main.js';
 import { EMBED_VERSION } from '../memory/embeddings.js';
 import { currentOwner } from '../owner.js';
+import { PAYLOAD_INDEXES } from '../types/memory.js';
 
 export type Level = 'ok' | 'warn' | 'fail';
 
@@ -34,8 +35,8 @@ const COLLECTION = process.env.QDRANT_COLLECTION ?? 'jarilo_memories';
 const OLLAMA_URL = process.env.OLLAMA_URL ?? 'http://localhost:11435';
 const EMBED_MODEL = process.env.EMBED_MODEL ?? 'nomic-embed-text';
 
-/** The payload fields searches filter on. A collection created early lacks some. */
-export const EXPECTED_INDEXES = ['tier', 'tags', 'importance', 'kind', 'sentiment', 'temporalRef', 'owner'];
+/** The payload fields searches filter on: the same list the store creates them from. */
+export const EXPECTED_INDEXES = PAYLOAD_INDEXES.map((index) => index.field);
 
 const ok = (check: string, detail: string): Finding => ({ check, level: 'ok', detail });
 const warn = (check: string, detail: string, remedy: string): Finding => ({ check, level: 'warn', detail, remedy });
@@ -262,7 +263,7 @@ export async function checkVectorStore(): Promise<Finding> {
     const detail = `${info.points_count ?? 0} records in ${COLLECTION}`;
     return missing.length
       ? warn(check, `${detail}; no payload index on ${missing.join(', ')}`,
-        'harmless at a few hundred records; see "Existing collections miss most payload indexes" in IMPROVEMENTS.md')
+        'they are created the next time a session starts or ends; nothing to run')
       : ok(check, detail);
   } catch (err) {
     return fail(check, `${QDRANT_URL} is not reachable (${reason(err)})`, remedy);

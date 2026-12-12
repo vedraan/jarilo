@@ -306,6 +306,22 @@ export const DECAY_RATES: Record<MemoryTier, number> = {
 export const EMBEDDING_DIM = 768;
 
 /**
+ * The payload fields searches filter on, and how each is indexed. One list:
+ * a new collection is created with all of them, an existing one is given
+ * whichever it lacks, and the doctor reports any that are missing.
+ */
+export const PAYLOAD_INDEXES: ReadonlyArray<{ field: string; schema: 'keyword' | 'float' }> = [
+  { field: 'tier', schema: 'keyword' },
+  { field: 'tags', schema: 'keyword' },
+  { field: 'importance', schema: 'float' },
+  { field: 'confidence', schema: 'float' },
+  { field: 'kind', schema: 'keyword' },
+  { field: 'sentiment', schema: 'keyword' },
+  { field: 'temporalRef', schema: 'keyword' },
+  { field: 'owner', schema: 'keyword' },
+];
+
+/**
  * Hard cap on total active memories in the Qdrant collection.
  * Prevents semantic collapse (Stanford research: search quality degrades past ~10K vectors
  * in a single HNSW graph as cosine distances converge).
