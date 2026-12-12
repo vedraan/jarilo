@@ -25,7 +25,7 @@
 //     nobody and is never returned.
 
 import { QdrantClient } from '@qdrant/js-client-rest';
-import { currentOwner, isValidOwner } from '../owner.js';
+import { currentOwner, isValidOwner, TEAM_OWNER } from '../owner.js';
 
 export const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
 export const COLLECTION = process.env.QDRANT_COLLECTION ?? 'jarilo_memories';
@@ -99,21 +99,26 @@ function strict(): boolean {
   return process.env.JARILO_REQUIRE_OWNER_CONTEXT === '1';
 }
 
-/** "Mine" — and, on a single-user install, "or not yet anyone's". */
-function ownerClause(): Filter {
+/**
+ * "Mine" — and, on a single-user install, "or not yet anyone's". With `shared`,
+ * also the team space: records anyone may READ. No write passes it, so a team
+ * record stays out of reach of everything that changes or deletes by id.
+ */
+function ownerClause(shared = false): Filter {
   const mine = { key: 'owner', match: { value: currentOwner() } };
-  if (strict()) return { must: [mine] };
-  return { should: [mine, { is_empty: { key: 'owner' } }] };
+  const team = { key: 'owner', match: { value: TEAM_OWNER } };
+  if (strict()) return shared ? { should: [mine, team] } : { must: [mine] };
+  return { should: [mine, { is_empty: { key: 'owner' } }, ...(shared ? [team] : [])] };
 }
 
-/** `filter`, narrowed to the current owner's records. */
-export function ownedFilter(filter?: Filter | null): Filter {
-  return { ...(filter ?? {}), must: [...asArray(filter?.must), ownerClause()] };
+/** `filter`, narrowed to the current owner's records — and, with `shared`, the team space. */
+export function ownedFilter(filter?: Filter | null, shared = false): Filter {
+  return { ...(filter ?? {}), must: [...asArray(filter?.must), ownerClause(shared)] };
 }
 
 export const db = {
-  query(args: QueryArgs) {
-    return rawQdrant().query(COLLECTION, { ...args, filter: ownedFilter(args.filter) });
+  query(args: QueryArgs, opts: { shared?: boolean } = {}) {
+    return rawQdrant().query(COLLECTION, { ...args, filter: ownedFilter(args.filter, opts.shared === true) });
   },
 
   scroll(args: ScrollArgs = {}) {
@@ -146,10 +151,13 @@ export const db = {
    * By id, but only the caller's own. A scroll with `has_id` rather than the
    * client's retrieve(), which takes no filter and would hand back any id asked for.
    */
-  async retrieve(args: { ids: PointId[]; with_payload?: ScrollArgs['with_payload']; with_vector?: ScrollArgs['with_vector'] }) {
+  async retrieve(
+    args: { ids: PointId[]; with_payload?: ScrollArgs['with_payload']; with_vector?: ScrollArgs['with_vector'] },
+    opts: { shared?: boolean } = {},
+  ) {
     if (!args.ids.length) return [];
     const page = await rawQdrant().scroll(COLLECTION, {
-      filter: ownedFilter({ must: [{ has_id: args.ids }] }),
+      filter: ownedFilter({ must: [{ has_id: args.ids }] }, opts.shared === true),
       with_payload: args.with_payload ?? true,
       with_vector: args.with_vector ?? false,
       limit: args.ids.length,

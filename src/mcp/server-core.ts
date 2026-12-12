@@ -434,7 +434,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         const { direct, linked } = await multiHopRetrieve(query, {
           maxDirectHits: topK ?? 10,
           maxHops: maxHops ?? 1,
-        });
+        }, { includeShared: true });
 
         if (!direct.length && !linked.length) {
           return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
@@ -460,7 +460,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       }
 
       // Standard vector-only search
-      const results = await searchMemories(query, topK ?? 10);
+      const results = await searchMemories(query, topK ?? 10, 0.1, { includeShared: true });
       if (!results.length) {
         return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
       }

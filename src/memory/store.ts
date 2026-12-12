@@ -53,6 +53,8 @@ function pointToMemory(point: { id: string | number; payload?: Record<string, un
     invalidatedAt: (p.invalidatedAt as string | null) ?? undefined,
     progressAt: (p.progressAt as string | null) ?? undefined,
     origin: (p.origin as MemoryOrigin | null) ?? undefined,
+    publishedBy: (p.publishedBy as string | null) ?? undefined,
+    publishedFrom: (p.publishedFrom as string | null) ?? undefined,
   };
 }
 
@@ -859,7 +861,7 @@ export async function searchByEmbedding(
     filter: mustNot.length ? { must, must_not: mustNot } : { must },
     with_payload: true,
     with_vector: true,
-  });
+  }, { shared: filters?.includeShared === true });
 
   // Search quality monitoring: log avg top-5 cosine score for degradation detection.
   // If avg drops below 0.4, it may indicate semantic collapse (vector space crowding).
@@ -875,10 +877,16 @@ export async function searchByEmbedding(
 
   log.info('search returned', { hits: results.points.length });
 
-  return results.points.map((point) => ({
+  const hits = results.points.map((point) => ({
     memory: pointToMemory(point as { id: string; payload: Record<string, unknown>; vector: number[] }),
     score: point.score ?? 0,
   }));
+  if (filters?.includeShared !== true) return hits;
+
+  // A publisher still has the original of what they published. The team's copy
+  // of it, arriving in the same results, would only say the same thing twice.
+  const present = new Set(hits.map((hit) => hit.memory.id));
+  return hits.filter((hit) => !(hit.memory.publishedFrom && present.has(hit.memory.publishedFrom)));
 }
 
 // ─── Touch (access reinforcement) ───────────────────────────────────

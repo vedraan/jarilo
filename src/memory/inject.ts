@@ -38,7 +38,7 @@ import type { RetrievalResult } from './retrieval.js';
 import { computeIntuitionSignals, formatIntuitionSignals } from './intuition.js';
 import type { IntuitionSignals } from './intuition.js';
 import type { Memory } from '../types/memory.js';
-import { EXTERNAL_LEGEND, isPatternTagged, originMark } from '../types/memory.js';
+import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, originMark } from '../types/memory.js';
 import type { Episode } from '../types/memory.js';
 import { calculateImportance } from './decay.js';
 import { listPatterns, recentPatternStats } from './patterns.js';
@@ -547,7 +547,11 @@ export async function gatherContext(
   // These are independent reads — safe to parallelize.
   // When a project is specified, do project-scoped search first, then supplement
   // with unscoped cross-project results for serendipitous knowledge transfer.
-  const projectFilter = project ? { tags: [`project:${project}`] } : undefined;
+  // The team space is read here and by the search tool — where memory is shown
+  // — and nowhere else.
+  const projectFilter = project
+    ? { tags: [`project:${project}`], includeShared: true }
+    : { includeShared: true };
 
   const [pinned, episodes, retrieved] = await Promise.all([
     getPinnedMemories(),
@@ -562,7 +566,7 @@ export async function gatherContext(
     crossProjectResults = await multiHopRetrieve(sessionQuery, {
       maxDirectHits: remaining,
       maxLinkedExpansion: 5,
-    });
+    }, { includeShared: true });
   }
 
   // ── Step 5: Deduplicate BEFORE touching ──
@@ -727,6 +731,9 @@ function renderFull(parts: ContextParts): string {
   // The mark is explained wherever it appears, once.
   if ([...uniqueDirect, ...uniqueLinked, ...crossProjectDirect, ...crossProjectLinked].some((r) => r.memory.origin === 'external')) {
     sections.push(EXTERNAL_LEGEND);
+  }
+  if ([...uniqueDirect, ...uniqueLinked, ...crossProjectDirect, ...crossProjectLinked].some((r) => r.memory.publishedBy)) {
+    sections.push(TEAM_LEGEND);
   }
 
   // Intuition signals (only rendered when interesting)
@@ -966,6 +973,7 @@ function renderCompact(parts: ContextParts, budgetBytes: number): string {
   ];
 
   let externalShown = false;
+  let teamShown = false;
   for (const { header, items } of buckets) {
     const lines: string[] = [];
     for (const r of items) {
@@ -976,6 +984,7 @@ function renderCompact(parts: ContextParts, budgetBytes: number): string {
       used += cost;
       lines.push(line);
       if (r.memory.origin === 'external') externalShown = true;
+      if (r.memory.publishedBy) teamShown = true;
     }
     if (lines.length) kept.push(`${header}\n${lines.join('\n')}`);
   }
@@ -983,6 +992,7 @@ function renderCompact(parts: ContextParts, budgetBytes: number): string {
   // The mark is explained wherever it appears, once — ahead of intuition, which
   // is the section that only ever takes what is left.
   if (externalShown && fits(EXTERNAL_LEGEND)) kept.push(EXTERNAL_LEGEND);
+  if (teamShown && fits(TEAM_LEGEND)) kept.push(TEAM_LEGEND);
 
   // Intuition last, and only if the budget still has room. Not in the spec's
   // priority list, so it can never displace anything the spec mandated — but at

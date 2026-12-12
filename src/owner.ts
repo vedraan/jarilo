@@ -22,6 +22,13 @@ import { join } from 'node:path';
 
 export const DEFAULT_OWNER = 'local';
 
+/**
+ * The owner of the team space: records published for everyone who uses this
+ * store. Nobody signs in as it — ids beginning "@" are never issued to a user —
+ * and nothing is written under it except by an explicit publish.
+ */
+export const TEAM_OWNER = '@team';
+
 /** Letters, digits and . _ @ - — long enough for an email address. */
 const OWNER_PATTERN = /^[A-Za-z0-9._@-]{1,128}$/;
 

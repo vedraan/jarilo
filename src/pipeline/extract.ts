@@ -40,7 +40,7 @@ import { db } from '../memory/db.js';
 import { createLogger } from '../logger.js';
 import { maybeBackup } from '../ops/backup.js';
 import { isMain } from '../is-main.js';
-import { configuredOwner, isValidOwner, runAsOwner } from '../owner.js';
+import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
 import {
@@ -963,7 +963,10 @@ async function sweep(skipSessionId?: string): Promise<void> {
     // nothing changes. Where several people share the store, promotion and
     // pruning are each person's own and run inside that person's scope — the
     // only way they can run at all in strict mode.
-    const owners = process.env.JARILO_REQUIRE_OWNER_CONTEXT === '1' ? await db.listOwners() : [configuredOwner()];
+    // The team space is nobody's to promote or prune: a record there stays until
+    // its publisher or an admin withdraws it.
+    const owners = (process.env.JARILO_REQUIRE_OWNER_CONTEXT === '1' ? await db.listOwners() : [configuredOwner()])
+      .filter((owner) => owner !== TEAM_OWNER);
     let promoted = 0;
     let pruned = 0;
     for (const owner of owners) {

@@ -6107,6 +6107,126 @@ async function testToolWrites() {
   assert(again.saved === 2 && again.demoted === 0, `repeating it changes nothing more (saved ${again.saved}, demoted ${again.demoted})`);
 }
 
+// ── The team space: read by everyone, changed by nobody in passing ──
+
+async function testTeamSpaceReads() {
+  console.log('\n[team] The team space, read side: shown to everyone, out of reach of everything else');
+
+  const { db } = await import('../memory/db.js');
+  const { runAsOwner, TEAM_OWNER } = await import('../owner.js');
+  const { findNearDuplicate, searchMemories } = await import('../memory/store.js');
+  const { storeLink } = await import('../cache/redis.js');
+  const { TEAM_LEGEND } = await import('../types/memory.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const mk = (content: string, extra: Record<string, unknown> = {}) =>
+    storeMemory({ content, tier: 'mid', tags: ['project:teamread'], sessionId: 's-teamread', importance: 0.8, ...extra });
+  const payloadOf = async (id: string) =>
+    ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
+
+  // ann's own memory; the team's copy of it; two things bob published.
+  const mine = await as('team-ann', () => mk('The kestrel service deploys from the release branch.'));
+  const copy = await as(TEAM_OWNER, () => mk('The kestrel service deploys from the release branch.',
+    { extraPayload: { publishedBy: 'team-ann', publishedFrom: mine.id } }));
+  const rota = await as(TEAM_OWNER, () => mk('The kestrel service on-call rota changes every Monday.',
+    { extraPayload: { publishedBy: 'team-bob' } }));
+  const outside = await as(TEAM_OWNER, () => mk('A vendor page says the kestrel service needs TLS 1.3.',
+    { origin: 'external', extraPayload: { publishedBy: 'team-bob' } }));
+  const created: string[] = [mine.id, copy.id, rota.id, outside.id];
+  const find = (owner: string, shared: boolean) =>
+    as(owner, () => searchMemories('kestrel service', 20, 0.1, shared ? { includeShared: true } : undefined));
+  const idsOf = (hits: Array<{ memory: { id: string } }>) => hits.map((hit) => hit.memory.id);
+
+  try {
+    assert(originMark({ publishedBy: 'team-bob' }) === '(team: team-bob) '
+      && originMark({ publishedBy: 'team-bob', origin: 'external' }) === '(team: team-bob) (external) '
+      && originMark({ origin: 'session' }) === '',
+      'a team record is marked with who published it, and keeps its external mark');
+
+    // ── who sees what ──
+    const carolShared = await find('team-carol', true);
+    assert([copy.id, rota.id, outside.id].every((id) => idsOf(carolShared).includes(id)) && !idsOf(carolShared).includes(mine.id),
+      "someone else, where memory is shown: the team's records, and not ann's private one");
+    assert(carolShared.find((hit) => hit.memory.id === rota.id)?.memory.publishedBy === 'team-bob',
+      'and each arrives saying who published it');
+    assert(!(await find('team-carol', false)).some((hit) => created.includes(hit.memory.id)),
+      'everywhere else — the default — a team record is not there at all');
+    const annShared = await find('team-ann', true);
+    assert(idsOf(annShared).includes(mine.id) && !idsOf(annShared).includes(copy.id) && idsOf(annShared).includes(rota.id),
+      "the publisher gets her own original once, not the team's copy of it beside it");
+
+    process.env.JARILO_REQUIRE_OWNER_CONTEXT = '1';
+    try {
+      const strictShared = await find('team-carol', true);
+      assert([copy.id, rota.id, outside.id].every((id) => idsOf(strictShared).includes(id))
+        && !(await find('team-carol', false)).some((hit) => created.includes(hit.memory.id)),
+        'the same holds in strict mode');
+    } finally {
+      delete process.env.JARILO_REQUIRE_OWNER_CONTEXT;
+    }
+
+    // ── nothing changes a team record in passing ──
+    await as('team-carol', async () => {
+      await db.setPayload({ points: [rota.id], payload: { content: 'tampered' }, wait: true });
+      await db.delete({ points: [rota.id], wait: true });
+    });
+    assert((await payloadOf(rota.id))?.content === 'The kestrel service on-call rota changes every Monday.',
+      'a change or a delete by id, from someone who can read it, does nothing');
+    const twin = await as('team-carol', async () =>
+      findNearDuplicate(await embed('The kestrel service on-call rota changes every Monday.', 'document')));
+    assert(twin === null, 'duplicate detection does not see the team space: saving the same thing privately is allowed');
+
+    // ── where it is shown ──
+    const before = (await payloadOf(rota.id))?.lastAccessed;
+    const bundle = await as('team-carol', () =>
+      buildContextBundle('kestrel service on-call rota', 20, 'teamread', { consolidate: false, budgetBytes: 60_000 }));
+    assert(bundle.full.includes('- (team: team-bob) The kestrel service on-call rota changes every Monday.')
+      && bundle.full.includes('- (team: team-bob) (external) A vendor page says the kestrel service needs TLS 1.3.')
+      && bundle.full.split(TEAM_LEGEND).length === 2,
+      'the full context shows team records marked, and explains the mark once');
+    assert(bundle.compact.includes('- (team: team-bob) The kestrel service on-call rota changes every Monday.')
+      && bundle.compact.split(TEAM_LEGEND).length === 2,
+      'so does the compact view');
+    assert((await payloadOf(rota.id))?.lastAccessed === before,
+      'being shown does not touch a team record: it is not the reader\'s to keep alive');
+    const viaTool = await as('team-carol', () => callTool('memory_search', { query: 'kestrel service on-call rota' }));
+    assert(viaTool.text.includes('(team: team-bob) The kestrel service on-call rota changes every Monday.'),
+      `the search tool shows them too, marked (${viaTool.text.slice(0, 80)})`);
+
+    // ── a memory reached through a link keeps its marks ──
+    const direct = await as('team-dora', () => storeMemory({
+      content: 'The osprey importer reads the nightly drop folder.',
+      tier: 'mid', tags: ['project:teamlink'], sessionId: 's-teamlink', importance: 0.8,
+    }));
+    const linked = await as('team-dora', () => storeMemory({
+      content: 'A changelog says the drop folder moves to object storage in March.',
+      tier: 'mid', tags: ['unrelated-tag'], sessionId: 's-teamlink', importance: 0.8, origin: 'external',
+    }));
+    created.push(direct.id, linked.id);
+    await storeLink({ sourceId: direct.id, targetId: linked.id, linkType: 'related_to', strength: 0.9 });
+    const hop = await as('team-dora', () =>
+      multiHopRetrieve('osprey importer nightly drop folder', { maxDirectHits: 1 }, { tags: ['project:teamlink'] }));
+    assert(hop.linked.some((r) => r.memory.id === linked.id && r.memory.origin === 'external'),
+      `a memory reached through a link arrives with its origin (got ${JSON.stringify(hop.linked.map((r) => r.memory.origin))})`);
+
+    // ── maintenance leaves the team space alone ──
+    const doomed = await as('team-carol', () => mk('The kestrel service had a temporary dashboard.', { tier: 'short', importance: 0.2 }));
+    created.push(doomed.id);
+    const longAgo = new Date(Date.now() - 400 * 86_400_000).toISOString();
+    await qdrant.setPayload(TEST_COLLECTION, { points: [doomed.id, rota.id], payload: { lastAccessed: longAgo, createdAt: longAgo }, wait: true });
+    const sweepHome = mkdtempSync(join(tmpdir(), 'jarilo-teamsweep-'));
+    const sweep = spawnSync('node', ['dist/pipeline/extract.js', '--sweep'], {
+      encoding: 'utf8',
+      timeout: 120_000,
+      env: { ...process.env, JARILO_HOME: sweepHome, JARILO_REQUIRE_OWNER_CONTEXT: '1', JARILO_LOG_SOURCE: 'teamsweep-test' },
+    });
+    rmSync(sweepHome, { recursive: true, force: true });
+    assert(sweep.status === 0 && !(await payloadOf(doomed.id)) && !!(await payloadOf(rota.id)),
+      `a sweep prunes a person's decayed memory and leaves an equally old team record where it is (exit ${sweep.status})`);
+  } finally {
+    await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
+  }
+}
+
 // ── The pipeline runs each session as its owner ─────────────────────
 
 async function testPipelineOwners() {
@@ -6666,6 +6786,7 @@ async function main() {
     await testOriginPipeline();
     await testOriginRendering();
     await testToolWrites();
+    await testTeamSpaceReads();
     await testPipelineOwners();
     await testIdentities();
     await testPurge();

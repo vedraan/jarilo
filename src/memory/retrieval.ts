@@ -104,7 +104,7 @@ export async function multiHopRetrieve(
       ids: idsToFetch,
       with_payload: true,
       with_vector: true,
-    });
+    }, { shared: filters?.includeShared === true });
 
     for (const point of points) {
       const p = point.payload as Record<string, unknown>;
@@ -126,6 +126,11 @@ export async function multiHopRetrieve(
         confidence: p.confidence as number,
         kind: (p.kind as Memory['kind']) ?? 'fact',
         episodeId: p.episodeId as string | undefined,
+        // What a memory is marked with when it is shown. Left out here, a memory
+        // reached through a link arrived without its (external) mark.
+        origin: (p.origin as Memory['origin'] | null) ?? undefined,
+        publishedBy: (p.publishedBy as string | null) ?? undefined,
+        publishedFrom: (p.publishedFrom as string | null) ?? undefined,
       });
     }
   }
