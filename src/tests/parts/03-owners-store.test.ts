@@ -296,7 +296,7 @@ async function testStoreUsesDb() {
   assert(!source.includes('new QdrantClient') && !source.includes('getQdrant'),
     'store.ts no longer has a vector-store client of its own');
 
-  // Qdrant 1.17 cannot read back an update whose FILTER selects points with
+  // Qdrant 1.17.0 cannot read back an update whose FILTER selects points with
   // `has_id`: the write-ahead-log entry fails to deserialize, and a snapshot
   // taken afterwards does not restore. db therefore resolves the ids first and
   // updates by id. The regression test is the real thing: change and delete

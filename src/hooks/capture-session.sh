@@ -118,7 +118,7 @@ release_marker
 # Project name from the CWD, resolving session worktrees to their parent repo.
 # A plain basename would tag a session in ~/jarilo/.claude/worktrees/spec-v0.3 as
 # project "spec-v0.3", splitting one project's memory per branch. Must agree with
-# projectNameFromPath() in src/mcp/server-core.ts.
+# projectNameFromPath() in src/project.ts.
 #
 # Pure shell parameter expansion — no git spawn, no subshell beyond basename.
 case "$CWD" in

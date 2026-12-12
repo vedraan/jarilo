@@ -23,6 +23,7 @@
 // CLI:
 //   node dist/pipeline/extract.js --session <id>   process one queue entry
 //   node dist/pipeline/extract.js --sweep          process stale entries only
+//   node dist/pipeline/extract.js --requeue        put set-aside entries back, then sweep
 // Every invocation sweeps stale entries first, so a crashed run self-heals on
 // the next session end.
 

@@ -10,10 +10,11 @@
 //   - an id-addressed change (setPayload, delete, updateVectors) first asks which
 //     of the named ids are the caller's and then changes only those, so naming
 //     someone else's record changes nothing. Ask-then-change rather than one
-//     filtered update, because Qdrant 1.17 cannot read back an update whose
-//     FILTER selects points with `has_id`: the write-ahead-log entry does not
-//     deserialize, and a snapshot taken afterwards cannot be restored (measured
-//     2026-12-11; the restore drill found it). Ids in `points` are safe.
+//     filtered update, because Qdrant 1.17.0 (fixed in 1.17.1) cannot read back
+//     an update whose FILTER selects points with `has_id`: the write-ahead-log
+//     entry does not deserialize, and a snapshot taken afterwards cannot be
+//     restored (measured 2026-12-11; the restore drill found it). Ids in
+//     `points` are safe.
 //
 // Who "the current owner" is comes from src/owner.ts and nowhere else.
 //

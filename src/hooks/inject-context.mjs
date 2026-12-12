@@ -84,8 +84,8 @@ const FRAMING_NO_FILE =
  * necessity — a container has no copy of the repo, so gateway mode receives the
  * compact text over HTTP with the token already in it and must know the literal
  * to substitute. A test asserts the two agree, which is the only thing standing
- * between this and the silent-drift problem that four copies of the marker
- * filename already earned an IMPROVEMENTS row.
+ * between this and the silent-drift problem that the marker filenames, composed
+ * in more than one place, still have (README, "Left as they are").
  */
 const PATH_PLACEHOLDER = '<full-context-path>';
 
@@ -1633,7 +1633,8 @@ async function detectPatterns(mode, markerPath, prompt) {
  * `atime > mtime` under relatime is exactly "opened since written". Not proof
  * the model read it — a grep or an editor would also count — but across many
  * sessions it is the difference between knowing and guessing, and the standing
- * lesson in IMPROVEMENTS.md is to measure what the system did.
+ * lesson (README, "Known limits, and what was decided against") is to measure
+ * what the system did.
  */
 function contextWasRead(path) {
   try {
