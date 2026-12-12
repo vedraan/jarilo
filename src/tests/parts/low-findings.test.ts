@@ -107,9 +107,10 @@ async function testExtractor(kit: TestKit, dir: string): Promise<void> {
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...kit.childEnv(),
     JARILO_HOME: home,
     JARILO_LOG: join(home, 'jarilo.log'),
-    JARILO_LOG_SOURCE: 'low-findings-test',
+    JARILO_LOG_SOURCE: `${kit.LOG_TAG}.low-findings-test`,
     JARILO_EXTRACT_CMD: stub,
     JARILO_BACKUP: '0',
     TMPDIR: tmp,
@@ -255,9 +256,10 @@ async function startGateway(kit: TestKit, home: string, extra: Record<string, st
   const child = spawn(process.execPath, [SERVER], {
     env: {
       ...process.env,
+      ...kit.gatewayEnv(),
       JARILO_HOME: home,
       JARILO_LOG: log,
-      JARILO_LOG_SOURCE: 'low-findings-test',
+      JARILO_LOG_SOURCE: `${kit.LOG_TAG}.low-findings-test`,
       JARILO_GATEWAY_HOST: '127.0.0.1',
       JARILO_GATEWAY_PORT: String(port),
       JARILO_GATEWAY_TOKEN: token,
@@ -437,7 +439,7 @@ async function testUndo(kit: TestKit, dir: string): Promise<void> {
   const reconcile = (...args: string[]) => {
     const out = spawnSync(process.execPath, [RECONCILE, ...args], {
       encoding: 'utf8', timeout: 90_000,
-      env: { ...process.env, JARILO_HOME: home, JARILO_OWNER: owner, JARILO_REQUIRE_OWNER_CONTEXT: '1' },
+      env: { ...process.env, ...kit.childEnv(), JARILO_HOME: home, JARILO_OWNER: owner, JARILO_REQUIRE_OWNER_CONTEXT: '1' },
     });
     return { status: out.status, out: `${out.stdout}${out.stderr}`.trim() };
   };

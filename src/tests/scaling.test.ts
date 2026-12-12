@@ -10,10 +10,13 @@
 // These tests hit real infrastructure (Qdrant, Redis, Ollama).
 // They use a separate test collection to avoid polluting production data.
 
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { Redis } from 'ioredis';
 import { v4 as uuid } from 'uuid';
-import { embed } from '../memory/embeddings.js';
 import { EMBEDDING_DIM, MAX_ACTIVE_MEMORIES, MEMORY_CAP_WARNING_THRESHOLD } from '../types/memory.js';
 
 const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
@@ -24,6 +27,15 @@ const SUFFIX = (process.env.JARILO_TEST_SUFFIX ?? '').toLowerCase().replace(/[^a
 const TEST_COLLECTION = SUFFIX ? `jarilo_scaling_test_${SUFFIX}` : 'jarilo_scaling_test';
 const TEST_REDIS_PREFIX = SUFFIX ? `jarilo-scaletest-${SUFFIX}` : 'jarilo-scaletest';
 console.log(`[isolation] collection=${TEST_COLLECTION} redis=${TEST_REDIS_PREFIX}`);
+
+// The run's own log file, and a tag no other run has on every line of it, so that
+// the run can tell afterwards that nothing of it reached the real log. The logger
+// reads both when it is loaded: nothing that logs may be imported before this.
+const logDir = mkdtempSync(join(tmpdir(), 'jarilo-scaling-'));
+const LOG_TAG = `${process.env.JARILO_LOG_SOURCE || 'test'}-${SUFFIX ? `${SUFFIX}-` : ''}${randomUUID().slice(0, 8)}`;
+process.env.JARILO_LOG = join(logDir, 'jarilo.log');
+process.env.JARILO_LOG_SOURCE = LOG_TAG;
+const { embed } = await import('../memory/embeddings.js');
 
 const qdrant = new QdrantClient({ url: QDRANT_URL });
 const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3 });
@@ -299,6 +311,15 @@ async function testMemoryCapSanity() {
   }
 }
 
+// ── The real log ──────────────────────────────────────────────────
+
+function assertRealLogUntouched() {
+  let lines: string[] = [];
+  try { lines = readFileSync(join(homedir(), '.jarilo', 'jarilo.log'), 'utf8').split('\n'); } catch { /* none */ }
+  const ours = lines.filter((l) => l.includes(`[${LOG_TAG}`));
+  assert(ours.length === 0, `nothing from this suite reached the real ~/.jarilo/jarilo.log (${ours.length} line(s))`);
+}
+
 // ── Main ──────────────────────────────────────────────────────────
 
 async function main() {
@@ -322,6 +343,8 @@ async function main() {
     failed++;
   } finally {
     await teardown();
+    assertRealLogUntouched();
+    rmSync(logDir, { recursive: true, force: true });
   }
 
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===`);

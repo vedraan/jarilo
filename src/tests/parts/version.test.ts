@@ -1,11 +1,12 @@
 // A test part. pipeline.test.ts loads every file in this directory, in file-name
-// order, after its own tests and before the doctor and backup tests.
+// order, the numbered ones first. After them come only its order-bound tests:
+// doctor, backup, payload indexes, embed version.
 //
 //   - Use only what the kit gives you, plus imports from node: built-ins and from
 //     ../../ (the code under test).
-//   - Assume nothing about what is in the store: the built-in tests ran first and
-//     left their records, and with JARILO_TEST_ONLY=<name> they did not run at all.
-//     Use session ids, tags and texts that are your own.
+//   - Assume nothing about what is in the store: the parts before this one ran
+//     first and left their records, and with JARILO_TEST_ONLY=<name> they did not
+//     run at all. Use session ids, tags and texts that are your own.
 //   - Leave nothing another part could trip over: no changed environment variable
 //     left set, no server left listening, no private project left declared.
 //   - Never drop a payload index and never recreate the collection.

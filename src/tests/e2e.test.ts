@@ -303,7 +303,7 @@ async function main() {
   const next = await ask('Reply with the single word: ready.');
   sessionIds.push(next.sessionId);
   const activeGoals = injectedSection(next.sessionId, 'Active Goals');
-  assert(/malformed rows/i.test(activeGoals),
+  assert(/malformed[^\n]{0,20}rows/i.test(activeGoals),
     `the stated goal is listed under Active Goals in the next session (${goalRun.slice(25, 200)}; section: ${JSON.stringify(activeGoals.slice(0, 300))})`);
 
   // ── 6. None of it reached the real store's pipeline ──

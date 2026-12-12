@@ -13,14 +13,13 @@
 // how verdicts are APPLIED, which is the part that can corrupt memory. Whether a
 // model produces good verdicts is a prompt question, not a unit-test question.
 
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync, existsSync, utimesSync, realpathSync, symlinkSync, lstatSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync, existsSync, utimesSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 import { QdrantClient } from '@qdrant/js-client-rest';
-import { EMBEDDING_DIM, EXTERNAL_LEGEND, originMark } from '../types/memory.js';
+import { EMBEDDING_DIM } from '../types/memory.js';
 
 // Two runs on one machine destroy each other's data unless each names its own
 // collection and prefix. Without JARILO_TEST_SUFFIX the names are the usual ones.
@@ -68,24 +67,12 @@ delete process.env.JARILO_PIPELINE;
 const { withSocketRetry } = await import('../memory/db.js');
 const qdrant = withSocketRetry(new QdrantClient({ url: QDRANT_URL }));
 
-const { sliceTranscript, isTrivial, MAX_MESSAGE_CHARS, splitPasted, isExternalTool, parseTrustedMcp } = await import('../pipeline/transcript.js');
-const { arbitrate, processSession, attributeToolWrites } = await import('../pipeline/extract.js');
-const { buildExtractionPrompt } = await import('../pipeline/prompts.js');
-const { storeMemory, storeEpisode, touchMemory, getActiveMemoryCount, getMemoriesByTag, promoteMemories } = await import('../memory/store.js');
+const { getActiveMemoryCount } = await import('../memory/store.js');
 const { embed } = await import('../memory/embeddings.js');
-const { createOrUpdateGoal, updateGoal } = await import('../memory/goals.js');
-const { buildContextWindow, buildContextBundle, COMPACT_PATH_PLACEHOLDER } = await import('../memory/inject.js');
-const { multiHopRetrieve } = await import('../memory/retrieval.js');
 const { searchByEmbedding, ensureCollection } = await import('../memory/store.js');
 const { EMBED_VERSION } = await import('../memory/embeddings.js');
 const { getEmbedVersion, setEmbedVersion } = await import('../cache/redis.js');
 const { closeRedis, getRedis } = await import('../cache/redis.js');
-const { projectNameFromPath, resolveProject } = await import('../mcp/server-core.js');
-const {
-  sanitizeSessionId, sanitizeProject, ingestTranscript,
-  MAX_MCP_BODY_BYTES, MAX_INGEST_BODY_BYTES,
-} = await import('../mcp/gateway-ingest.js');
-const { isMain } = await import('../is-main.js');
 
 let passed = 0;
 let failed = 0;
