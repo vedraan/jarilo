@@ -614,10 +614,15 @@ facts are arbitrated in a call that contains no outside text — no outside fact
 and no external memory among the neighbours it is shown — because an update
 there is stored, in the model's words, as a trusted memory. Outside facts are
 arbitrated in a second call, and a verdict counts only for a candidate that was
-in the call that returned it. A fact of yours therefore never merges into an
-external memory: it is stored beside it, trusted — also when the two read
-almost alike, as a correction does ("30 a minute" against a page's "20").
-What you said is never dropped as a duplicate of what a page said.
+in the call that returned it. So a model never merges a fact of yours into an
+external memory.
+
+One case is decided by code instead: a fact from the session that reads almost
+exactly like a stored external memory. That is you agreeing with a page, you
+correcting it ("30 a minute" against its "20"), or the assistant repeating it,
+and code cannot tell which. The fact replaces the external memory and stays
+marked external: it is not dropped, and it is not trusted. To make it yours,
+save it with `memory_save` and `supersedes`.
 
 An `external` memory
 
@@ -628,8 +633,9 @@ An `external` memory
   purpose, with `memory_save` and `supersedes`;
 - is capped at the mid tier, is never promoted to long, and is never a Core
   Memory;
-- if it carries a goal tag, is listed among the goals with its mark, and is
-  never spoken of as a goal you set;
+- if it carries a goal tag, is listed among the goals with its mark, in its own
+  project only, and is never nagged about. Restating it through `memory_goal`
+  lifts the mark;
 - is shown with an `(external)` mark in the injected context and by the search
   tools, with one line saying what the mark means. The directive block in
   `CLAUDE.md` says the same, so re-run the installer after upgrading.
@@ -1069,7 +1075,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1239 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1242 tests)
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
@@ -1113,7 +1119,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1239 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1242 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)

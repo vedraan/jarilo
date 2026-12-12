@@ -69,7 +69,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1239 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1242 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -504,11 +504,16 @@ src/
   back by position — numbering across both calls made the second start at 3 or 7, and a model
   that renumbered lost every verdict). A failure of the outside call is caught: its candidates
   get no verdict and are stored as new. The cost: a session fact can no longer merge into or
-  retire an external memory; it is stored beside it. That REQUIRES `consolidateSession`'s dedup
-  not to judge a non-external memory against external ones (`findNearDuplicate` with
-  `excludeOrigin: 'external'`): with ADD the only verdict left, the dedup dropped the user's
-  correction of what a page said — "30 a minute" against a page's "20" scores 0.998 — and kept
-  the page's. An external fact that repeats anything already stored is still dropped
+  retire an external memory THROUGH THE MODEL. `consolidateSession` decides that one case in
+  code, in two steps. A non-external memory is first checked against everything that is not
+  external (`findNearDuplicate` with `excludeOrigin: 'external'`; a hit drops it, as always).
+  If it then reads like an EXTERNAL memory (>= 0.87) it REPLACES that memory and is stored
+  external — what an update onto an external memory has meant since origins existed. Code
+  cannot tell the user correcting a page from the assistant repeating it, and both other
+  answers were tried the same night: dropping it lost the correction ("30 a minute" against a
+  page's "20" scores 0.998), and storing it as trusted let a restatement launder the page. An
+  external fact that repeats anything already stored is still dropped. Do not change this
+  rule without a way to know which SPEAKER a fact came from
 - `storeMemory` caps an external memory at the mid tier, `promoteMemories` lets one climb short → mid
   and never to long, and `getPinnedMemories` excludes it. Behaviour keys on `origin === 'external'`
   ONLY: `session`, `tool` and a missing origin (everything stored before origins) are all trusted
@@ -688,7 +693,10 @@ src/
   WITH its mark in both renderings, skipped by the stale-goal prompts ("You set a goal…"), and
   not offered to the extraction call — its text was written after an outside read. Hiding it
   was tried and reverted the same night: `memory_goal` folds a new goal into the hidden record
-  and reports success, so there was no way back
+  and reports success, so there was no way back. It carries no staleness marker, is left out of
+  other projects' sessions (`otherGoals`), and `memory_goal` — by id, or by folding a restated
+  goal into it — REMOVES its `origin` key (`claimGoal` in server-core.ts). Removed, not set to
+  `tool`: the session that saved it may be attributed again, and attribution touches only `tool`
 - Ownership, the second pass. `storeMemory` writes `superseded_by` links only for the ids
   `db.ownedIds` returns, each once, and both tools cap `supersedes` at 100: a link used to be
   written for every id NAMED, which was the hole `memory_link` had just had closed. `ownerClause`
@@ -706,7 +714,7 @@ src/
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1239 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1242 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
