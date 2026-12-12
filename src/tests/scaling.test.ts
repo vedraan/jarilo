@@ -18,7 +18,12 @@ import { EMBEDDING_DIM, MAX_ACTIVE_MEMORIES, MEMORY_CAP_WARNING_THRESHOLD } from
 
 const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://localhost:6379';
-const TEST_COLLECTION = 'jarilo_scaling_test';
+// Two runs on one machine destroy each other's data unless each names its own
+// collection and prefix. Without JARILO_TEST_SUFFIX the names are the usual ones.
+const SUFFIX = (process.env.JARILO_TEST_SUFFIX ?? '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 24);
+const TEST_COLLECTION = SUFFIX ? `jarilo_scaling_test_${SUFFIX}` : 'jarilo_scaling_test';
+const TEST_REDIS_PREFIX = SUFFIX ? `jarilo:test-${SUFFIX}` : 'jarilo:test';
+console.log(`[isolation] collection=${TEST_COLLECTION} redis=${TEST_REDIS_PREFIX}`);
 
 const qdrant = new QdrantClient({ url: QDRANT_URL });
 const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3 });
@@ -235,7 +240,7 @@ async function testSearchQuality() {
 async function testRedisLinks() {
   console.log('\n[6] Redis link graph');
 
-  const prefix = 'jarilo:test:';
+  const prefix = `${TEST_REDIS_PREFIX}:`;
 
   // Store a link
   await redis.hset(`${prefix}link:test-1`, {

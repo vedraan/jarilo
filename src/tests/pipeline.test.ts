@@ -22,7 +22,12 @@ import { pathToFileURL } from 'node:url';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { EMBEDDING_DIM, EXTERNAL_LEGEND, originMark } from '../types/memory.js';
 
-const TEST_COLLECTION = 'jarilo_pipeline_test';
+// Two runs on one machine destroy each other's data unless each names its own
+// collection and prefix. Without JARILO_TEST_SUFFIX the names are the usual ones.
+const SUFFIX = (process.env.JARILO_TEST_SUFFIX ?? '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 24);
+const TEST_COLLECTION = SUFFIX ? `jarilo_pipeline_test_${SUFFIX}` : 'jarilo_pipeline_test';
+const TEST_REDIS_PREFIX = SUFFIX ? `jarilo-pipetest-${SUFFIX}` : 'jarilo-pipetest';
+console.log(`[isolation] collection=${TEST_COLLECTION} redis=${TEST_REDIS_PREFIX}`);
 const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
 
 // Point the modules at test storage BEFORE importing them: store.ts and
@@ -33,7 +38,7 @@ const fixtureDir = mkdtempSync(join(tmpdir(), 'jarilo-pipeline-'));
 mkdirSync(join(fixtureDir, 'home'), { recursive: true });
 
 process.env.QDRANT_COLLECTION = TEST_COLLECTION;
-process.env.REDIS_PREFIX = 'jarilo-pipetest';
+process.env.REDIS_PREFIX = TEST_REDIS_PREFIX;
 process.env.JARILO_HOME = join(fixtureDir, 'home');
 // The suite's own jarilo.log, so "real ~/.jarilo untouched" covers it too — and
 // so the privacy assertions below read a file only this run writes to. Hook
@@ -148,7 +153,7 @@ async function teardown() {
 
   // Clear this run's Redis namespace so repeated runs stay clean.
   const redis = getRedis();
-  const keys = await redis.keys('jarilo-pipetest:*');
+  const keys = await redis.keys(`${TEST_REDIS_PREFIX}:*`);
   if (keys.length) await redis.del(...keys);
   await closeRedis();
 
@@ -1299,7 +1304,7 @@ async function testEmbedVersionOnCreate() {
 
   // Start from genuinely absent: no collection, no marker.
   await dropCollection();
-  await redis.del('jarilo-pipetest:embed_version');
+  await redis.del(`${TEST_REDIS_PREFIX}:embed_version`);
   assert(await getEmbedVersion() === null, 'marker starts unset');
 
   await retryOnSocketError('ensureCollection', () => ensureCollection());
@@ -1316,8 +1321,8 @@ async function testEmbedVersionOnCreate() {
 
   // Redis being unavailable must not stop a collection being created. Simulated
   // by pointing the marker write at a key type that cannot take a string.
-  await redis.del('jarilo-pipetest:embed_version');
-  await redis.lpush('jarilo-pipetest:embed_version', 'wrong-type');
+  await redis.del(`${TEST_REDIS_PREFIX}:embed_version`);
+  await redis.lpush(`${TEST_REDIS_PREFIX}:embed_version`, 'wrong-type');
   await dropCollection();
   let threw = false;
   try {
@@ -1329,7 +1334,7 @@ async function testEmbedVersionOnCreate() {
   const exists = (await retryOnSocketError('getCollections', () => qdrant.getCollections()))
     .collections.some((c) => c.name === TEST_COLLECTION);
   assert(exists, 'the collection was still created');
-  await redis.del('jarilo-pipetest:embed_version');
+  await redis.del(`${TEST_REDIS_PREFIX}:embed_version`);
 }
 
 // ── Test 12: sweep prunes stale state files ────────────────────────
@@ -8410,7 +8415,7 @@ async function testBackup() {
   const { runBackup, maybeBackup, restoreDrill } = await import('../ops/backup.js');
   const root = join(process.env.JARILO_HOME!, 'backups');
   const redis = getRedis();
-  await redis.set('jarilo-pipetest:backup-probe', 'x');   // at least one key, whatever ran before
+  await redis.set(`${TEST_REDIS_PREFIX}:backup-probe`, 'x');   // at least one key, whatever ran before
 
   const expected = (await qdrant.count(TEST_COLLECTION, { exact: true })).count;
   const first = await runBackup({ now: new Date('2026-01-01T00:00:00Z') });
@@ -8425,7 +8430,7 @@ async function testBackup() {
   assert((await qdrant.listSnapshots(TEST_COLLECTION)).length === 0,
     'no snapshot is left on the server, where a recreated container would lose it');
   const dumped = readFileSync(join(first.dir, manifest.redis.file), 'utf8').split('\n').filter(Boolean);
-  const live = await redis.keys('jarilo-pipetest:*');
+  const live = await redis.keys(`${TEST_REDIS_PREFIX}:*`);
   assert(dumped.length === manifest.redis.keys && dumped.length === live.length && live.length > 0,
     `every redis key under the prefix is dumped (${dumped.length} of ${live.length})`);
   assert((statSync(join(first.dir, manifest.snapshot.file)).mode & 0o077) === 0
@@ -8439,8 +8444,8 @@ async function testBackup() {
   assert(drill.ok && drill.restored === expected && drill.redisKeys === dumped.length,
     `the newest backup restores completely (${drill.restored} of ${drill.expected} points)`);
   const collections = (await qdrant.getCollections()).collections.map((c) => c.name);
-  assert(!collections.some((name) => name.includes('_restore_drill_')), 'and the scratch collection is gone afterwards');
-  assert((await redis.keys('__jarilo_restore_drill__:*')).length === 0, 'as are the scratch redis keys');
+  assert(!collections.some((name) => name.startsWith(`${TEST_COLLECTION}_restore_drill_`)), 'and the scratch collection is gone afterwards');
+  assert((await redis.keys(`__jarilo_restore_drill__:${process.pid}:*`)).length === 0, 'as are the scratch redis keys');
 
   // ── maybeBackup: what the pipeline calls ──
   assert((await maybeBackup()) === 'disabled', 'JARILO_BACKUP=0, which this suite sets, turns automatic backups off');
