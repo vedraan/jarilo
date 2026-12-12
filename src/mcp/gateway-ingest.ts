@@ -97,8 +97,12 @@ export function ingestTranscript(
   const home = jariloHome();
   const ingestDir = join(home, 'ingest');
   const queueDir = join(home, 'queue');
-  mkdirSync(ingestDir, { recursive: true });
-  mkdirSync(queueDir, { recursive: true });
+  // Transcripts are whole conversations, and on a shared gateway they are
+  // several people's: readable by the account that runs the gateway, and by
+  // nobody else on the host. The mode applies to what is created here; a
+  // directory that already exists keeps its own.
+  mkdirSync(ingestDir, { recursive: true, mode: 0o700 });
+  mkdirSync(queueDir, { recursive: true, mode: 0o700 });
 
   const transcriptPath = join(ingestDir, `${sessionId}.jsonl`);
 
@@ -110,7 +114,7 @@ export function ingestTranscript(
   // a directory, so the in-flight reader keeps the file it opened.
   const tmpPath = `${transcriptPath}.${process.pid}.tmp`;
   try {
-    writeFileSync(tmpPath, body);
+    writeFileSync(tmpPath, body, { mode: 0o600 });
     renameSync(tmpPath, transcriptPath);
   } catch (err) {
     rmSync(tmpPath, { force: true });
@@ -125,7 +129,7 @@ export function ingestTranscript(
     enqueuedAt: new Date().toISOString(),
     ...(owner ? { owner } : {}),
   };
-  writeFileSync(join(queueDir, `${sessionId}.json`), JSON.stringify(entry));
+  writeFileSync(join(queueDir, `${sessionId}.json`), JSON.stringify(entry), { mode: 0o600 });
 
   auditLine(
     `${entry.enqueuedAt} ingest session=${sessionId} project=${project} ` +

@@ -12,7 +12,7 @@
 //   JARILO_LOG       — log file path (default: ~/.jarilo/jarilo.log)
 //   JARILO_LOG_LEVEL — minimum level to write: debug|info|warn|error (default: info)
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 type Level = 'debug' | 'info' | 'warn' | 'error';
@@ -32,6 +32,14 @@ function ensureDir() {
     mkdirSync(dirname(LOG_FILE), { recursive: true });
   } catch {
     // Already exists — ignore
+  }
+  // The log quotes memory content, and on a gateway that is several people's.
+  // Once per process: a log created before this mode was set is brought into
+  // line, and one that does not exist yet is created with it below.
+  try {
+    chmodSync(LOG_FILE, 0o600);
+  } catch {
+    // Not there yet, or not ours to change.
   }
   dirEnsured = true;
 }
@@ -61,7 +69,7 @@ function write(level: Level, module: string, msg: string, data?: unknown) {
   line += '\n';
 
   try {
-    appendFileSync(LOG_FILE, line);
+    appendFileSync(LOG_FILE, line, { mode: 0o600 });
   } catch {
     // If we can't write logs, don't crash the server
   }

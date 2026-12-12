@@ -5851,6 +5851,103 @@ async function testGatewayIdentities() {
   }
 }
 
+// ── The gateway survives what a token holder can send it ────────────
+
+async function testGatewayRobustness() {
+  console.log('\n[gw-safe] The real gateway: a bad request, a flood of uploads, and who can read what it stores');
+
+  const net = await import('node:net');
+  const port = await new Promise<number>((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      probe.close(() => (address && typeof address === 'object'
+        ? resolve(address.port)
+        : reject(new Error('could not find a free port'))));
+    });
+  });
+  const token = randomUUID().replace(/-/g, '');
+  const base = `http://127.0.0.1:${port}`;
+  const gatewayHome = join(fixtureDir, 'gw-safe-host-home');
+  rmSync(gatewayHome, { recursive: true, force: true });
+  mkdirSync(gatewayHome, { recursive: true });
+  const gatewayLogFile = join(gatewayHome, 'gateway-jarilo.log');
+
+  const gateway = spawn('node', [new URL('../../dist/mcp/http-server.js', import.meta.url).pathname], {
+    env: {
+      ...process.env,
+      JARILO_HOME: gatewayHome,
+      JARILO_LOG: gatewayLogFile,
+      JARILO_GATEWAY: '1',
+      JARILO_GATEWAY_HOST: '127.0.0.1',
+      JARILO_GATEWAY_PORT: String(port),
+      JARILO_GATEWAY_TOKEN: token,
+      JARILO_INGEST_LIMIT: '2',
+      // The uploads below are two lines long: the extractor skips them as trivial.
+      JARILO_EXTRACT_CMD: '/bin/false',
+      JARILO_LOG_SOURCE: 'gateway-safe-test',
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let gatewayStderr = '';
+  gateway.stderr.setEncoding('utf8');
+  gateway.stderr.on('data', (d) => { gatewayStderr += d; });
+  const until = async (done: () => boolean, ms: number): Promise<boolean> => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline && !done()) await new Promise((resolve) => setTimeout(resolve, 200));
+    return done();
+  };
+  const authed = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+  const listTools = () => fetch(`${base}/mcp`, { method: 'POST', headers: authed, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
+  const upload = (sessionId: string) => fetch(`${base}/ingest?session=${sessionId}&project=gwsafe`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/x-ndjson' },
+    body: `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'one' } })}\n`,
+  });
+  const modeOf = (path: string) => (statSync(path).mode & 0o777).toString(8);
+
+  try {
+    assert(await until(() => gatewayStderr.includes(`Jarilo sandbox gateway on ${base}/mcp`), 20_000),
+      `the gateway process started (stderr: ${JSON.stringify(gatewayStderr.slice(-120))})`);
+
+    // ── a request target that cannot be parsed ──
+    // fetch() normalises "//" away, so this one is written to the socket by hand.
+    const rawStatus = await new Promise<string>((resolve) => {
+      const socket = net.connect(port, '127.0.0.1', () => {
+        socket.write(`POST // HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+      });
+      let data = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk) => { data += chunk; });
+      socket.on('close', () => resolve(data.split('\r\n')[0] ?? ''));
+      socket.on('error', () => resolve('(connection error)'));
+    });
+    assert(rawStatus.includes(' 400 '), `a request for a target that cannot be parsed is answered 400 (got ${JSON.stringify(rawStatus)})`);
+    const after = await listTools();
+    assert(after.status === 200 && gateway.exitCode === null, 'and the gateway is still serving: one bad request ends nothing');
+
+    // ── uploads: private files, and a limit per owner ──
+    const first = await upload('gwsafe-0001');
+    const second = await upload('gwsafe-0002');
+    assert(first.status === 202 && second.status === 202, `uploads within the limit are accepted (${first.status}, ${second.status})`);
+    assert(modeOf(join(gatewayHome, 'ingest', 'gwsafe-0001.jsonl')) === '600' && modeOf(join(gatewayHome, 'ingest')) === '700'
+      && modeOf(join(gatewayHome, 'queue')) === '700',
+      `an uploaded transcript is readable by the gateway's account only (file ${modeOf(join(gatewayHome, 'ingest', 'gwsafe-0001.jsonl'))}, directory ${modeOf(join(gatewayHome, 'ingest'))})`);
+    const third = await upload('gwsafe-0003');
+    assert(third.status === 429 && third.headers.get('retry-after') === '600' && !existsSync(join(gatewayHome, 'ingest', 'gwsafe-0003.jsonl')),
+      `past the limit an owner is told to come back later, and nothing is stored or started (status ${third.status})`);
+    assert((await listTools()).status === 200, 'the limit is on uploads: memory tools keep working');
+
+    assert(existsSync(gatewayLogFile) && modeOf(gatewayLogFile) === '600', `the log, which quotes memory, is private too (mode ${existsSync(gatewayLogFile) ? modeOf(gatewayLogFile) : 'absent'})`);
+  } finally {
+    if (gateway.exitCode === null) {
+      gateway.kill('SIGTERM');
+      await new Promise((resolve) => gateway.once('exit', resolve));
+    }
+  }
+}
+
 // ── Origin: what a fact is drawn from decides what it may do ─────────
 
 async function testOriginPipeline() {
@@ -7191,6 +7288,7 @@ async function main() {
     await testGoalsOneDoor();
     await testRealGateway();
     await testGatewayIdentities();
+    await testGatewayRobustness();
     await testOriginPipeline();
     await testOriginRendering();
     await testToolWrites();

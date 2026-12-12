@@ -20,6 +20,7 @@ import { recentPatternStats, type PatternStat } from './patterns.js';
 import { calculateImportance } from './decay.js';
 import type { Memory, MemorySearchResult } from '../types/memory.js';
 import { createLogger } from '../logger.js';
+import { currentOwner } from '../owner.js';
 
 const log = createLogger('intuition');
 
@@ -34,37 +35,43 @@ export type FamiliarityProfile = 'precise' | 'diffuse' | 'novel';
 // range for this collection at its current size. We use a generic probe
 // query and cache the result for the session (refreshed if collection grows).
 
-let baselineCache: { avgTop5: number; top1: number; collectionSize: number } | null = null;
+// One per owner: a process that serves several people must not judge one
+// person's retrieval against a baseline taken from another's memory.
+const baselineCache = new Map<string, { avgTop5: number; top1: number; collectionSize: number }>();
 
 /**
- * Compute or return cached baseline scores for the current collection.
+ * Compute or return cached baseline scores for the current owner's collection.
  * Uses a generic probe query to establish what "typical" scores look like.
  * The baseline shifts as the collection grows — more memories = tighter scores.
  */
 async function getBaseline(): Promise<{ avgTop5: number; top1: number }> {
+  const owner = currentOwner();
   const size = await getActiveMemoryCount();
 
   // Refresh if collection size changed significantly (±10%)
-  if (baselineCache && Math.abs(size - baselineCache.collectionSize) / baselineCache.collectionSize < 0.1) {
-    return baselineCache;
+  const cached = baselineCache.get(owner);
+  if (cached && Math.abs(size - cached.collectionSize) / cached.collectionSize < 0.1) {
+    return cached;
   }
 
   // Probe with a generic query that should get mediocre scores across any collection
   const probe = await searchMemories('general information about this project and its context', 10, 0.0);
 
   if (!probe.length) {
-    baselineCache = { avgTop5: 0.5, top1: 0.5, collectionSize: size };
-    return baselineCache;
+    const empty = { avgTop5: 0.5, top1: 0.5, collectionSize: size };
+    baselineCache.set(owner, empty);
+    return empty;
   }
 
   const top5 = probe.slice(0, 5);
   const avgTop5 = top5.reduce((sum, r) => sum + r.score, 0) / top5.length;
   const top1 = probe[0].score;
 
-  baselineCache = { avgTop5, top1, collectionSize: size };
+  const fresh = { avgTop5, top1, collectionSize: size };
+  baselineCache.set(owner, fresh);
   log.info('baseline scores computed', { avgTop5: avgTop5.toFixed(3), top1: top1.toFixed(3), collectionSize: size });
 
-  return baselineCache;
+  return fresh;
 }
 
 /** A topic that appears repeatedly across recent sessions. */

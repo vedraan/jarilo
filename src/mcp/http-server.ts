@@ -72,6 +72,27 @@ const JARILO_HOME = process.env.JARILO_HOME ?? `${process.env.HOME}/.jarilo`;
  */
 const EXTRACTOR = fileURLToPath(new URL('../pipeline/extract.js', import.meta.url));
 
+/** Uploads one owner may make inside the window before the gateway answers "later". */
+const INGEST_LIMIT = Math.max(1, Math.floor(Number(process.env.JARILO_INGEST_LIMIT)) || 60);
+const INGEST_WINDOW_MS = 10 * 60 * 1000;
+const recentIngests = new Map<string, number[]>();
+
+/**
+ * One owner's uploads, counted over ten minutes.
+ *
+ * Every upload starts an extractor — a node process, and model calls on the
+ * operator's login — so an owner who posted in a loop would spend the host on
+ * everyone's behalf. A session uploads twice in ordinary use: before a
+ * compaction and when it ends.
+ */
+function ingestAllowed(owner: string, now: number = Date.now()): boolean {
+  const recent = (recentIngests.get(owner) ?? []).filter((at) => now - at < INGEST_WINDOW_MS);
+  const allowed = recent.length < INGEST_LIMIT;
+  if (allowed) recent.push(now);
+  recentIngests.set(owner, recent);
+  return allowed;
+}
+
 function readBody(req: import('node:http').IncomingMessage, limit: number): Promise<string> {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -173,6 +194,13 @@ async function handleIngest(
     return;
   }
 
+  if (!ingestAllowed(currentOwner())) {
+    log.warn('ingest refused: too many uploads from one owner', { owner: currentOwner(), limit: INGEST_LIMIT });
+    res.setHeader('Retry-After', String(INGEST_WINDOW_MS / 1000));
+    plainError(res, 429, 'Too many uploads; try again later');
+    return;
+  }
+
   // Reject on the announced size before reading a single byte. Without this a
   // client can make the gateway buffer the full 25 MB before being cut off.
   const announced = Number(req.headers['content-length']);
@@ -232,8 +260,18 @@ async function serve(
   }
 
   // A base is required to parse a request-target, which is path-only. The
-  // host part is never read.
-  const url = new URL(req.url ?? '/', 'http://x');
+  // host part is never read. Parsing can THROW — "//" is not a valid target —
+  // and an exception here used to escape the async listener as an unhandled
+  // rejection, which ends the process: one request, from anyone holding a
+  // token, took the gateway down for everybody.
+  let url: URL;
+  try {
+    url = new URL(req.url ?? '/', 'http://x');
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(jsonRpcError(-32600, 'Bad request: not a valid request target'));
+    return;
+  }
 
   if (url.pathname === '/ingest') {
     try {
@@ -297,7 +335,14 @@ async function main(): Promise<void> {
     const auth = req.headers.authorization ?? '';
     const presented = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
 
-    const identity = presented ? authenticate(presented) : null;
+    let identity: ReturnType<typeof authenticate> = null;
+    try {
+      identity = presented ? authenticate(presented) : null;
+    } catch (err) {
+      // An installation whose own owner is misconfigured cannot say who anyone
+      // is. Refuse the request, loudly in the log, rather than die on it.
+      log.error('authentication could not run', { error: err instanceof Error ? err.message : String(err) });
+    }
     if (!identity) {
       log.warn('rejected unauthenticated request', {
         method: req.method,
@@ -328,7 +373,19 @@ async function main(): Promise<void> {
 
     // Everything the request does — the tools it calls, the transcript it
     // uploads — it does as its caller, and as nobody else.
-    await runAsOwner(identity.owner, () => serve(req, res), { admin: identity.admin });
+    // Nothing a request does may end the process. serve() answers its own
+    // errors; this is for the one it did not expect.
+    try {
+      await runAsOwner(identity.owner, () => serve(req, res), { admin: identity.admin });
+    } catch (err) {
+      log.error('request failed outside its own error handling', { error: err instanceof Error ? err.message : String(err) });
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(jsonRpcError(-32603, 'Internal error'));
+      } else {
+        res.end();
+      }
+    }
   });
 
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
