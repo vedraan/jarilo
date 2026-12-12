@@ -23,9 +23,9 @@
 // would be worse than the thing it was cleaning up. --all is the other case —
 // somebody is being removed, and nothing of theirs stays.
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { isMain } from '../is-main.js';
 import { db } from '../memory/db.js';
 import { isGoalTagged, isPatternTagged, oneLine, type MemoryOrigin } from '../types/memory.js';
@@ -186,6 +186,10 @@ export async function purgeSession(
   for (const id of copies.ofSession) await unshareMemory(id, { admin: false });
   const withdrawn = withdrawnIds.length;
 
+  // Their cached copies and links, and those of the withdrawn team copies.
+  // Before the records, so a run that stops half way can be run again.
+  await removeTraces([...doomedIds, ...withdrawnIds]);
+
   await db.delete({ points: [...doomedIds], wait: true });
   logLine(`purge session=${sessionId} deleted=${doomed.length} restored=${restored} external_only=${externalOnly ? 1 : 0} withdrawn=${withdrawn}`);
   return {
@@ -208,6 +212,8 @@ export interface OwnerPurge {
   publications: string[];
   /** Associative links removed; 0 when nothing was deleted. */
   links: number;
+  /** This owner's sessions still waiting in the capture queue. */
+  queued: number;
 }
 
 function assertRemovable(owner: string): void {
@@ -243,8 +249,42 @@ async function removeTraces(ids: string[]): Promise<number> {
 }
 
 /**
- * Everything one owner has — every record of every kind, their links, and what
- * they published to the team space. Counted; with `delete`, removed as well.
+ * The queue entries waiting for one owner, each with the uploaded transcript it
+ * names. Only a transcript directly under `ingest/` is returned: a host
+ * session's entry names Claude Code's own file, which is not ours to delete.
+ * An entry with no owner is the configured owner's, who is never removed.
+ */
+function queuedFor(owner: string): Array<{ entry: string; upload?: string }> {
+  const home = process.env.JARILO_HOME || join(homedir(), '.jarilo');
+  const queueDir = join(home, 'queue');
+  const ingestDir = resolve(home, 'ingest');
+  let names: string[];
+  try {
+    names = readdirSync(queueDir).filter((name) => name.endsWith('.json'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
+  const found: Array<{ entry: string; upload?: string }> = [];
+  for (const name of names) {
+    const entry = join(queueDir, name);
+    let parsed: { owner?: unknown; transcriptPath?: unknown } | null;
+    try {
+      parsed = JSON.parse(readFileSync(entry, 'utf8')) as typeof parsed;
+    } catch {
+      continue; // Unreadable or already gone: it names nobody, and the sweep drops it.
+    }
+    if (parsed?.owner !== owner) continue;
+    const path = typeof parsed.transcriptPath === 'string' ? resolve(parsed.transcriptPath) : '';
+    found.push({ entry, ...(path && dirname(path) === ingestDir ? { upload: path } : {}) });
+  }
+  return found;
+}
+
+/**
+ * Everything one owner has — every record of every kind, their links, what
+ * they published to the team space, and their sessions still in the capture
+ * queue. Counted; with `delete`, removed as well.
  * What the removed records had superseded is not restored: it goes too.
  *
  * @throws PurgeRefusal for the configured owner, the team space, and an owner
@@ -269,8 +309,10 @@ export async function purgeOwner(owner: string, opts: { delete?: boolean } = {})
     limit: 200,
   }));
 
+  const waiting = queuedFor(owner);
   const result: OwnerPurge = {
     facts: 0, episodes: 0, goals: 0, patterns: 0, publications: published.map((p) => String(p.id)), links: 0,
+    queued: waiting.length,
   };
   for (const point of records) {
     const tags = (point.payload?.tags ?? []) as string[];
@@ -280,6 +322,13 @@ export async function purgeOwner(owner: string, opts: { delete?: boolean } = {})
     else result.facts++;
   }
   if (!opts.delete) return result;
+
+  // The queue first: a sweep that ran meanwhile would store these sessions
+  // under the removed id again.
+  for (const { entry, upload } of waiting) {
+    if (upload) rmSync(upload, { force: true });
+    rmSync(entry, { force: true });
+  }
 
   // Links and cache first, the records last: a run that stops half way can
   // still find, by the records, what is left to do.
@@ -291,7 +340,7 @@ export async function purgeOwner(owner: string, opts: { delete?: boolean } = {})
   });
 
   logLine(`purge owner=${owner} all=1 facts=${result.facts} episodes=${result.episodes} goals=${result.goals} `
-    + `patterns=${result.patterns} links=${result.links} withdrawn=${result.publications.length}`);
+    + `patterns=${result.patterns} links=${result.links} withdrawn=${result.publications.length} queued=${result.queued}`);
   return result;
 }
 
@@ -346,6 +395,7 @@ if (isMain(import.meta.url)) {
       console.log(`  episodes  ${found.episodes}`);
       console.log(`  goals     ${found.goals}`);
       console.log(`  patterns  ${found.patterns}`);
+      console.log(`  queued    ${found.queued}`);
       if (remove) {
         console.log(`  links     ${found.links}`);
         console.log(`${found.publications.length} publication(s) withdrawn from the team space.`);
@@ -354,8 +404,7 @@ if (isMain(import.meta.url)) {
         console.log(`${found.publications.length} publication(s) in the team space.`);
         console.log('\nNothing was changed. Add --delete to remove all of it.');
       }
-      console.log('Queue, ingest and state files are keyed by session id only and are left alone; the sweep prunes them.');
-      console.log(`A session of ${owner} still waiting in the queue is processed first, and would store memories under that id again.`);
+      console.log('State files and already processed uploads are keyed by session id only and are left alone; the sweep prunes them.');
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
       process.exit(1);

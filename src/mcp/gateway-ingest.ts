@@ -12,7 +12,7 @@
 // becomes a filename in two directories; a project name reaches a tag and a
 // log line. Neither is allowed to carry a separator or a traversal segment.
 
-import { appendFileSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /**
@@ -73,6 +73,19 @@ function auditLine(line: string): void {
 }
 
 /**
+ * Create a directory readable by its owner only, and tighten one that exists
+ * with a wider mode: a mode applies on creation only.
+ */
+function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    if (statSync(dir).mode & 0o077) chmodSync(dir, 0o700);
+  } catch {
+    // Not ours to change: the upload goes on with the mode it has.
+  }
+}
+
+/**
  * Land an uploaded transcript on disk and queue it for the extractor.
  *
  * Callers must pass already-sanitized values.
@@ -99,10 +112,9 @@ export function ingestTranscript(
   const queueDir = join(home, 'queue');
   // Transcripts are whole conversations, and on a shared gateway they are
   // several people's: readable by the account that runs the gateway, and by
-  // nobody else on the host. The mode applies to what is created here; a
-  // directory that already exists keeps its own.
-  mkdirSync(ingestDir, { recursive: true, mode: 0o700 });
-  mkdirSync(queueDir, { recursive: true, mode: 0o700 });
+  // nobody else on the host.
+  ensurePrivateDir(ingestDir);
+  ensurePrivateDir(queueDir);
 
   const transcriptPath = join(ingestDir, `${sessionId}.jsonl`);
 

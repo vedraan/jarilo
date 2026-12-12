@@ -278,6 +278,26 @@ export async function checkVectorStore(): Promise<Finding> {
   }
 }
 
+/**
+ * Qdrant 1.17.0 can fail to start again after one kind of write. The repository
+ * pins a later one, but a container created earlier keeps the old image.
+ */
+export async function checkQdrantVersion(url: string = QDRANT_URL): Promise<Finding> {
+  const check = 'qdrant version';
+  let version: unknown;
+  try {
+    const res = await fetch(`${url}/`);
+    if (res.ok) version = ((await res.json()) as { version?: unknown } | null)?.version;
+  } catch {
+    // The vector-store check reports an unreachable store; no need to say it twice.
+  }
+  if (typeof version !== 'string') return ok(check, 'the version could not be read');
+  return version === '1.17.0'
+    ? warn(check, 'the running Qdrant is 1.17.0, which can fail to start again after one kind of write',
+      `cd ${repoRoot()} && npm run backup && docker compose up -d qdrant`)
+    : ok(check, `Qdrant ${version}`);
+}
+
 export async function checkRedis(): Promise<Finding> {
   const check = 'redis';
   try {
@@ -380,6 +400,7 @@ export async function runDoctor(now: number = Date.now()): Promise<Finding[]> {
   const interval = Number.isFinite(configured) && configured > 0 ? configured : 86_400_000;
   return [
     await checkVectorStore(),
+    await checkQdrantVersion(),
     await checkRedis(),
     await checkEmbedding(),
     checkBuild(root),

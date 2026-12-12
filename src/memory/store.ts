@@ -16,6 +16,7 @@ import { cacheMemory, recacheMemory, storeLink, getEmbedVersion, setEmbedVersion
 import { createLogger } from '../logger.js';
 import { RELEASED_TAG, SCOPE_TAG_PREFIX, domainConditions, hiddenProjectTags } from '../scope.js';
 import { db, rawQdrant, COLLECTION } from './db.js';
+import { currentOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { DUPLICATE_SIMILARITY } from '../types/memory.js';
 
 const log = createLogger('store');
@@ -778,13 +779,14 @@ export async function searchByTimeRange(
   startDate: string,
   endDate?: string,
   query?: string,
+  opts: { includeShared?: boolean } = {},
 ): Promise<MemorySearchResult[]> {
   const end = endDate ?? new Date().toISOString();
 
   // If a query is provided, do semantic search first then filter by date.
   // Otherwise, scroll all memories and filter by date.
   if (query) {
-    const results = await searchMemories(query, 50, 0.1);
+    const results = await searchMemories(query, 50, 0.1, { includeShared: opts.includeShared });
     return results.filter((r) => {
       const date = r.memory.temporalRef ?? r.memory.createdAt;
       return date >= startDate && date <= end;
@@ -792,31 +794,44 @@ export async function searchByTimeRange(
   }
 
   // No query — scroll and filter by date
-  const matches: MemorySearchResult[] = [];
-  let offset: string | number | undefined = undefined;
+  let matches: MemorySearchResult[] = [];
 
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    const results = await db.scroll({
-      filter: { must: [{ key: 'confidence', range: { gt: 0 } }] },
-      with_payload: true,
-      with_vector: true,
-      limit: 100,
-      offset,
-    });
+  const collect = async (): Promise<void> => {
+    let offset: string | number | undefined = undefined;
 
-    if (!results.points.length) break;
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      const results: Awaited<ReturnType<typeof db.scroll>> = await db.scroll({
+        filter: { must: [{ key: 'confidence', range: { gt: 0 } }] },
+        with_payload: true,
+        with_vector: true,
+        limit: 100,
+        offset,
+      });
 
-    for (const point of results.points) {
-      const mem = pointToMemory(point as { id: string; payload: Record<string, unknown>; vector: number[] });
-      const date = mem.temporalRef ?? mem.createdAt;
-      if (date >= startDate && date <= end) {
-        matches.push({ memory: mem, score: 0 });
+      if (!results.points.length) break;
+
+      for (const point of results.points) {
+        const mem = pointToMemory(point as { id: string; payload: Record<string, unknown>; vector: number[] });
+        const date = mem.temporalRef ?? mem.createdAt;
+        if (date >= startDate && date <= end) {
+          matches.push({ memory: mem, score: 0 });
+        }
       }
-    }
 
-    offset = results.next_page_offset as string | number | undefined;
-    if (!offset) break;
+      offset = results.next_page_offset as string | number | undefined;
+      if (!offset) break;
+    }
+  };
+
+  await collect();
+  if (opts.includeShared) {
+    // The team space is read as its own owner: `db.scroll` only ever sees one.
+    if (currentOwner() !== TEAM_OWNER) await runAsOwner(TEAM_OWNER, collect);
+    // As in searchByEmbedding: a publisher still has the original, and the
+    // team's copy of it beside it would only say the same thing twice.
+    const present = new Set(matches.map((match) => match.memory.id));
+    matches = matches.filter((match) => !(match.memory.publishedFrom && present.has(match.memory.publishedFrom)));
   }
 
   // Sort by date, newest first

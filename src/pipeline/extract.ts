@@ -28,7 +28,7 @@
 
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, chmodSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { ensureCollection, searchByEmbedding, getMemoriesByTag, promoteMemories, pruneMemories } from '../memory/store.js';
@@ -122,8 +122,15 @@ interface SessionState {
 }
 
 function ensureDirs(): void {
-  mkdirSync(QUEUE_DIR, { recursive: true });
-  mkdirSync(STATE_DIR, { recursive: true });
+  for (const dir of [QUEUE_DIR, STATE_DIR]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // A mode applies on creation only: a directory from before kept its own.
+    try {
+      if (statSync(dir).mode & 0o077) chmodSync(dir, 0o700);
+    } catch {
+      // Not ours to change: the run goes on with the mode it has.
+    }
+  }
 }
 
 function queuePath(sessionId: string): string {

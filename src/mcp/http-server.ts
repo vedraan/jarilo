@@ -130,22 +130,61 @@ function giveBack(list: Map<string, number[]>, owner: string, at: number): void 
   if (recent && position !== -1) recent.splice(position, 1);
 }
 
+/** A body that grew past its limit. Reading has stopped; the request still has to be answered. */
+class BodyTooLarge extends Error {}
+
 function readBody(req: import('node:http').IncomingMessage, limit: number): Promise<string> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => {
+    const onData = (chunk: Buffer): void => {
       size += chunk.length;
       if (size > limit) {
-        reject(new Error('request body too large'));
-        req.destroy();
+        req.off('data', onData);
+        req.pause();
+        chunks.length = 0;
+        reject(new BodyTooLarge(`request body too large (limit ${limit})`));
         return;
       }
       chunks.push(chunk);
-    });
+    };
+    req.on('data', onData);
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
+}
+
+/** How long the rest of a refused body is thrown away before the connection is closed on it. */
+const REFUSED_BODY_LINGER_MS = 5_000;
+
+/**
+ * Answer 413 for a body that is still arriving, then close.
+ *
+ * The whole answer is written at once. The response is ENDED only when the
+ * client has finished sending, or after a few seconds: ending it closes the
+ * socket, and a socket closed with unread data is reset, which the client
+ * reports as a connection error in place of the status. What arrives meanwhile
+ * is discarded, not kept.
+ */
+function refuseOversize(
+  req: import('node:http').IncomingMessage,
+  res: import('node:http').ServerResponse,
+  body: string,
+): void {
+  res.writeHead(413, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    Connection: 'close',
+  });
+  res.write(body);
+  const close = (): void => {
+    clearTimeout(timer);
+    res.end();
+  };
+  const timer = setTimeout(close, REFUSED_BODY_LINGER_MS);
+  req.once('end', close);
+  res.once('close', () => clearTimeout(timer));
+  req.resume();
 }
 
 function jsonRpcError(code: number, message: string): string {
@@ -258,6 +297,10 @@ async function handleIngest(
     body = await readBody(req, MAX_INGEST_BODY_BYTES);
   } catch (err) {
     giveBack(uploadsTaken, owner, slot);
+    if (err instanceof BodyTooLarge) {
+      refuseOversize(req, res, JSON.stringify({ error: `Transcript too large (limit ${MAX_INGEST_BODY_BYTES} bytes)` }));
+      return;
+    }
     throw err;
   }
   if (!body.length) {
@@ -384,6 +427,10 @@ async function serve(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log.error('request failed', { error: message });
+    if (err instanceof BodyTooLarge) {
+      refuseOversize(req, res, jsonRpcError(-32600, `Request too large (limit ${MAX_MCP_BODY_BYTES} bytes)`));
+      return;
+    }
     if (!res.headersSent) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(jsonRpcError(-32700, `Bad request: ${message}`));

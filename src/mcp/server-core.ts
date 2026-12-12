@@ -46,7 +46,7 @@ import { callerIsAdmin } from '../owner.js';
 import { db } from '../memory/db.js';
 import { hiddenFrom, isProjectName, privateProjectAt, privateProjects, sameDomain, tagsShownTo } from '../scope.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
-import { GOAL_TAGS, oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
+import { GOAL_TAGS, TEAM_LEGEND, oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { basename } from 'node:path';
 
@@ -790,11 +790,15 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       log.info('memory_timeline called', { startDate, endDate, query });
       await ensureCollection();
       const here = sessionProjectOf(defaultProject) ?? null;
-      const results = (await searchByTimeRange(startDate, endDate, query)).filter((r) => !hiddenFrom(here, r.memory)).map(unnamed);
+      const results = (await searchByTimeRange(startDate, endDate, query, { includeShared: true }))
+        .filter((r) => !hiddenFrom(here, r.memory)).map(unnamed);
 
       if (!results.length) {
         return { content: [{ type: 'text' as const, text: 'No memories found in that time range.' }] };
       }
+
+      const shared = results.filter((r) => r.memory.publishedBy).map((r) => r.memory.id);
+      recordShown(shared, 'search');
 
       const formatted = results.map((r, i) => {
         const m = r.memory;
@@ -805,7 +809,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         return `${i + 1}. [${date}]${sentimentStr} ${originMark(m)}${shownContent(m)}${tags}`;
       }).join('\n');
 
-      return { content: [{ type: 'text' as const, text: formatted }] };
+      const text = shared.length ? `${formatted}\n\n${TEAM_LEGEND}` : formatted;
+      return { content: [{ type: 'text' as const, text }] };
     },
   );
 
