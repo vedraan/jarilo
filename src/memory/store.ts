@@ -185,7 +185,7 @@ export async function ensureCollection(): Promise<void> {
 export async function findNearDuplicate(
   embedding: number[],
   threshold = 0.87,
-  filters?: { tags?: string[]; excludeTags?: readonly string[] },
+  filters?: { tags?: string[]; excludeTags?: readonly string[]; excludeOrigin?: MemoryOrigin },
 ): Promise<MemorySearchResult | null> {
 
   // Only compare against active memories (confidence > 0).
@@ -203,6 +203,10 @@ export async function findNearDuplicate(
   // only its name may ever appear.
   const mustNot = [...PATTERN_TAGS, ...(filters?.excludeTags ?? [])]
     .map((tag) => ({ key: 'tags', match: { value: tag } }));
+  // For a caller whose memory must not be judged a duplicate of one of these.
+  // See consolidateSession: what the session said is not a duplicate of what a
+  // page said.
+  if (filters?.excludeOrigin) mustNot.push({ key: 'origin', match: { value: filters.excludeOrigin } });
 
   const results = await db.query({
     query: embedding,

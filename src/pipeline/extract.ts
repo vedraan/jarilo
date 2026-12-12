@@ -437,21 +437,44 @@ export async function arbitrate(
   //
   // A verdict counts only for a candidate that was IN the call that returned
   // it: the outside call must not be able to answer for a trusted candidate.
+  //
+  // Each call numbers its candidates from 0, as the prompt's example does, and
+  // an answer is mapped back by position. Numbering across both calls made the
+  // second one start at 3 or 7, and a model that renumbered from 0 had every
+  // one of its verdicts thrown away.
   const today = new Date().toISOString().split('T')[0];
-  const verdicts: ArbitrationVerdict[] = [];
-  for (const group of [
+  const byIndex = new Map<number, ArbitrationVerdict>();
+  const groups = [
     withNeighbors.filter((c) => c.fact.external !== true),
     withNeighbors.filter((c) => c.fact.external === true),
-  ]) {
+  ];
+  for (const [which, group] of groups.entries()) {
     if (!group.length) continue;
-    const answered = await runArbitration(buildArbitrationPrompt({
-      today,
-      candidates: group.map((c) => ({ index: c.index, content: c.fact.content, neighbors: c.neighbors })),
-    }));
-    const asked = new Set(group.map((c) => c.index));
-    verdicts.push(...answered.filter((v) => asked.has(v.index)));
+    let answered: ArbitrationVerdict[];
+    try {
+      answered = await runArbitration(buildArbitrationPrompt({
+        today,
+        candidates: group.map((c, position) => ({ index: position, content: c.fact.content, neighbors: c.neighbors })),
+      }));
+    } catch (err) {
+      // The outside call failing must not cost the session its own facts, any
+      // more than the outside extraction pass may. Its candidates get no
+      // verdict, and a candidate with no verdict is stored as new.
+      if (which === 0) throw err;
+      log.warn('arbitration of outside facts failed; storing them as new', {
+        candidates: group.length,
+        error: err instanceof Error ? err.message : err,
+      });
+      continue;
+    }
+    let dropped = 0;
+    for (const verdict of answered) {
+      const candidate = Number.isInteger(verdict?.index) ? group[verdict.index] : undefined;
+      if (candidate) byIndex.set(candidate.index, verdict);
+      else dropped++;
+    }
+    if (dropped) log.warn('arbitration verdicts naming no candidate of their own call dropped', { dropped });
   }
-  const byIndex = new Map(verdicts.map((v) => [v.index, v]));
 
   // Step 3: apply.
   const now = new Date().toISOString();
@@ -759,9 +782,21 @@ export async function processSession(
   const empty: ArbitrationCounts = { add: 0, update: 0, delete: 0, noop: 0 };
 
   if (isTrivial(slice)) {
+    // Too short to extract, but not too short to have SAVED something: a
+    // one-exchange session can read a page and call memory_save. Attribution
+    // needs no model call, so it is not skipped with the rest — or that memory
+    // kept its `tool` origin, and its trust, for good.
+    let saved = 0;
+    let demoted = 0;
+    if (slice.toolWrites.length) {
+      await ensureCollection();
+      ({ saved, demoted } = await attributeToolWrites(entry.sessionId, slice.toolWrites));
+    }
     log.info('session skipped as trivial', {
       sessionId: entry.sessionId,
       messages: slice.messages.length,
+      saved,
+      demoted,
     });
     // Progress is deliberately NOT recorded. A trivial slice is one too short to
     // extract YET: a session resumed for a few short exchanges at a time, or
@@ -771,7 +806,7 @@ export async function processSession(
     // two-message increments, three "trivial" runs, nothing stored). Left
     // pending, the next run slices them together with whatever came after.
     // Re-slicing a short tail is a file read; it costs no model call.
-    return { status: 'trivial', extracted: 0, counts: empty, goalsUpdated: 0, patternOutcomes: 0, external: 0, saved: 0, demoted: 0 };
+    return { status: 'trivial', extracted: 0, counts: empty, goalsUpdated: 0, patternOutcomes: 0, external: 0, saved, demoted };
   }
 
   await ensureCollection();
@@ -795,7 +830,10 @@ export async function processSession(
   // whose goal it is touching.
   let activeGoals: Array<{ id: string; content: string; project?: string }> = [];
   try {
-    const goals = await getMemoriesByTag('goal:active');
+    // Not a goal-tagged memory the pipeline has marked external. Its text was
+    // written after an outside read; this prompt is the one that must hold no
+    // outside text, and goalUpdates must not be able to move it.
+    const goals = (await getMemoriesByTag('goal:active')).filter((g) => g.origin !== 'external');
     activeGoals = goals.map((g) => ({
       id: g.id,
       content: g.content,

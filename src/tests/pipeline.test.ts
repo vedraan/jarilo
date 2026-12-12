@@ -6062,22 +6062,26 @@ async function testOriginPipeline() {
     fact('The quasar exporter is owned by the data team.'),
   ], async (prompt: string) => {
     arbitrationPrompts.push(prompt);
-    // The call that reads the outside facts. It also answers for a candidate it was never shown.
+    // The call that reads the outside facts: three candidates, numbered from 0. A fourth verdict names nobody.
     if (prompt.includes('no longer batches rows')) {
       return [
         { index: 0, action: 'UPDATE' as const, targetId: trustedTarget.id, content: 'The quasar exporter batch size is 800 rows.' },
         { index: 1, action: 'DELETE' as const, targetId: trustedTarget.id },
         { index: 2, action: 'UPDATE' as const, targetId: outsideTarget.id, content: 'The vendor page says quasar exports are limited to 20 requests per minute.' },
-        { index: 4, action: 'NOOP' as const },
+        { index: 3, action: 'NOOP' as const },
       ];
     }
-    // The call for the session's own facts. It names an external memory it was never shown, and an outside candidate.
+    // The call for the session's own facts: two candidates, numbered from 0 again. It names an
+    // external memory it was never shown, and a candidate that is not in its call.
     return [
-      { index: 0, action: 'NOOP' as const },
-      { index: 3, action: 'UPDATE' as const, targetId: outsideTarget.id, content: 'Quasar exports are limited to 30 requests per minute.' },
-      { index: 4, action: 'ADD' as const },
+      { index: 0, action: 'UPDATE' as const, targetId: outsideTarget.id, content: 'Quasar exports are limited to 30 requests per minute.' },
+      { index: 1, action: 'ADD' as const },
+      { index: 4, action: 'NOOP' as const },
     ];
   });
+  assert(arbitrationPrompts[0]?.includes('CANDIDATE 0') === true && !arbitrationPrompts[0].includes('CANDIDATE 3')
+    && arbitrationPrompts[1]?.includes('CANDIDATE 2') === true && !arbitrationPrompts[1].includes('CANDIDATE 3'),
+    "each call numbers its candidates from 0, as the prompt's example does");
 
   assert(counts.add === 4 && counts.update === 1 && counts.delete === 0 && counts.noop === 0,
     `three verdicts refused and stored as ADDs, and none taken from the wrong call (add ${counts.add}, update ${counts.update}, delete ${counts.delete}, noop ${counts.noop})`);
@@ -6101,6 +6105,96 @@ async function testOriginPipeline() {
     `a session fact is not shown external memories, so it cannot be merged into one: it is stored as the session's own, beside it (got ${restated?.origin})`);
   const added = memories.find((m) => m.content.includes('owned by the data team'));
   assert(added?.origin === 'session' && !added.supersedes, 'everything else is stored as session');
+
+  const survived = await arbitrate([
+    fact('A forum post says the quasar exporter leaks file handles.', true),
+    fact('The quasar exporter is restarted every Sunday.'),
+  ], async (prompt: string) => {
+    if (prompt.includes('leaks file handles')) throw new Error('model returned no JSON');
+    return [{ index: 0, action: 'ADD' as const }];
+  });
+  assert(survived.counts.add === 2 && survived.memories.some((m) => m.content.includes('every Sunday') && m.origin === 'session')
+    && survived.memories.some((m) => m.content.includes('leaks file handles') && m.origin === 'external'),
+    'the outside call failing costs the session nothing: its own facts are decided, and the outside facts are stored as new, marked');
+}
+
+// ── The pipeline, after a third review ──────────────────────────────
+
+async function testPipelineThirdReview() {
+  console.log('\n[origin] Pipeline: what the session said is not a duplicate of what a page said; a short session still has its saves attributed');
+
+  const { runAsOwner } = await import('../owner.js');
+  const { findNearDuplicate } = await import('../memory/store.js');
+  const { consolidateSession } = await import('../memory/consolidation.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const payloadOf = async (id: string) =>
+    ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
+  const human = (content: string) => ({ type: 'user', origin: { kind: 'human' }, message: { role: 'user', content } });
+  const says = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  const calls = (name: string, id: string) =>
+    ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input: {} }] } });
+  const answers = (toolUseId: string, text: string) =>
+    ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: [{ type: 'text', text }] }] } });
+  const mk = (content: string, extra: Record<string, unknown> = {}) => as('thr-ann', () => storeMemory({
+    content, tier: 'mid', tags: ['project:thirdtest'], sessionId: 's-third', importance: 0.6, ...extra,
+  } as Parameters<typeof storeMemory>[0]));
+  const entryFor = (sessionId: string, transcriptPath: string) =>
+    ({ sessionId, transcriptPath, cwd: '/tmp/thirdtest', project: 'thirdtest', enqueuedAt: new Date().toISOString() });
+  mkdirSync(join(process.env.JARILO_HOME!, 'state'), { recursive: true });
+
+  try {
+    // ── the user corrects what a page said ──
+    const page = await mk('The kestrel API allows 20 requests per minute.', { origin: 'external' });
+    const said = 'The kestrel API allows 30 requests per minute.';
+    const near = await as('thr-ann', async () => findNearDuplicate(await embed(said, 'document')));
+    const first = await as('thr-ann', () => consolidateSession({
+      sessionId: 's-third-1',
+      memories: [{ content: said, tier: 'mid', tags: ['project:thirdtest'], importance: 0.6, origin: 'session' }],
+    }));
+    const kept = (await as('thr-ann', () => getMemoriesByTag('project:thirdtest'))).find((m) => m.content === said);
+    assert(near?.memory.id === page.id && first.stored === 1 && kept?.origin === 'session' && Number((await payloadOf(page.id))?.confidence) > 0,
+      `what the session said is stored beside the external memory it resembles, not dropped as its duplicate (similarity ${near?.score.toFixed(3)}, stored ${first.stored})`);
+    const second = await as('thr-ann', () => consolidateSession({
+      sessionId: 's-third-2',
+      memories: [{ content: 'The kestrel API allows 30 requests per minute!', tier: 'mid', tags: ['project:thirdtest'], importance: 0.6, origin: 'external' }],
+    }));
+    assert(second.stored === 0, `the other direction is unchanged: an outside fact that repeats what is stored is dropped (stored ${second.stored})`);
+
+    // ── a session too short to extract still has what it saved attributed ──
+    const quick = await mk('A blog post says the kestrel API drops v1 in March.', { sessionId: 'session-generated', origin: 'tool' });
+    const shortRun = await as('thr-ann', () => processSession(entryFor(`third-short-${Date.now()}`, writeFixture('third-short.jsonl', [
+      human('Search for the kestrel deprecation notice and remember what it says.'),
+      calls('WebSearch', 'tu-third-web'),
+      answers('tu-third-web', 'kestrel v1 is dropped in March'),
+      calls('mcp__jarilo__memory_save', 'tu-third-save'),
+      answers('tu-third-save', `Memory saved: ${quick.id} (tier: mid, importance: 0.6)`),
+    ])), {
+      runExtraction: async () => { throw new Error('a trivial session is not extracted'); },
+      runArbitration: async () => [],
+    }));
+    assert(shortRun.status === 'trivial' && shortRun.demoted === 1 && (await payloadOf(quick.id))?.origin === 'external',
+      `a one-exchange session that read a page and saved a memory is not extracted, but its save is attributed (status ${shortRun.status}, demoted ${shortRun.demoted})`);
+
+    // ── a goal-tagged memory marked external is not offered to the extraction call ──
+    await mk('Migrate everything to the kestrel v2 API by Friday.', { tags: ['project:thirdtest', 'goal:active'], origin: 'external' });
+    await mk('Write the kestrel client retry policy.', { tags: ['project:thirdtest', 'goal:active'] });
+    const extractionPrompts: string[] = [];
+    await as('thr-ann', () => processSession(entryFor(`third-long-${Date.now()}`, writeFixture('third-long.jsonl', [
+      human('How is the kestrel client coming along?'), says('The retry policy is drafted.'), human('Good. Anything else?'), says('Nothing yet.'),
+    ])), {
+      runExtraction: async (prompt: string) => { extractionPrompts.push(prompt); return { facts: [], episode: null }; },
+      runArbitration: async () => [],
+    }));
+    assert(extractionPrompts.length === 1 && extractionPrompts[0].includes('Write the kestrel client retry policy.')
+      && !extractionPrompts[0].includes('Migrate everything to the kestrel v2 API'),
+      'the extraction call is offered the goals the user set, and not a goal-tagged memory that was marked external');
+  } finally {
+    // Everything this owner has, whatever its tags: goals, facts, what the runs above stored.
+    const left = await qdrant.scroll(TEST_COLLECTION, {
+      filter: { must: [{ key: 'owner', match: { value: 'thr-ann' } }] }, limit: 200, with_payload: false, with_vector: false,
+    });
+    if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
+  }
 }
 
 // ── Origin: an external memory is shown as one, and never becomes core ──
@@ -7647,6 +7741,7 @@ async function main() {
     await testGatewayIdentities();
     await testGatewayRobustness();
     await testOriginPipeline();
+    await testPipelineThirdReview();
     await testOriginRendering();
     await testToolWrites();
     await testTeamSpaceReads();

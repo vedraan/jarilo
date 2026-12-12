@@ -107,10 +107,21 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // dropping it loses the only record of that. A memory that is itself
       // goal-tagged, which memory_consolidate permits, keeps deduping against
       // goals so that it cannot mint a twin.
+      //
+      // Nor is what the session said a duplicate of what a page said. Since
+      // arbitration stopped showing a session's own fact any external memory,
+      // ADD is the only verdict such a fact can get there; dropping it HERE, as
+      // a near-duplicate of the external memory, lost the user's own statement
+      // — "it is 30 a minute", against a page's 20 — and kept the page's. It is
+      // stored beside it, trusted. The other direction is unchanged: an
+      // external fact that repeats anything already stored is still dropped.
       const duplicate = await findNearDuplicate(
         embedding,
         undefined,
-        isGoalTagged(mem.tags) ? undefined : { excludeTags: GOAL_TAGS },
+        {
+          ...(isGoalTagged(mem.tags) ? {} : { excludeTags: GOAL_TAGS }),
+          ...(mem.origin === 'external' ? {} : { excludeOrigin: 'external' as const }),
+        },
       );
       if (duplicate) {
         log.debug('skipping near-duplicate', { content: mem.content.slice(0, LOG_CONTENT_LIMIT), score: duplicate.score });
