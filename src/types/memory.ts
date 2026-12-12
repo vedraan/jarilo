@@ -49,8 +49,24 @@ export const EXTERNAL_MARK = '(external) ';
 export const originMark = (m: { origin?: MemoryOrigin; publishedBy?: string }): string =>
   `${m.publishedBy ? `(team: ${m.publishedBy}) ` : ''}${m.origin === 'external' ? EXTERNAL_MARK : ''}`;
 
-/** One line, whatever the text was. */
-export const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
+/**
+ * One line, whatever the text was. Every run of whitespace AND control
+ * characters becomes one space — `\s` alone misses NEL (U+0085), escape and the
+ * other C0/C1 controls — and the characters that reorder the text after them
+ * (bidirectional embeddings, overrides and isolates) are dropped.
+ */
+export const oneLine = (text: string): string =>
+  text.replace(/[\u202A-\u202E\u2066-\u2069]/g, '').replace(/[\s\p{Cc}]+/gu, ' ').trim();
+
+/**
+ * A memory's text QUOTED inside a line about it — a notice, a report, an
+ * operator's listing: its mark, then one line of at most `max` characters,
+ * whoever wrote it. A quotation is one line by definition.
+ */
+export const quoteOf = (m: { content: string; origin?: MemoryOrigin; publishedBy?: string }, max: number): string => {
+  const flat = oneLine(m.content);
+  return `${originMark(m)}${flat.length > max ? `${flat.slice(0, max)}…` : flat}`;
+};
 
 /** A tag that is plainly a tag: letters, digits and `_ . : @ / -`, at most 64 characters. */
 export const isPlainTag = (tag: unknown): tag is string =>

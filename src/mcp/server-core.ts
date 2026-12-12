@@ -44,7 +44,7 @@ import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/te
 import { callerIsAdmin } from '../owner.js';
 import { db } from '../memory/db.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
-import { originMark, shownContent, shownTags } from '../types/memory.js';
+import { oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { basename } from 'node:path';
 
@@ -374,9 +374,10 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
             score: duplicate.score,
             content: content.slice(0, LOG_CONTENT_LIMIT),
           });
-          const preview = duplicate.memory.content.length > 120
-            ? `${duplicate.memory.content.slice(0, 120)}…`
-            : duplicate.memory.content;
+          // On one line and with its mark: the caller is about to be told how to
+          // REPLACE this memory, and should first see whether it is one of their
+          // own or something a page said.
+          const preview = quoteOf(duplicate.memory, 120);
           return {
             content: [{
               type: 'text' as const,
@@ -654,7 +655,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
 
       const formatted = results.map((r, i) => {
         const m = r.memory;
-        const date = m.temporalRef ?? m.createdAt.split('T')[0];
+        // A date reference is whatever string the writer supplied.
+        const date = oneLine(m.temporalRef ?? m.createdAt.split('T')[0]).slice(0, 32);
         const tags = shownTags(m).length ? ` [${shownTags(m).join(', ')}]` : '';
         const sentimentStr = m.sentiment && m.sentiment !== 'neutral' ? ` [${m.sentiment}]` : '';
         return `${i + 1}. [${date}]${sentimentStr} ${originMark(m)}${shownContent(m)}${tags}`;

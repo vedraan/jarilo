@@ -12,6 +12,7 @@ import { isMain } from '../is-main.js';
 import { db } from '../memory/db.js';
 import { shownTo, unshareMemory, TeamError } from '../memory/team.js';
 import { configuredOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
+import { oneLine } from '../types/memory.js';
 
 const USAGE = 'usage: npm run team | npm run team -- shown <id> | npm run team -- withdraw <id>';
 
@@ -40,7 +41,9 @@ if (isMain(import.meta.url)) {
       const records = await teamRecords();
       if (!records.length) console.log('The team space is empty. Nothing has been published.');
       for (const r of records) {
-        const text = r.content.length > 90 ? `${r.content.slice(0, 90)}…` : r.content;
+        // One line and no control characters: somebody else's text, on the operator's terminal.
+        const flat = oneLine(r.content);
+        const text = flat.length > 90 ? `${flat.slice(0, 90)}…` : flat;
         console.log(`${r.id}  ${r.publishedAt.slice(0, 10)}  ${r.publishedBy}${r.origin === 'external' ? '  (external)' : ''}\n    ${text}`);
       }
     } else if (command === 'shown' && id) {

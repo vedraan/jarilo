@@ -7,6 +7,7 @@ import { getAllMemories, getActiveMemoryCount, searchMemories } from './store.js
 import { getLinkedMemoryIds, getLinkCount } from '../cache/redis.js';
 import { calculateImportance } from './decay.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
+import { quoteOf, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('reflection');
@@ -147,9 +148,9 @@ async function detectContradictions(
       if (!exists) {
         contradictions.push({
           memoryAId: mem.id,
-          memoryAContent: mem.content.slice(0, 200),
+          memoryAContent: quoteOf(mem, 200),
           memoryBId: r.memory.id,
-          memoryBContent: r.memory.content.slice(0, 200),
+          memoryBContent: quoteOf(r.memory, 200),
           similarity: r.score,
         });
       }
@@ -178,7 +179,7 @@ async function findStaleClusters(
   const clusters = new Map<string, Memory[]>();
 
   for (const mem of memories) {
-    for (const tag of mem.tags) {
+    for (const tag of shownTags(mem)) {
       const prefix = tag.includes(':') ? tag : `tag:${tag}`;
       if (!clusters.has(prefix)) clusters.set(prefix, []);
       clusters.get(prefix)!.push(mem);
@@ -219,7 +220,7 @@ async function findOrphans(
       if (links.size === 0) {
         orphans.push({
           id: mem.id,
-          content: mem.content.slice(0, 200),
+          content: quoteOf(mem, 200),
           daysSinceAccess: parseFloat(daysSinceAccess.toFixed(1)),
         });
       }
@@ -256,7 +257,7 @@ async function suggestConsolidations(
 
       suggestions.push({
         memoryIds: group,
-        topic: mem.content.slice(0, 100),
+        topic: quoteOf(mem, 100),
         avgSimilarity: parseFloat(avgSim.toFixed(3)),
       });
     }

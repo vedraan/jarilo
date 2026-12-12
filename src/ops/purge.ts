@@ -25,7 +25,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isMain } from '../is-main.js';
 import { db } from '../memory/db.js';
-import { isGoalTagged, isPatternTagged, type MemoryOrigin } from '../types/memory.js';
+import { isGoalTagged, isPatternTagged, oneLine, type MemoryOrigin } from '../types/memory.js';
 import { isValidOwner, runAsOwner } from '../owner.js';
 import { followPublished } from '../memory/team.js';
 import { strictWhenShared } from '../identity.js';
@@ -166,7 +166,9 @@ export async function purgeSession(
 
 function describe(memory: SessionMemory): string {
   const what = memory.protected ? 'kept' : memory.kind === 'episode' ? 'episode' : (memory.origin ?? 'no origin');
-  const text = memory.content.length > 100 ? `${memory.content.slice(0, 100)}…` : memory.content;
+  // One line and no control characters: stored text, on the operator's terminal.
+  const flat = oneLine(memory.content);
+  const text = flat.length > 100 ? `${flat.slice(0, 100)}…` : flat;
   return `  ${what.padEnd(9)} ${memory.tier.padEnd(5)} ${memory.createdAt.slice(0, 10)}  ${memory.active ? '' : '(superseded) '}${text}`;
 }
 

@@ -630,7 +630,12 @@ export async function gatherContext(
   let goals: Memory[] = [];
   let otherGoals: Memory[] = [];
   try {
-    const allGoals = await getMemoriesByTag('goal:active');
+    // A goal is a commitment the user made. A goal-tagged memory that the
+    // pipeline marked as drawn from outside content — saved through memory_save
+    // with a goal tag, after an outside read — is not shown as one. It stays an
+    // ordinary marked memory, found by search, until the user makes it a goal
+    // through memory_goal.
+    const allGoals = (await getMemoriesByTag('goal:active')).filter((goal) => goal.origin !== 'external');
     goals = scopeGoalsToProject(allGoals, project);
     if (allGoals.length !== goals.length) {
       // The dropped goals are not discarded: the stalled ones come back as the
@@ -989,7 +994,7 @@ function renderCompact(parts: ContextParts, budgetBytes: number): string {
   for (const { header, items } of buckets) {
     const lines: string[] = [];
     for (const r of items) {
-      const line = `- ${originMark(r.memory)}${clip(r.memory.content, COMPACT_RELEVANT_CHARS)}`;
+      const line = `- ${originMark(r.memory)}${clip(shownContent(r.memory), COMPACT_RELEVANT_CHARS)}`;
       const headerCost = lines.length ? 0 : Buffer.byteLength(`${header}\n`) + separator;
       const cost = Buffer.byteLength(line) + (lines.length ? 1 : 0) + headerCost;
       if (used + cost > budgetBytes) break;

@@ -19,6 +19,7 @@ import { searchMemories, getRecentEpisodes, getAllMemories, getActiveMemoryCount
 import { recentPatternStats, type PatternStat } from './patterns.js';
 import { calculateImportance } from './decay.js';
 import type { Memory, MemorySearchResult } from '../types/memory.js';
+import { shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { currentOwner } from '../owner.js';
 
@@ -307,7 +308,7 @@ export async function detectFadingTopics(
 
   const clusters = new Map<string, Memory[]>();
   for (const mem of active) {
-    for (const tag of mem.tags) {
+    for (const tag of shownTags(mem)) {
       const key = tag.includes(':') ? tag.split(':')[0] : tag;
       if (!clusters.has(key)) clusters.set(key, []);
       clusters.get(key)!.push(mem);
