@@ -16,6 +16,7 @@
     "test:stress": "JARILO_LOG_SOURCE=test npx tsx src/tests/stress.test.ts",
     "gateway": "JARILO_GATEWAY=${JARILO_GATEWAY:-1} JARILO_LOG_SOURCE=gateway node dist/mcp/http-server.js",
     "install:host": "bash src/hooks/install-host.sh",
+    "install:client": "bash src/hooks/install-client.sh",
     "backup": "JARILO_LOG_SOURCE=backup node dist/ops/backup.js",
     "restore:drill": "JARILO_LOG_SOURCE=backup node dist/ops/backup.js --drill",
     "doctor": "JARILO_LOG_SOURCE=doctor node dist/ops/doctor.js",

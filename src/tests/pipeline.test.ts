@@ -6629,6 +6629,102 @@ async function testIdentities() {
   }
 }
 
+// ── The client installer: a machine that uses somebody else's gateway ──
+
+async function testClientInstaller() {
+  console.log('\n[client] Client installer: gateway hooks for a teammate\'s machine, and nothing that needs the token');
+
+  const installer = new URL('../hooks/install-client.sh', import.meta.url).pathname;
+  const repoRoot = new URL('../..', import.meta.url).pathname.replace(/\/$/, '');
+  const tmp = mkdtempSync(join(tmpdir(), 'jarilo-client-'));
+  const gateway = await startStubGateway('two-part');
+  // HOME is a fixture throughout: the installer checks ~/.claude.json, and the
+  // hooks it installs read the registration from there.
+  const install = (home: string, args: string[] = []) => spawnSync('bash', [installer, ...args], {
+    encoding: 'utf8',
+    timeout: 30_000,
+    env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), JARILO_OPERATOR_NAME: '' },
+  });
+  type Settings = { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
+  const commandsFor = (home: string, event: string) =>
+    ((JSON.parse(readFileSync(join(home, '.claude', 'settings.json'), 'utf8')) as Settings).hooks[event] ?? [])
+      .flatMap((group) => group.hooks ?? []).map((hook) => hook.command);
+  // Asynchronous on purpose: the stub gateway lives in THIS process, and a
+  // synchronous spawn would stop it answering the hook it is waiting on.
+  const runHook = (home: string, command: string, payload: Record<string, unknown>) =>
+    new Promise<{ status: number | null; stdout: string }>((resolve) => {
+      const child = spawn('bash', ['-c', command], { env: { ...process.env, HOME: home, TMPDIR: tmp, JARILO_PROJECT: '' } });
+      let stdout = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stdin.on('error', () => { /* a hook that exits before reading its input */ });
+      child.on('close', (status) => resolve({ status, stdout }));
+      child.stdin.end(JSON.stringify(payload));
+    });
+
+  try {
+    // ── a machine where the gateway is not registered ──
+    const bare = join(tmp, 'bare-home');
+    mkdirSync(bare, { recursive: true });
+    const unregistered = install(bare);
+    assert(unregistered.status === 1 && unregistered.stderr.includes('claude mcp add') && !existsSync(join(bare, '.claude', 'settings.json')),
+      `without the registration it says how to register and changes nothing (exit ${unregistered.status})`);
+
+    // ── a registered machine ──
+    const home = makeGatewayHome('client-installer-home', gateway.url, { token: 'jrl_token-of-this-person' });
+    rmSync(join(home, '.claude'), { recursive: true, force: true });
+    const first = install(home, ['Robin']);
+    assert(first.status === 0, `a registered machine installs (exit ${first.status}; ${JSON.stringify(first.stderr.slice(0, 160))})`);
+    const capture = `[ -f "${repoRoot}/src/hooks/sandbox-capture.mjs" ] || exit 0; exec node "${repoRoot}/src/hooks/sandbox-capture.mjs"`;
+    const inject = `[ -f "${repoRoot}/src/hooks/inject-context.mjs" ] || exit 0; exec env JARILO_OPERATOR_NAME=Robin node "${repoRoot}/src/hooks/inject-context.mjs" --mode gateway`;
+    assert(commandsFor(home, 'SessionEnd').length === 1 && commandsFor(home, 'SessionEnd')[0] === capture
+      && commandsFor(home, 'PreCompact')[0] === capture,
+      'SessionEnd and PreCompact upload the transcript with the container-side capture hook');
+    assert(commandsFor(home, 'UserPromptSubmit').length === 1 && commandsFor(home, 'UserPromptSubmit')[0] === inject,
+      'UserPromptSubmit runs the inject hook in gateway mode');
+    const md = readFileSync(join(home, '.claude', 'CLAUDE.md'), 'utf8');
+    assert(md.includes('<!-- jarilo:begin -->') && md.includes('Warn Robin immediately') && !md.includes('{{operator}}'),
+      'the directive block is written, with the name filled in');
+    const written = readFileSync(join(home, '.claude', 'settings.json'), 'utf8') + md + first.stdout + first.stderr;
+    assert(!written.includes('jrl_token-of-this-person'), 'the token appears in nothing the installer wrote or printed');
+
+    const before = readFileSync(join(home, '.claude', 'settings.json'), 'utf8');
+    const second = install(home, ['Robin']);
+    assert(second.status === 0 && readFileSync(join(home, '.claude', 'settings.json'), 'utf8') === before,
+      'running it again changes nothing');
+
+    // ── the entries it wrote actually work ──
+    const injected = await runHook(home, commandsFor(home, 'UserPromptSubmit')[0],
+      { session_id: 'client-inject-0001', prompt: 'what do we know about widgets', cwd: '/home/someone/widgets' });
+    assert(injected.status === 0 && injected.stdout.includes('STUB COMPACT') && JSON.stringify(gateway.requests).includes('"widgets"'),
+      `the installed inject entry asks the gateway, as the project of the directory it runs in (exit ${injected.status})`);
+    const transcript = writeFixture('client-session.jsonl', [
+      { type: 'user', message: { role: 'user', content: 'one' } },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'two' }] } },
+    ]);
+    const requestsBefore = gateway.headers.length;
+    const uploaded = await runHook(home, commandsFor(home, 'SessionEnd')[0],
+      { session_id: 'client-capture-0001', transcript_path: transcript, cwd: '/home/someone/widgets', hook_event_name: 'SessionEnd' });
+    const upload = gateway.headers.slice(requestsBefore).find((h) => h['x-jarilo-project'] === 'widgets');
+    assert(uploaded.status === 0 && upload?.authorization === 'Bearer jrl_token-of-this-person',
+      `the installed capture entry uploads the transcript with the registered token (exit ${uploaded.status})`);
+
+    // ── a machine that runs Jarilo itself ──
+    const host = makeGatewayHome('client-installer-host-home', gateway.url, { token: 'jrl_other' });
+    mkdirSync(join(host, '.claude'), { recursive: true });
+    const hostSettings = JSON.stringify({ hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: 'exec "/opt/jarilo/src/hooks/capture-session.sh"' }] }] } });
+    writeFileSync(join(host, '.claude', 'settings.json'), hostSettings);
+    const refused = install(host);
+    assert(refused.status === 1 && refused.stderr.includes('HOST integration')
+      && readFileSync(join(host, '.claude', 'settings.json'), 'utf8') === hostSettings,
+      'on a machine with the host integration it refuses and changes nothing');
+    assert(install(home, ['two words']).status === 1, 'a name that could not be written into a hook command is refused');
+  } finally {
+    await gateway.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // ── Purge: what one session left behind ─────────────────────────────
 
 async function testPurge() {
@@ -7006,6 +7102,7 @@ async function main() {
     await testTeamAdmin();
     await testPipelineOwners();
     await testIdentities();
+    await testClientInstaller();
     await testPurge();
     await testWholeStoreReads();
     await testDoctor();
