@@ -10,6 +10,7 @@ const OWNER = 'stf-owner';
 const PROJECT = 'example-state';
 const RULE = '- A [state] memory says how something stood when it was written. When a candidate shows that state has moved on, UPDATE the [state] neighbour with the candidate\'s statement alone (the old state is over; do not merge it in), or DELETE it when the candidate only shows that it is over. A [state] candidate never updates a neighbour that is not [state].';
 const ENDED = '- If the session itself later corrected or reversed something, record only where it ended — never the version that was abandoned.';
+const SPLIT = '- When a moment has both — something was done or decided, and something is still pending — write TWO facts: the lasting one with its reason and figures, and, only if the pending part matters, a second short one marked as state.';
 
 /** The arbitration prompt for UNLABELLED, as it was written before state facts existed. */
 const BEFORE = "You are the write-arbitration step of a persistent memory system. For each candidate fact extracted from a finished session, decide how it should change what is already stored.\n\nToday's date: 2026-01-02\n\nReturn ONLY a JSON object, no prose before or after:\n\n{\n  \"verdicts\": [\n    { \"index\": 0, \"action\": \"ADD\" | \"UPDATE\" | \"DELETE\" | \"NOOP\", \"targetId\": \"...\", \"content\": \"...\" }\n  ]\n}\n\nEmit exactly one verdict per candidate, using the candidate's index.\n\nActions:\n- ADD — genuinely new information. No stored memory covers this subject. Omit targetId and content.\n- UPDATE — a stored memory covers the same subject but is now incomplete, outdated, or wrong. Set targetId to that memory's id, and content to the full merged statement that should replace it. The merged content must stand alone and must preserve any still-true detail from the old memory: it REPLACES the old one, so anything you leave out is forgotten.\n- DELETE — a stored memory is now false and the session establishes that, with nothing to keep. Set targetId. The candidate itself is discarded.\n- NOOP — a stored memory already says this. Nothing is written.\n\nJudgement:\n- Prefer UPDATE over ADD whenever a neighbour is about the same subject. Two memories on one subject is the failure mode being avoided; a single current memory is the goal.\n- Prefer NOOP over ADD when the candidate adds no information a neighbour lacks, even if worded differently.\n- Only UPDATE or DELETE when you are confident the neighbour is really the same subject. High similarity is not the same thing: two different preferences, two different bugs, or two different dates can score alike. When in doubt, ADD.\n- Never use a targetId that does not appear in that candidate's neighbour list.\n\nCANDIDATE 0\n  new fact: The heron export is weekly.\n  already stored, most similar first:\n    - id: n-1\n      created: 2026-01-01T00:00:00.000Z  tier: mid  similarity: 0.900\n      content: The heron export is monthly.\n    - id: n-2\n      created: 2025-12-01T00:00:00.000Z  tier: long  similarity: 0.750\n      content: The heron export uses CSV.\n\nCANDIDATE 1\n  new fact: The stork importer is written in Go.\n  already stored, most similar first:\n    (nothing similar is stored)\n\nJSON only.";
@@ -101,9 +102,12 @@ export default async function (kit: TestKit): Promise<void> {
     }));
 
     const [own, outsidePrompt] = [prompts[0] ?? '', prompts[1] ?? ''];
-    assert(own.includes('"state": true (optional)') && own.includes('- state: set "state": true for a fact about how things STAND right now'),
+    assert(own.includes('"state": true (optional)') && own.includes('- state: set "state": true for a fact that is state by this rule')
+      && own.includes('A fact is state ONLY when a status is ALL it says: how something stands right now'),
       'the extraction prompt asks which facts are state, and shows the key');
     const rules = own.split('\n');
+    assert(rules[rules.findIndex((l) => l.startsWith('- state:')) + 1] === SPLIT,
+      'and, directly after, to write a mixed moment as two facts');
     assert(rules[rules.findIndex((l) => l.startsWith('- Do NOT record:')) + 1] === ENDED,
       'and says to record where the session ended, directly after "Do NOT record"');
     assert(outsidePrompt !== '' && !outsidePrompt.includes('"state"'), 'the outside pass is not asked about state');
@@ -117,6 +121,30 @@ export default async function (kit: TestKit): Promise<void> {
     assert(outsideRecord.origin === 'external' && !('state' in outsideRecord) && outsideRecord.tier === 'mid',
       'a fact from the outside pass is never state, whatever the key says');
     assert(processed.state === 1, `the run counts the state facts it stored (${processed.state})`);
+
+    // ── the length guard ──
+    const exactly = (length: number, start: string) => `${start.padEnd(length - 1, ' and it is still so')}.`;
+    const AT_LIMIT = exactly(250, 'The ruff invoice importer is waiting for a review');
+    const OVER_LIMIT = exactly(251, 'Release notes for the bittern mobile app are being drafted');
+    const guarded = await as(() => processSession({
+      sessionId: 'stf-length',
+      transcriptPath: kit.writeFixture('stf-length.jsonl', [
+        human('Where are we?'), says('Both are under way.'), human('Fine.'), says('Noted.'),
+      ]),
+      cwd: `/tmp/stf/${PROJECT}`, project: PROJECT, enqueuedAt: new Date().toISOString(),
+    }, {
+      runExtraction: async () => ({
+        facts: [fact(AT_LIMIT, { tier: 'long', state: true }), fact(OVER_LIMIT, { tier: 'long', state: true })],
+        episode: null,
+      }),
+      runArbitration: async () => [],
+    }));
+    const atLimit = (await byContent(AT_LIMIT))!;
+    assert(AT_LIMIT.length === 250 && atLimit.state === true && atLimit.tier === 'short',
+      `a fact of 250 characters marked state is state (${atLimit.tier}, ${atLimit.state})`);
+    const overLimit = (await byContent(OVER_LIMIT))!;
+    assert(OVER_LIMIT.length === 251 && !('state' in overLimit) && overLimit.tier === 'long' && guarded.state === 1,
+      `one of 251 is an ordinary fact with the tier the model gave it (${overLimit.tier}, ${overLimit.state}, run state=${guarded.state})`);
 
     const goalTagged = await mk('Finish the smew migration by Friday.', { state: true, tags: ['goal:active'] });
     const patternTagged = await mk('An invented tripwire about the smew.', { state: true, tags: ['pattern:active'], extraPayload: { patternName: 'example-smew' } });

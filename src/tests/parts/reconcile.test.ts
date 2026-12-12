@@ -218,6 +218,18 @@ process.stdout.write(JSON.parse(readFileSync(${JSON.stringify(planFile)}, 'utf8'
       && again.out.includes('Picked as state: 0 of 0') && changed(afterNamed, await snapshot()).length === 0,
       'a second run picks nothing and asks nothing');
 
+    // ── a pick too long to be nothing but a status ──
+    const LONG_PROJECT = 'example-rec-long';
+    const exactly = (length: number, start: string) => `${start.padEnd(length - 1, ' and it is still so')}.`;
+    const longOne = await mk(exactly(300, 'The recnote-long grebe hut is waiting for paint'), 100, { tags: [`project:${LONG_PROJECT}`] }, 1);
+    const atLimit = await mk(exactly(250, 'The recnote-limit grebe jetty is closed this week'), 100, { tags: [`project:${LONG_PROJECT}`] }, 2);
+    const guarded = run([picks(1, 2)], '--project', LONG_PROJECT);
+    const preview = JSON.parse(file(/Written to (\S+)/.exec(guarded.out)?.[1] ?? 'no-file') || '{}') as { records?: Array<{ id: string }> };
+    assert(longOne.content.length === 300 && atLimit.content.length === 250 && guarded.status === 0
+      && preview.records?.map((r) => r.id).join() === atLimit.id && !guarded.out.includes(longOne.id)
+      && guarded.out.includes('Picked as state: 1 of 2; 1 more too long to be nothing but a status.'),
+      `a picked record of 300 characters is left out of the file and the list, and counted; one of 250 is in (${preview.records?.length} in the file)`);
+
     const written = `${file(log)}\n${file(join(home, 'pipeline.log'))}`;
     assert(logged().length === 3 && !written.includes('recnote-'),
       'no record text reaches jarilo.log, at debug level, or pipeline.log');

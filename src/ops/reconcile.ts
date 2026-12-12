@@ -14,6 +14,7 @@
 //
 // A run without --apply changes nothing in the store: it writes the ids the
 // model picked, with the tier each has, to $JARILO_HOME/reconcile/<stamp>.json.
+// A pick longer than STATE_MAX_LENGTH is left out of that file and counted.
 // --apply calls no model, so what is applied is what was reviewed. It sets
 // `state`, the short tier and `lastAccessed` = now, by id, and notes in the file
 // what it changed, with the tier and `lastAccessed` each had. Nothing is deleted
@@ -41,7 +42,7 @@ import { configuredOwner, runAsOwner } from '../owner.js';
 import { strictWhenShared } from '../identity.js';
 import { privateProjects } from '../scope.js';
 import { parseModelJson, runHeadless } from '../pipeline/extract.js';
-import { STATE_DEFINITION } from '../pipeline/prompts.js';
+import { STATE_DEFINITION, STATE_MAX_LENGTH } from '../pipeline/prompts.js';
 
 const USAGE = [
   'usage: npm run reconcile -- [--project <name>] [--older-than <days>]',
@@ -178,7 +179,8 @@ function buildReconcilePrompt(today: string, batch: Candidate[]): string {
 
   return `You are reviewing what a persistent memory system for a coding assistant has stored. Some records describe how something STOOD when they were written, and are not lasting knowledge.
 
-A record is state when it is about ${STATE_DEFINITION}
+A record is state when the rule below says so of the fact it records.
+${STATE_DEFINITION}
 "Right now" means the day the record was written.
 
 Today's date: ${today}
@@ -349,6 +351,7 @@ async function reconcile(options: Options): Promise<number> {
   const picked: Candidate[] = [];
   let failed = 0;
   let suspect = 0;
+  let tooLong = 0;
   for (let at = 0; at < records.length; at += BATCH) {
     const batch = records.slice(at, at + BATCH);
     try {
@@ -360,7 +363,9 @@ async function reconcile(options: Options): Promise<number> {
           + `more than half of a batch of ${SUSPECT_BATCH} or more: suspect, so none of them is listed or written.`);
         continue;
       }
-      picked.push(...chosen);
+      const short = chosen.filter((r) => r.content.length <= STATE_MAX_LENGTH);
+      tooLong += chosen.length - short.length;
+      picked.push(...short);
     } catch (err) {
       failed++;
       const why = oneLine(err instanceof Error ? err.message : String(err)).slice(0, 200);
@@ -374,7 +379,8 @@ async function reconcile(options: Options): Promise<number> {
     console.log(`  ${r.id}  ${r.createdAt.slice(0, 10)}  ${r.tier.padEnd(5)} ${flat.length > 100 ? `${flat.slice(0, 100)}…` : flat}`);
   }
   console.log(`\nPicked as state: ${picked.length} of ${records.length}${failed ? `; ${failed} call(s) failed` : ''}`
-    + `${suspect ? `; ${suspect} call(s) left out as suspect` : ''}.`);
+    + `${suspect ? `; ${suspect} call(s) left out as suspect` : ''}`
+    + `${tooLong ? `; ${tooLong} more too long to be nothing but a status` : ''}.`);
 
   const path = writeReviewed({
     createdAt: new Date().toISOString(),

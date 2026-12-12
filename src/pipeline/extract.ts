@@ -53,6 +53,7 @@ import {
   buildExtractionPrompt,
   buildExternalExtractionPrompt,
   buildArbitrationPrompt,
+  STATE_MAX_LENGTH,
   type ExtractionOutput,
   type ArbitrationVerdict,
 } from './prompts.js';
@@ -1326,9 +1327,17 @@ export async function processSession(
   );
 
   // `external` is set here, false, whatever the model returned under that name.
+  // `state` needs the model's word AND a short text: a longer one is an ordinary
+  // fact, with the tier the model gave it (STATE_MAX_LENGTH says why).
+  let tooLongForState = 0;
   const trustedFacts = (Array.isArray(extraction.facts) ? extraction.facts : [])
     .filter((f) => f?.content)
-    .map((f) => ({ ...f, external: false, state: f.state === true }));
+    .map((f) => {
+      const state = f.state === true && f.content.length <= STATE_MAX_LENGTH;
+      if (f.state === true && !state) tooLongForState++;
+      return { ...f, external: false, state };
+    });
+  if (tooLongForState) log.debug('facts marked state but too long to be one, stored as ordinary facts', { count: tooLongForState });
 
   // Outside content gets its own pass, and everything that pass returns is
   // stored as external. Trust is decided by WHICH CALL a fact came out of — the
