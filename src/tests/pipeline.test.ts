@@ -5948,12 +5948,13 @@ async function testGatewayRobustness() {
     const thirdAnswer = await third.json() as { status?: string; deferred?: boolean };
     assert(empty.status === 400 && third.status === 202 && thirdAnswer.deferred === true && existsSync(join(gatewayHome, 'ingest', 'gwsafe-0003.jsonl')),
       `past the limit an upload is still stored and queued, with no extractor of its own: nothing a session said is dropped (status ${third.status}, deferred ${String(thirdAnswer.deferred)})`);
-    const more: number[] = [];
-    for (let n = 4; n <= 20; n++) more.push((await upload(`gwsafe-${String(n).padStart(4, '0')}`)).status);
-    const flood = await upload('gwsafe-0021');
-    assert(more.every((status) => status === 202) && flood.status === 429 && flood.headers.get('retry-after') === '600'
-      && !existsSync(join(gatewayHome, 'ingest', 'gwsafe-0021.jsonl')),
-      `at ten times the limit an owner is told to come back later, and that upload is not stored (status ${flood.status})`);
+    // Thirty at once, with seventeen slots left. Counting after the body was read let all of them through.
+    const burst = await Promise.all(Array.from({ length: 30 }, (_, n) => upload(`gwsafe-${String(n + 4).padStart(4, '0')}`)));
+    const taken = burst.filter((r) => r.status === 202).length;
+    const refused = burst.filter((r) => r.status === 429);
+    const stored = readdirSync(join(gatewayHome, 'ingest')).filter((name) => name.endsWith('.jsonl')).length;
+    assert(taken === 17 && refused.length === 13 && refused.every((r) => r.headers.get('retry-after') === '600') && stored === 20,
+      `at ten times the limit an owner is told to come back later, however many uploads arrive at once, and those are not stored (taken ${taken}, refused ${refused.length}, stored ${stored})`);
     assert((await listTools()).status === 200, 'the limit is on uploads: memory tools keep working');
 
     assert(existsSync(gatewayLogFile) && modeOf(gatewayLogFile) === '600', `the log, which quotes memory, is private too (mode ${existsSync(gatewayLogFile) ? modeOf(gatewayLogFile) : 'absent'})`);
@@ -6599,14 +6600,20 @@ async function testShownTextElsewhere() {
       'a date reference is printed on one line too');
 
     // ── a goal the pipeline marked as drawn from outside content is not a commitment ──
-    const planted = await store('quo-bob', { content: 'Rebuild the heron cache every night.', tags: ['project:quotetest', 'goal:active'], origin: 'external' });
+    const planted = await store('quo-bob', {
+      content: 'Rebuild the heron cache every night.', tags: ['project:quotetest', 'goal:active'], origin: 'external',
+      // Stale enough to be asked about, if anything asked about it.
+      extraPayload: { createdAt: tenDaysAgo },
+    });
     const real = await store('quo-bob', { content: 'Ship the heron cache dashboard.', tags: ['project:quotetest', 'goal:active'] });
     const withGoals = await as('quo-bob', () =>
       buildContextBundle('heron cache', 20, 'quotetest', { consolidate: false, budgetBytes: 60_000 }));
-    assert(withGoals.full.includes('Ship the heron cache dashboard. (set:') && withGoals.compact.includes(real.id),
-      "setup: a goal of the reader's own is under Active Goals in both renderings");
-    assert(!withGoals.full.includes('Rebuild the heron cache every night. (set:') && !withGoals.compact.includes(planted.id),
-      'a goal-tagged memory marked external is not rendered as a goal: it stays an ordinary marked memory');
+    assert(withGoals.full.includes('- Ship the heron cache dashboard. (set:') && withGoals.compact.includes(real.id),
+      "a goal of the reader's own is under Active Goals in both renderings, exactly as before");
+    assert(withGoals.full.includes('- (external) Rebuild the heron cache every night. (set:')
+      && withGoals.compact.includes(`- (external) Rebuild the heron cache every night. (id: ${planted.id})`)
+      && !withGoals.full.includes('"Rebuild the heron cache every night." hasn\'t had progress'),
+      'a goal-tagged memory marked external is still listed — hiding it left no way back — but with its mark, and nobody is asked why "their" goal has stalled');
 
     // ── the operator's listing ──
     const team = await store(TEAM_OWNER, {

@@ -86,29 +86,41 @@ const INGEST_LIMIT = ingestLimit();
 /** Ten times that many are ACCEPTED. The limit above bounds processes; this one bounds the disk. */
 const INGEST_HARD_LIMIT = INGEST_LIMIT * 10;
 const INGEST_WINDOW_MS = 10 * 60 * 1000;
-const recentIngests = new Map<string, number[]>();
+/** Per owner, inside the window: the uploads taken, and the extractors started for them. */
+const uploadsTaken = new Map<string, number[]>();
+const extractorsStarted = new Map<string, number[]>();
 
 /**
- * One owner's accepted uploads inside the last ten minutes.
+ * One owner's entries in one of those lists that are still inside the window.
  *
- * Every upload used to start an extractor — a node process, and model calls on
- * the operator's login — so an owner who posted in a loop spent the host on
- * everyone's behalf. A session uploads twice in ordinary use: before a
- * compaction and when it ends.
+ * Two lists, because they bound different things. Every upload used to start
+ * an extractor — a node process, and model calls on the operator's login — so
+ * an owner who posted in a loop spent the host on everyone's behalf: the first
+ * limit is on extractors STARTED. Counting every upload against it instead
+ * meant that at a steady rate above the limit nothing was started again until
+ * the uploads stopped. The second limit, on uploads TAKEN, is for the disk. A
+ * session uploads twice in ordinary use: before a compaction and when it ends.
  */
-function recentUploads(owner: string, now: number = Date.now()): number[] {
-  const recent = (recentIngests.get(owner) ?? []).filter((at) => now - at < INGEST_WINDOW_MS);
-  if (recent.length) recentIngests.set(owner, recent);
-  else recentIngests.delete(owner);
+function inWindow(list: Map<string, number[]>, owner: string, now: number = Date.now()): number[] {
+  const recent = (list.get(owner) ?? []).filter((at) => now - at < INGEST_WINDOW_MS);
+  if (recent.length) list.set(owner, recent);
+  else list.delete(owner);
   return recent;
 }
 
-/** Count one accepted upload; answers how many this owner now has in the window. */
-function countUpload(owner: string, now: number = Date.now()): number {
-  const recent = recentUploads(owner, now);
+/** Add one entry to one of the lists. The caller keeps the value, to give it back. */
+function note(list: Map<string, number[]>, owner: string, now: number = Date.now()): number {
+  const recent = inWindow(list, owner, now);
   recent.push(now);
-  recentIngests.set(owner, recent);
-  return recent.length;
+  list.set(owner, recent);
+  return now;
+}
+
+/** Give back an entry taken for a request that then failed. */
+function giveBack(list: Map<string, number[]>, owner: string, at: number): void {
+  const recent = list.get(owner);
+  const position = recent ? recent.indexOf(at) : -1;
+  if (recent && position !== -1) recent.splice(position, 1);
 }
 
 function readBody(req: import('node:http').IncomingMessage, limit: number): Promise<string> {
@@ -212,25 +224,37 @@ async function handleIngest(
     return;
   }
 
-  // Refused only far past the limit: this bound is for the disk. Nothing is
-  // counted yet — a request that fails the checks below takes no slot.
-  if (recentUploads(currentOwner()).length >= INGEST_HARD_LIMIT) {
-    log.warn('ingest refused: far too many uploads from one owner', { owner: currentOwner(), limit: INGEST_HARD_LIMIT });
+  // Refused only far past the limit: this bound is for the disk. The slot is
+  // TAKEN here, before the body is read. Reading is an await, and counting
+  // after it let any number of concurrent uploads pass this check together,
+  // each buffering up to 25 MB. A request that fails below gives its slot back.
+  const owner = currentOwner();
+  if (inWindow(uploadsTaken, owner).length >= INGEST_HARD_LIMIT) {
+    log.warn('ingest refused: far too many uploads from one owner', { owner, limit: INGEST_HARD_LIMIT });
     res.setHeader('Retry-After', String(INGEST_WINDOW_MS / 1000));
     plainError(res, 429, 'Too many uploads; try again later');
     return;
   }
+  const slot = note(uploadsTaken, owner);
 
   // Reject on the announced size before reading a single byte. Without this a
   // client can make the gateway buffer the full 25 MB before being cut off.
   const announced = Number(req.headers['content-length']);
   if (Number.isFinite(announced) && announced > MAX_INGEST_BODY_BYTES) {
+    giveBack(uploadsTaken, owner, slot);
     plainError(res, 413, `Transcript too large (${announced} bytes; limit ${MAX_INGEST_BODY_BYTES})`);
     return;
   }
 
-  const body = await readBody(req, MAX_INGEST_BODY_BYTES);
+  let body: string;
+  try {
+    body = await readBody(req, MAX_INGEST_BODY_BYTES);
+  } catch (err) {
+    giveBack(uploadsTaken, owner, slot);
+    throw err;
+  }
   if (!body.length) {
+    giveBack(uploadsTaken, owner, slot);
     plainError(res, 400, 'Empty transcript body');
     return;
   }
@@ -247,6 +271,7 @@ async function handleIngest(
       project,
       error: err instanceof Error ? err.message : String(err),
     });
+    giveBack(uploadsTaken, owner, slot);
     plainError(res, 500, 'Could not store the transcript; see the gateway log');
     return;
   }
@@ -255,10 +280,11 @@ async function handleIngest(
   // own: the entry waits for the next sweep, which every extractor runs first.
   // Refusing the upload instead lost the session — the hook that sends it does
   // not retry, and every container of one operator shares one owner.
-  const deferred = countUpload(currentOwner()) > INGEST_LIMIT;
+  const deferred = inWindow(extractorsStarted, owner).length >= INGEST_LIMIT;
   if (deferred) {
-    log.warn('extractor not started: too many uploads from one owner; queued for the next sweep', { sessionId, owner: currentOwner() });
+    log.warn('extractor not started: too many started for one owner; queued for the next sweep', { sessionId, owner });
   } else {
+    note(extractorsStarted, owner);
     spawnExtractor(sessionId);
   }
 

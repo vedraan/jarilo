@@ -305,7 +305,7 @@ function formatGoals(goals: Memory[]): string | null {
       staleness = ` **[${idle} days without progress — ask what's blocking progress]**`;
     }
 
-    lines.push(`- ${goal.content} (set: ${created}, id: ${goal.id})${staleness}`);
+    lines.push(`- ${originMark(goal)}${shownContent(goal)} (set: ${created}, id: ${goal.id})${staleness}`);
   }
 
   return '## Active Goals\n' + lines.join('\n');
@@ -342,6 +342,9 @@ function buildEngagementPrompts(
 
   // 1. Stale goals — direct accountability, measured from real progress
   for (const goal of goals) {
+    // Nobody is asked about "a goal you set" when the pipeline marked it as
+    // drawn from outside content. It is listed, with its mark, and that is all.
+    if (goal.origin === 'external') continue;
     const idle = daysSinceProgress(goal, now);
 
     if (idle >= 30) {
@@ -630,12 +633,12 @@ export async function gatherContext(
   let goals: Memory[] = [];
   let otherGoals: Memory[] = [];
   try {
-    // A goal is a commitment the user made. A goal-tagged memory that the
-    // pipeline marked as drawn from outside content — saved through memory_save
-    // with a goal tag, after an outside read — is not shown as one. It stays an
-    // ordinary marked memory, found by search, until the user makes it a goal
-    // through memory_goal.
-    const allGoals = (await getMemoriesByTag('goal:active')).filter((goal) => goal.origin !== 'external');
+    // A goal-tagged memory the pipeline marked external — saved through
+    // memory_save with a goal tag, after an outside read — is NOT filtered out
+    // here. Hiding it left no way back: memory_goal folds a new goal into the
+    // hidden record and reports success. It is listed with its mark instead,
+    // and the prompts below do not speak of it as a goal the user set.
+    const allGoals = await getMemoriesByTag('goal:active');
     goals = scopeGoalsToProject(allGoals, project);
     if (allGoals.length !== goals.length) {
       // The dropped goals are not discarded: the stalled ones come back as the
@@ -867,7 +870,7 @@ function compactGoals(goals: Memory[], now: number): string | null {
   const lines = shown.map((goal) => {
     const idle = daysSinceProgress(goal, now);
     const staleness = idle >= 7 ? ` **[${idle}d no progress]**` : '';
-    return `- ${clip(goal.content, COMPACT_GOAL_CHARS)} (id: ${goal.id})${staleness}`;
+    return `- ${originMark(goal)}${clip(shownContent(goal), COMPACT_GOAL_CHARS)} (id: ${goal.id})${staleness}`;
   });
 
   if (ordered.length > shown.length) {
