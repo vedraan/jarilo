@@ -132,7 +132,7 @@ consolidates.
 | Write capture | SessionEnd/PreCompact → queue + extractor (local) | SessionEnd/PreCompact → POST /ingest → same queue + extractor |
 | Pipeline self-exclusion | `JARILO_PIPELINE=1` short-circuits both hooks | identical |
 | **Timeout category** (allowed diff) | `timeout (<stage>)`, naming the stage in flight | `timeout` |
-| **Project source** (allowed diff) | hook payload `cwd` via `projectNameFromPath()` | `X-Jarilo-Project` from the registration, then `JARILO_PROJECT`, then `basename(cwd)` |
+| **Project source** (allowed diff) | hook payload `cwd` via `projectNameFromPath()` | `X-Jarilo-Project` from the registration, then `JARILO_PROJECT`; without the registration's header the hook also sends [the session directory](#the-session-directory), and the gateway works the name out |
 | **Transport** (unavoidable diff) | dynamic import of `dist` — a direct library call | JSON-RPC to the gateway's `/mcp` |
 | **Compact budget source** (allowed diff) | `JARILO_COMPACT_BUDGET` read by the hook | read by the **gateway** process, not the container — a container's own value has no effect |
 
@@ -495,8 +495,8 @@ The capture pipeline's slicer keeps signal lines from hook-context attachments a
 `SYSTEM NOTE`s, and takes nothing else from those attachments. When notes are
 present, the extractor reports whether the conversation engaged with each
 signalled pattern. Names that were not signalled are dropped in code, and so is
-any extracted fact that names a signalled pattern or quotes a signal: a tripwire
-causes no write beyond its own `.fired` file. The result
+any extracted fact or proposed goal that names a signalled pattern or quotes a
+signal: a tripwire causes no write beyond its own `.fired` file. The result
 lands on the episode as `patternOutcomes`, an optional field that is absent on
 older episodes and on sessions where nothing fired. Session Prompts then carries
 one bare count for the last seven days:
@@ -574,7 +574,7 @@ stale build or an old gateway left detection off.
 | Relevant Context | Direct vector search hits, ranked by vector score | 20 |
 | Related (via links) | Discovered through associative graph | 10 |
 | Intuition Signals | Relative retrieval confidence, familiarity, project-scoped fading topics | as needed |
-| Active Goals | This project's (and untagged) active goals, with goalIds and progress staleness | all |
+| Active Goals | This project's (and untagged) active goals, with goalIds and progress staleness; a goal the session cannot change reads `(read-only here)` and has neither | all |
 | Other Projects — Stalled Goals | Cross-project accountability: goals elsewhere with 7+ idle days | 5 |
 | Session Prompts | Accountability nags (local + the two stalest cross-project), mood continuity, and the 7-day pattern-signal count when anything fired | as needed |
 
@@ -584,7 +584,8 @@ stale build or an old gateway left detection off.
 - **Search**: Multi-hop retrieval — vector search + link graph traversal + composite ranking (2ms/query at 5K+)
 - **Decay**: Exponential decay per tier, reinforced by access frequency
 - **Deduplication**: Memories with cosine similarity > 0.87 are skipped on save (tighter threshold catches rephrases)
-- **Promotion**: Short-term memories accessed 5+ times with high importance get promoted
+- **Promotion**: Short-term memories accessed 5+ times with high importance get promoted; a
+  [state fact](#state-facts) never is
 - **Episodes**: Session narratives with mood, turning points, and surprises — "what happened?" recall
 - **Links**: Typed associations (related_to, contradicts, elaborates, etc.) stored in Redis sorted sets
 - **Intuition**: Relative confidence thresholds adapt to collection size via baseline comparison
@@ -630,6 +631,11 @@ nobody reviewed it, and it is small — 120 pairs, 12 queries, 5 transcripts.
 The three thresholds stay as they are: this set gives no clear reason to move
 them. And similarity alone does not find contradictions.
 
+The extraction prompt has changed since this measurement: it gained the rule
+"record only where it ended", the [state](#state-facts) flag and
+[goal proposals](#goals-stated-in-conversation). The measurement has not been
+repeated since.
+
 ## MCP tools
 
 | Tool | Description |
@@ -637,7 +643,7 @@ them. And similarity alone does not find contradictions.
 | `memory_load` | Load relevant memories for a task. The inject hook's code path — call it directly only mid-session, or as a manual fallback |
 | `memory_save` | Store a memory with tier, tags, importance, sentiment, temporal ref. `supersedes: [id]` corrects an existing memory. A `goal:*` tag is left off, here and by `memory_consolidate`: a goal is set with `memory_goal` |
 | `memory_search` | Semantic search with optional link-following for multi-hop discovery |
-| `memory_consolidate` | End-of-session: store memories, create episode (with mood/surprises), promote, prune |
+| `memory_consolidate` | End-of-session: store memories, create episode (with mood/surprises), promote, prune. Answers with one `Stored: <id>` line per memory |
 | `memory_episodes` | Search session episodes (narrative summaries of past sessions) |
 | `memory_link` | Create an explicit typed link between two of the caller's own memories |
 | `memory_timeline` | Time-range queries: "what happened last week?" |
@@ -656,12 +662,14 @@ to call `memory_save`:
 ```
 SessionEnd / PreCompact hook
   → queue the transcript, spawn dist/pipeline/extract.js detached, exit 0
+  → check that the vector store, Redis and the embedding endpoint answer
   → slice transcript (drop tool output, thinking, plumbing; keep prose + tool names;
                       mark what came from outside the conversation)
   → extract candidate facts            (headless Claude, JARILO_EXTRACT_MODEL)
   → extract from outside content       (a second call, only when there is any)
   → arbitrate against stored neighbours: ADD / UPDATE / DELETE / NOOP
                                        (your own facts and outside facts in separate calls)
+  → create the goals you stated, move the ones the session moved
   → consolidateSession: store facts + episode, auto-link, promote, prune
   → append a line to ~/.jarilo/pipeline.log
 ```
@@ -677,11 +685,20 @@ another extractor that meets a live claim skips the entry and logs
 `status=skipped reason=claimed`, which is not a failure. A claim that is not live
 is taken over by exactly one process.
 
-A failed run writes `attempts` and `lastAttemptAt` into the entry, and a sweep
-retries it no sooner than 30 minutes later. After the fifth failed run the entry
-moves to `queue/failed/` and `status=abandoned attempts=5` is logged; nothing
-retries or deletes it, and `npm run doctor` warns while there is one.
-`--requeue` moves every set-aside entry back with its count cleared and sweeps.
+An attempt is counted when a run starts: `attempts` and `lastAttemptAt` are
+written into the entry, so a run that kills its own process counts too. A sweep
+retries a failed entry no sooner than 30 minutes later. After the fifth failed
+run the entry moves to `queue/failed/` and `status=abandoned attempts=5` is
+logged, and an entry that has used all five on runs that never finished is set
+aside without another. Nothing retries or deletes a set-aside entry, and
+`npm run doctor` warns while there is one. `--requeue` moves every set-aside
+entry back with its count cleared and sweeps.
+
+Before a sweep or a run, the extractor asks whether Qdrant, Redis and Ollama
+answer. If one does not, it processes nothing and counts no attempt, logs
+`status=skipped reason=store-unavailable` and exits 1, for `--sweep` too. Old
+files are still pruned. So stopped containers do not use up the queue's attempts.
+An Ollama that runs without the embedding model passes the check.
 
 An entry that is rewritten while it runs — SessionEnd after PreCompact — is not
 deleted: the same extractor runs the new one, up to three runs in all, and then
@@ -689,12 +706,11 @@ leaves it for a later sweep. An upload past the gateway's limit is queued as
 deferred, and the next sweep takes it without waiting 30 minutes. Nothing runs on
 a timer: what waits, waits until some extractor starts.
 
-Three things to know. An outage uses up attempts: with Qdrant or the model down,
-an entry is set aside after five sweeps at least 30 minutes apart, and
-`--requeue` brings it back. A run that kills its own process adds no attempt and
-is retried without limit. And an uploaded transcript is deleted after 30 days
-whether or not a set-aside entry still names it; requeued after that, the entry
-is dropped as `status=trivial` and nothing is stored.
+Two things to know. An outage of the extraction model still uses up attempts: an
+entry is set aside after five runs at least 30 minutes apart, and `--requeue`
+brings it back. And an uploaded transcript is pruned after 30 days only when no
+entry in `queue/` or `queue/failed/` names it. `--requeue` leaves an entry whose
+transcript is gone in `failed/` and names it.
 
 Every sweep also promotes and prunes, and takes a backup when the newest one is
 older than a day (see [Upgrades and backups](#upgrades-and-backups)).
@@ -710,6 +726,133 @@ A slice with fewer than four messages is skipped as trivial and stays pending, s
 a session resumed for one exchange at a time is extracted once it adds up. A
 session that never wrote a transcript — opened and closed without a prompt, or
 run without session persistence — is not queued at all; the hook logs the skip.
+
+If a session corrected or reversed something later on, the extraction prompt asks
+for where it ended and never for the version that was abandoned.
+
+### The run line
+
+Each run appends one line to `~/.jarilo/pipeline.log`, starting `run` or `sweep`.
+A run that finished has these fields, in this order:
+
+| Field | What it says |
+|---|---|
+| `session` | The session id |
+| `status` | `stored`; `empty` (no memory to store and no episode); `trivial` (too short, stays pending) |
+| `extracted` | Facts the extraction returned |
+| `add`, `update`, `delete`, `noop` | What arbitration decided about them |
+| `goals` | Existing goals the session moved |
+| `goals_new` | Goals [stated in conversation](#goals-stated-in-conversation) that became new records; one folded into an existing goal is not counted |
+| `patterns` | Pattern outcomes recorded on the episode |
+| `external` | Facts from outside content, or `failed` when their extraction call did not answer |
+| `arb_outside` | The arbitration call for outside facts: `ok`, `failed` or `none` (not made) |
+| `arb_stored` | The "is this already stored?" call: `ok`, `failed` or `none` |
+| `saved` | Memories the session saved itself (`memory_save`, `memory_consolidate`) that were attributed to it |
+| `demoted` | How many of those were marked external |
+| `state` | [State facts](#state-facts) stored |
+| `converted` | Your session's facts stored as external because they read like an external record |
+| `episode` | The episode's id, or `none` |
+| `project` | The session's project |
+| `owner` | Only when the queue entry names one |
+
+A run that did not finish logs `status=skipped`, `status=failed error=…` or
+`status=abandoned attempts=…` instead.
+
+### State facts
+
+Some facts are about how things stand right now and stop being true by
+themselves: work in progress, something waiting for a review or a decision, a
+branch not merged yet, a test failing at the moment, a count or a version that
+moves. Stored as ordinary facts they are retrieved for months. Decisions,
+constraints, preferences, causes and how something works are not state, however
+recent.
+
+The model that extracts your session's own facts proposes it with
+`"state": true`, and only the boolean `true` counts. Code decides the rest: a fact
+from outside content is never state, and neither is a goal or a pattern.
+
+- **Short tier, never promoted**, whatever tier the model gave.
+- **It fades in days.** The short tier decays at 0.2 a day and a memory is pruned
+  below 0.05, so an unused state fact of importance 0.5 lasts
+  ln(0.5 / 0.05) / 0.2 = 11.5 days from when it was written (about 9 days at 0.3,
+  14.5 at 0.9). The next maintenance pass after that deletes it; until then it is
+  still found.
+- **Showing it does not keep it alive.** Being injected resets the decay clock of
+  every other memory, not of a state fact.
+- **The next state replaces it.** Arbitration sees `[state]` on state candidates
+  and state neighbours. A state candidate may `UPDATE` or `DELETE` only a state
+  record; otherwise the verdict is refused and the candidate is stored beside its
+  target, still state. The other direction is allowed: a lasting fact may update
+  or delete a state record, and what an update stores is of the new fact's kind.
+- **It is shown with its date**: `(as of YYYY-MM-DD)`, the UTC date it was
+  written, after any `(team: …)` and `(external)` mark. The full and compact
+  injection, `memory_search` and `memory_timeline` show it.
+
+`memory_save` and `memory_consolidate` have no state flag, and a copy published to
+the team space loses it. `memory_reflect`, the near-duplicate notice of
+`memory_save` and `npm run eval` quote a state fact without its date. A state fact
+that replaces an external memory is stored external and not as state. Facts stored
+before the flag existed are not reclassified on their own; that is what
+`npm run reconcile` is for.
+
+### Facts stored before: `npm run reconcile`
+
+```bash
+npm run reconcile                              # what the model would pick; changes nothing
+npm run reconcile -- --apply                   # mark what it picks as state
+npm run reconcile -- --project <name>          # only records tagged project:<name>
+npm run reconcile -- --older-than <days>       # only records written before that (default 7)
+```
+
+It needs a built `dist`, and asks the extraction model which of the facts already
+stored describe how something stood when they were written.
+
+- **Considered:** the configured owner's active plain facts that are not state yet
+  and are older than the limit. **Left out:** episodes, goals, patterns, external
+  memories, team copies and superseded records.
+- **Without `--apply`** it lists what the model picked (id, date, tier, the text
+  cut to 100 characters) and the totals.
+- **With `--apply`** each picked record gets the state flag and the short tier.
+  Text, tags, importance, dates and links stay. The model is asked again, so the
+  picks can differ from the preview. One line of counts goes to `pipeline.log`.
+- **It deletes nothing itself.** Afterwards the rules for state facts apply,
+  decay included: a marked record that has gone unused for longer than a state
+  fact lasts is deleted by the next maintenance pass. Run `npm run backup` before
+  `--apply`.
+- **Private projects:** their records are sent to the model only when `--project`
+  names that project. Otherwise the output says how many were left out.
+- **Cost:** one model call per 30 records, with the number printed before the
+  first. A preview followed by `--apply` pays twice. `JARILO_EXTRACT_MODEL` and
+  `JARILO_EXTRACT_CMD` apply.
+
+A call that fails or answers without a list is reported, its records are skipped
+and the command exits 1. An unknown argument exits 2 before anything is read.
+
+### Goals stated in conversation
+
+A goal said in passing — "my goal this month is…" — used to become an ordinary
+fact, which Active Goals never shows. The extraction model now proposes new goals,
+each with a description and a quote, and code decides. Only the pass over your own
+session is read; the pass over outside content never is.
+
+- **The quote** must occur in one message you typed in this slice, compared
+  without regard to spacing or letter case, and be at least 12 characters long.
+  Pasted text, the assistant's text, anything marked external and text riding on
+  a tool result do not count. The quote shows that the words are yours; whether
+  they state a goal is the model's judgement.
+- **The description** is at most 500 characters. One that names a signalled
+  pattern is dropped. At most **two goals per run**: the first two that pass.
+- A goal is created active, in the session's project, through the same code as
+  `memory_goal`. Restating an existing goal is **folded into it**: its description
+  is replaced, and a completed or abandoned one is reopened. If the same run also
+  closes it, closed wins.
+- **Private projects:** a goal from a private project's session carries that
+  project and folds only into that project's goals. No other session folds into a
+  private goal.
+
+A goal only the assistant stated is not created. Nor is one from a session still
+too short to be extracted; it waits until the session grows. A goal whose creation
+fails is logged and not tried again.
 
 ### Where a memory came from
 
@@ -753,11 +896,13 @@ memories they resemble, "is this already stored?". Only the answer NOOP is
 honoured: the stored memory stays as it is and the fact is dropped. Any other
 answer, none, or a failed call changes nothing. So the call can never raise trust
 and it writes no text; what it can do wrong is keep an external memory that a
-correction should have replaced.
+correction should have replaced. An external memory that the same run already
+updates or deletes is not asked about.
 
 A fact that goes on is decided by code, which cannot tell the three apart. It
 replaces the external memory and stays marked external: it is not dropped, and it
-is not trusted. To make it yours, save it with `memory_save` and `supersedes`.
+is not trusted. The run line counts these as `converted=`. To make it yours, save
+it with `memory_save` and `supersedes`.
 
 The replacement keeps the old memory's tags and excerpt. Like every external
 memory it is held at the mid tier at most. When extraction echoes a memory the
@@ -802,12 +947,13 @@ called by the session's model, and a model that has just read a page can be
 talked into saving what the page said. The tool cannot know what led to a call;
 the transcript does. So the tools store their memories as `tool` (trusted, like
 `session`), and when the pipeline later reads the transcript it finds the ids
-`memory_save` answered with, gives those memories the session's real id, and
-turns into `external` the ones saved after the session read something you were
-never shown — a page, another tool, another session. A save that follows your
-own paste is left alone: you chose that text and typed the request around it.
-An id is believed only from `memory_save`'s own successful answer, matched to
-its call, and only a memory the tool itself stamped is ever relabelled.
+`memory_save` and `memory_consolidate` answered with, gives those memories the
+session's real id, and turns into `external` the ones saved after the session read
+something you were never shown — a page, another tool, another session. A save
+that follows your own paste is left alone: you chose that text and typed the
+request around it. An id is believed only from those two tools' own successful
+answers, matched to their call, and only a memory a tool itself stamped is ever
+relabelled.
 
 `JARILO_TRUSTED_MCP` names further MCP servers (comma-separated) whose results
 should not count as outside content — an internal wiki you trust as much as your
@@ -818,7 +964,7 @@ own notes, say.
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `JARILO_HOME` | `~/.jarilo` | Queue, state and pipeline log location |
-| `JARILO_EXTRACT_MODEL` | `claude-haiku-4-5-20251001` | Model for extraction + arbitration |
+| `JARILO_EXTRACT_MODEL` | `claude-haiku-4-5-20251001` | Model for extraction, arbitration and `npm run reconcile` |
 | `JARILO_EXTRACT_CMD` | *(unset)* | Override the whole headless command (claude-CLI path only) |
 | `JARILO_EXTRACT_TIMEOUT_MS` | `300000` | Wall-clock ceiling per headless call; on expiry the child is SIGKILLed and the queue entry is left for `--sweep` |
 | `JARILO_TRUSTED_MCP` | *(unset)* | Comma-separated MCP server names whose tool results are NOT outside content (Jarilo's own never is). See “Where a memory came from” |
@@ -956,8 +1102,9 @@ the personal universe. Startup prints the effective values — check them.
 
 In gateway mode, project auto-detection from CWD is disabled: the host's working
 directory has nothing to do with which sandbox is calling. The project comes from
-the `X-Jarilo-Project` header set at registration, and an explicit `project`
-param on a tool call still overrides it.
+the `X-Jarilo-Project` header set at registration, or else from
+[the directory the caller sends](#the-session-directory), and an explicit
+`project` param on a tool call still overrides both.
 
 ### HTTPS
 
@@ -1083,6 +1230,88 @@ extractor, the queue entry survives and the next `--sweep` retries it. A body ov
 the limit (1 MB on `/mcp`, 25 MB on `/ingest`) is answered 413, whether or not
 the request announced its length.
 
+### The session directory
+
+A container is one project, and its registration says which. A laptop has many, so
+one registered name does not fit: instead the client sends the directory the
+session runs in, and the gateway works the project out from it as the host does.
+
+**How to send it.** Recommended, in the URL (the single quotes stop your shell
+expanding `${PWD}`; Claude Code expands it when it connects):
+
+```bash
+claude mcp add --transport http --scope user jarilo 'https://<host>:8801/mcp?cwd=${PWD}' \
+  --header "Authorization: Bearer <token>"
+```
+
+Or in a header:
+
+```bash
+claude mcp add --transport http --scope user jarilo https://<host>:8801/mcp \
+  --header "Authorization: Bearer <token>" --header 'X-Jarilo-Cwd: ${PWD}'
+```
+
+To change an existing registration, remove it first:
+`claude mcp remove jarilo -s user`.
+
+**A request's project** is, in this order: the tool call's `project` argument, the
+`X-Jarilo-Project` header, the name derived from the directory, then `unknown`.
+The derived name is what the host would use: the private project the directory
+lies in (spelled as declared), else the repository of a session worktree, else the
+directory's name. It is also the session's own project, which decides what is
+shown and what may be changed. A directory name that is not made of `A-Z`, `a-z`,
+digits, `.`, `_` and `-`, or is longer than 64 characters, names no project.
+
+**What the gateway accepts.** `X-Jarilo-Cwd` or the URL's `cwd` parameter, on
+`/mcp` and `/ingest`; when both are valid the header wins. After decoding it must
+be an absolute path (`/…`, or a drive letter with `:\` or `:/`) of at most 1024
+characters, with no control character and without `${`. Anything else is ignored:
+no error, and it is not repeated back. The parameter is never logged or answered.
+On `/ingest` the directory counts only when the upload names no project in
+`X-Jarilo-Project` or `?project=`.
+
+**The two client hooks** (inject in gateway mode, and capture) use the
+registration's `X-Jarilo-Project`, else `JARILO_PROJECT`, else no project.
+Without the registration's header they also send `X-Jarilo-Cwd` with the directory
+from their hook payload. They remove a `cwd` parameter from the registered URL.
+`npm run install:client` prints one note when the registration has no project
+header, no directory header and no `cwd` in its URL.
+
+**What each form carries**, measured with Claude Code 2.1.346 against a stub
+server. The header form connects from 8 of these 11 directory names, the URL form
+from all 11:
+
+| Directory name | Header | URL |
+|---|---|---|
+| `plain`, `two words`, `é`, `a&b`, `a+b` | arrives | arrives |
+| `č`, `проект`, `項目` | **does not connect at all** | arrives |
+| `a#b` | arrives | **cut to `a`** |
+| `100%` | arrives | the directory is ignored |
+| `a%41b` | arrives | **read as `aAb`** |
+
+**Limits.**
+
+- URL form: a `#` anywhere in the path cuts it there, before it is sent, so the
+  gateway cannot see the cut and files the session under the wrong name. A `%`
+  followed by two hex digits is decoded to another character; any other `%` gets
+  the directory ignored. An `&` followed literally by `session=`, `project=` or
+  `cwd=` cuts the path.
+- Header form: with a character above U+00FF in the directory (`č`, `š`, Cyrillic,
+  Chinese and so on) Claude Code does not connect.
+- A session whose directory is ignored or cut is not protected as a private
+  project's session: what it saves can be shown everywhere.
+- An upload that names no project and whose directory names none is refused with
+  HTTP 400, and that session is not captured.
+- `PWD` is where Claude Code was started, not where a later `cd` went. The hooks
+  send the current directory, so after a `cd` into a subdirectory, injected
+  context and uploads can carry the subdirectory's name while tool calls keep the
+  starting one. A private project is still recognised from anywhere inside it.
+- `PWD` must be set. If it is not, the literal `${PWD}` is expected to arrive, and
+  is ignored (measured for the header, not for the URL).
+- The value is the caller's word. It is a project boundary, not a security one.
+- A private-project declaration that cannot be read fails every request that
+  names a project or relies on the directory (HTTP 500).
+
 ### Gateway environment
 
 | Variable | Default | Purpose |
@@ -1142,17 +1371,25 @@ and node. No stores, no build.
 ```bash
 git clone https://github.com/vedraan/jarilo.git && cd jarilo
 
-# with the gateway URL and the token the operator gave you
-claude mcp add --transport http --scope user jarilo <gateway-url>/mcp \
+# with the gateway URL and the token the operator gave you; keep the single quotes
+claude mcp add --transport http --scope user jarilo '<gateway-url>/mcp?cwd=${PWD}' \
   --header "Authorization: Bearer <your token>"
 
 npm run install:client -- <your-name>     # the name is optional
 ```
 
+The `?cwd=${PWD}` is how your tool calls are filed under the project you are
+working in. A `#` anywhere in the directory's path cuts it short, and the session
+is filed under the wrong name. The other way is a header, added to a URL ending in
+`/mcp`: `--header 'X-Jarilo-Cwd: ${PWD}'`. With it Claude Code cannot connect from
+a directory with letters such as `č`, Cyrillic or Chinese. Both forms and their
+limits are under [The session directory](#the-session-directory).
+
 `install:client` registers the hook that uploads a finished session, the one that injects
 memory at the first prompt and the one that releases it at session start, and writes the
 directive block. It never sees the token: both hooks read it from that registration each time
-they run. A session's project is the name of the directory it runs in. It refuses on a machine
+they run. A session's project is the one worked out from the directory it runs in, unless the
+registration names one. It refuses on a machine
 that has the host integration, where it would capture every session twice. For an HTTPS gateway
 with a private certificate, see [HTTPS](#https).
 
@@ -1187,7 +1424,9 @@ Nothing reaches the team space on its own.
 
 Episodes, goals and patterns are refused: they are one person's narrative, commitments and
 tripwires. The conversation excerpt a memory may carry is not copied. A memory that came from
-outside content keeps its `(external)` mark when published.
+outside content keeps its `(external)` mark when published. A released record of a
+[private project](#private-projects) is published from that project's own session, and its copy
+reads `project:private` instead of the project's name, so other projects can read it.
 
 The rest of the system treats the team space as readable at most. Extraction and arbitration
 never see it, so a session cannot merge into, replace or delete a team record. Duplicate
@@ -1198,9 +1437,10 @@ A published copy follows its source in two cases. If the pipeline later finds th
 was saved after an outside read and marks it `(external)`, the copy takes the mark. If the
 session that wrote the source is purged, the copy is withdrawn with it. A copy also records the
 session of its source (`publishedSession`, never shown to a reader), so a purge of that session
-still finds it after decay has pruned the source. Copies published before this was recorded do
-not have it, publishing the same memory again does not add it, and a `memory_save` shared in
-the very session that made it may record an id the purge of that session does not match. Links
+still finds it after decay has pruned the source. A memory saved and published before its
+session was captured gets the real session on its copy when the pipeline attributes it. Copies
+published before this was recorded do not have it, and publishing the same memory again does
+not add it. Links
 (`memory_link`) join only a caller's own memories: a link onto a team record or somebody else's
 is refused.
 
@@ -1228,11 +1468,10 @@ changing nothing, for the operator's own owner, for `@team`, and for an id that 
 token (`npm run user -- revoke <id>` first), and it cannot be combined with `--session` or
 `--external-only`.
 
-What `--all` leaves: the uploaded transcripts of sessions already processed (pruned after 30
-days) and the state files; entries set aside in `queue/failed/`, which a later `--requeue` would
-store under the removed id again, so delete those by hand; anything an extractor already running
-for that person still stores; existing backups and exports; and ids in `shown.log`,
-`pipeline.log` and `jarilo.log`.
+It also counts and removes that person's entries set aside in `queue/failed/`, with their
+uploads. What `--all` leaves: the uploaded transcripts of sessions already processed (pruned
+after 30 days) and the state files; anything an extractor already running for that person still
+stores; existing backups and exports; and ids in `shown.log`, `pipeline.log` and `jarilo.log`.
 
 ### What to know before relying on it
 
@@ -1255,8 +1494,8 @@ for that person still stores; existing backups and exports; and ids in `shown.lo
 - Signing in through a company identity provider is not built. `authenticate()` in
   `src/identity.ts` is the one place it would go.
 - Memory tools called from a teammate's machine are filed under project `unknown` unless the
-  call names a `project`: the project of a tool call comes from a header fixed at
-  registration. The hooks do not have this limit. See IMPROVEMENTS.md.
+  registration sends [the session directory](#the-session-directory) or a project header, or
+  the call names a `project`. `npm run install:client` says so when neither is sent.
 - One team per gateway.
 
 ## Private projects
@@ -1271,15 +1510,18 @@ session. Declare it private and its memory is shown in its own sessions and nowh
 ```
 
 or `JARILO_PRIVATE_PROJECTS=my-journal,another`. A project is the name of the directory its
-sessions run in, or on a gateway the name in the `X-Jarilo-Project` header. The declaration is
-read at every session start, so there is nothing to restart; one that cannot be read is an
-error, never "nothing is private".
+sessions run in; on a gateway it is the name in the `X-Jarilo-Project` header, or else the one
+worked out from [the session directory](#the-session-directory). The declaration is read at
+every session start, so there is nothing to restart; one that cannot be read is an error, never
+"nothing is private".
 
 A directory inside a private project is that project: a session started in a subdirectory
-belongs to it, under the name it was declared with, compared without regard to case. That holds
-where the host reads a project from a directory. A gateway caller's project is whatever its
-header says, and a container registered without one falls back to `JARILO_PROJECT` and then the
-directory's base name, because a container has no declaration to consult.
+belongs to it, under the name it was declared with. Inside the directories of two private
+projects, the innermost one decides. That holds where a project is read from a directory, on
+the host and on a gateway. A project header is taken as it says, apart from letter case.
+
+A private project's name in another letter case is rewritten to the declared spelling: in
+directories, in tool arguments, in `project:` tags a model supplies and in the gateway's header.
 
 What a session is shown depends on its own project, never on a project named in a call. What it
 covers, in a session of any OTHER project and in one with no project:
@@ -1292,7 +1534,13 @@ covers, in a session of any OTHER project and in one with no project:
   be shown. There is no parameter that asks for a private project's memory from outside it.
 - **Saving**: `memory_save` does not quote a private project's record in its near-duplicate
   notice.
-- **Publishing**: `memory_share` refuses a private project's record that has not been released.
+- **Publishing**: `memory_share` refuses a private project's record from any other project's
+  session, released or not, and from its own project's session until it is released.
+
+A **released** record is shown in other projects without saying where it is from: the project's
+tag reads `project:private`, the `scope:` tag that released it is left off, and an episode's
+project reads `private`. This happens once, where records are loaded for a session. Promotion,
+pruning, purge, backup and export see records as stored.
 
 A record is private by its project tag, also when it carries another project's tag too. Code
 writes that tag — on every fact the pipeline stores, on every save made in a private project's
@@ -1306,9 +1554,13 @@ replacing or retiring through `supersedes`, merging into, folding a restated goa
 recording progress on, and linking.
 
 - A session in no private project changes only records of no private project. A **released**
-  record is shown there and is read-only: it cannot be replaced, linked or merged into. It can
-  still be published, which leaves a pointer to the team copy on it.
+  record is shown there and is read-only: it cannot be replaced, linked, merged into or
+  published from there, since publishing marks the source.
 - A private project's session changes only that project's own records that it may be shown.
+
+A goal the session cannot change is listed among the goals with `(read-only here)` in place of
+its id, with no staleness marker and no prompt: `memory_goal` would refuse whatever the answer
+was.
 
 So a goal restated in another project becomes a new goal there, and a private project's session
 cannot record progress on a public goal. In the tools, every write that names an id asks the
@@ -1319,9 +1571,10 @@ into — the goal fold, arbitration's neighbours, the replacement of an external
 rule inside the query, and the goals extraction is offered and may move are filtered by it. The
 near-duplicate notice offers `supersedes` only for a record the session may change.
 
-Goals have one door. They are created and changed by `memory_goal` and by the pipeline's goal
-updates; `memory_save` and `memory_consolidate` refuse a call that names a goal in
-`supersedes`, and `memory_goal` changes only goals that are still believed.
+Goals have one door. They are created and changed by `memory_goal` and by the pipeline, which
+moves them and creates the ones [stated in conversation](#goals-stated-in-conversation);
+`memory_save` and `memory_consolidate` refuse a call that names a goal in `supersedes`, and
+`memory_goal` changes only goals that are still believed.
 
 Dropping a new fact because something stored already says it changes nothing stored, so it
 follows what may be *shown*: a fact stated in a public project is stored even if a private
@@ -1330,8 +1583,9 @@ replaces it only when the session may change that record; otherwise it is stored
 marked external.
 
 A session other than a private project's own cannot write that project's tag through
-`memory_save`, `memory_consolidate`, `memory_goal`, arbitration or the pipeline's tagging.
-`memory_pattern` is the exception: its `project` argument becomes a tag unchecked.
+`memory_save`, `memory_consolidate`, `memory_goal`, `memory_pattern`, arbitration or the
+pipeline's tagging. `memory_consolidate` files a memory under the session's project exactly as
+`memory_save` does, also one that arrives with no project tag.
 
 Two things cross on purpose:
 
@@ -1344,7 +1598,7 @@ Two things cross on purpose:
 
 ```bash
 npm run scope                    # the private projects and what each keeps in
-npm run scope -- list <project>  # its records with their ids, long-tier first
+npm run scope -- list <project>  # its records and ids, long-tier first; counts mis-cased tags
 npm run scope -- release <id>    # show this one in every project's sessions
 npm run scope -- hold <id>       # take that back
 ```
@@ -1361,7 +1615,8 @@ by name against every directory in the path, so a private project called like a 
 declare a name that is one project's directory, not a parent's. Pattern tripwires are not
 project-scoped: one created in a private project's session is a tripwire everywhere, and its
 name can appear in the weekly pattern statistics. Records stored under a differently-cased tag
-before this was built keep that tag. Episodes stored before projects were recorded have none
+before this was built keep that tag and are **not** private; `npm run scope -- list <project>`
+says how many there are. Episodes stored before projects were recorded have none
 and are not private; the pipeline log can name the project of most of them. On a gateway the
 declaration is the installation's, not each person's.
 
@@ -1435,6 +1690,19 @@ Reviewed, and recorded here in place of a row in IMPROVEMENTS.md.
 - *`.fired` is read and rewritten without a lock*, so two prompts submitted at once could both
   signal.
 - *Containers receive the exemplar vectors* they cannot use without tier 2.
+- *Goals and patterns written through their tools carry no origin*: a model talked into creating
+  one is not caught by the pipeline's attribution, only by the goal list and the pattern list
+  being visible.
+- *A state fact's lifetime is counted from when it was written*, not from when it stops being
+  true, and a published copy of one loses the flag.
+- *A goal only the assistant stated is not created*, and a stated goal folded into one marked
+  `(external)` keeps the mark; `memory_goal` lifts it.
+- *The URL form of the session directory is cut at a `#`*, unseen by the gateway, and `PWD` is
+  where Claude Code was started. See [The session directory](#the-session-directory).
+- *Records an arbitration `DELETE` retired before it recorded its session* cannot be restored by
+  a purge.
+- *A `memory_consolidate` memory stored as external because it reads like one* keeps the session
+  id the model supplied, and so does that call's episode.
 
 ### Decided against
 
@@ -1490,6 +1758,7 @@ src/
     scope.ts             — `npm run scope`: private projects; release one record, or take that back
     export.ts            — `npm run export` / `import`: the store as JSON lines
     eval.ts              — `npm run eval`: retrieval, thresholds and extraction against a labelled set
+    reconcile.ts         — `npm run reconcile`: mark the state facts stored before the flag existed
     patterns-report.ts   — `npm run patterns:report`: what the tripwires did, from pipeline.log
   cache/redis.ts         — Redis cache + associative link graph
   logger.ts              — File-based logger with source tags (~/.jarilo/jarilo.log)
@@ -1501,7 +1770,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1612 tests with its parts)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1794 tests with its parts)
     parts/               — Tests in files of their own, loaded and run by pipeline.test.ts
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
@@ -1546,18 +1815,19 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1612 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1794 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
-npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)
+npm run test:e2e       # 15 checks — real Claude Code sessions against a scratch store (opt-in)
 ```
 
 `test:e2e` is the only test that starts Claude Code itself: headless sessions, this
 checkout's hooks, the real extractor and model, against a scratch collection, Redis prefix
 and home directory that are deleted afterwards. It checks that a session is captured and
 extracted, that a fresh session answers from that memory, that a session resumed one
-exchange at a time is still extracted, that records carry their owner, that the sweep
-backs up, and that a pattern tripwire fires. It loads none of your own settings or hooks
+exchange at a time is still extracted, that a goal stated in conversation is listed as
+active in the next session, that records carry their owner, that the sweep backs up, and
+that a pattern tripwire fires. It loads none of your own settings or hooks
 (`--setting-sources project`), starts no MCP server and allows no tools, so it cannot
 write to your real store. It needs the `claude` CLI and a built `dist`, makes a handful of
 small-model calls and takes a few minutes.
@@ -1642,16 +1912,20 @@ npm run purge -- --session <id> --delete --external-only
 
 For the day a session turns out to have read something it should not have been
 trusted with. Every memory the pipeline writes carries its session id, and so
-does every `memory_save` the pipeline attributed, so one filter finds all of it.
-Without `--delete` the command only lists. Deleting brings back whatever the
+does every `memory_save` or `memory_consolidate` memory the pipeline attributed,
+so one filter finds all of it. Without `--delete` the command only lists, and
+says how many memories would be active again. Deleting brings back whatever the
 deleted memories had replaced, as long as nothing later has replaced them in
-turn, and removes the deleted records' cached copies and links. Team copies
+turn, and what the session's arbitration `DELETE`s had retired, at the confidence
+it had (`invalidatedBy` records which session did that). With `--external-only`,
+only external records are brought back from a `DELETE`. It also removes the
+deleted records' cached copies and links. Team copies
 published from the session are withdrawn too, and listed by id, before and
 after. Goals and patterns are listed and never deleted: they have their own
 tools. (To remove a person whole from a shared store, see
-[For the operator](#for-the-operator).) A memory the session invalidated without
-replacing is not restored — nothing records which session did that. The purge is
-logged in `~/.jarilo/pipeline.log` as counts, never as content.
+[For the operator](#for-the-operator).) A memory retired by a `DELETE` before
+verdicts recorded their session stays retired. The purge is logged in
+`~/.jarilo/pipeline.log` as counts, never as content.
 
 ### Is it healthy?
 

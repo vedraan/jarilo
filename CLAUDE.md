@@ -64,6 +64,7 @@ src/
     scope.ts             — npm run scope: private projects; list, release one record, hold it again
     export.ts            — npm run export / import: the store as JSON lines
     eval.ts              — npm run eval: retrieval, thresholds, extraction against a labelled set (read-only)
+    reconcile.ts         — npm run reconcile: find stored facts that were state, and with --apply mark them
     patterns-report.ts   — npm run patterns:report: tripwire numbers from pipeline.log
   cache/redis.ts         — Redis cache + associative link graph (REDIS_PREFIX namespaced)
   logger.ts              — File-based logger with source tags (~/.jarilo/jarilo.log)
@@ -75,9 +76,9 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1612 tests with its parts)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1794 tests with its parts)
     parts/               — Tests in files of their own, loaded and run by pipeline.test.ts
-    e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
+    e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (15 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
     fixtures/pattern-corpus.json — INVENTED tier-1 detection corpus (~30 positives, ~30 near-miss negatives)
@@ -98,7 +99,7 @@ src/
 | `memory_load` | Load relevant memories for a task. The inject hook's code path — call it directly only mid-session, or as a manual fallback |
 | `memory_save` | Store a memory with tier, tags, importance, sentiment, temporal ref, snippet. Pass `supersedes: [id]` to correct/replace an existing memory. A `goal:*` tag is left off, here and by `memory_consolidate`: a goal is set with `memory_goal` |
 | `memory_search` | Semantic search with optional multi-hop link-following |
-| `memory_consolidate` | End-of-session: store memories, create episode (mood/surprises), promote, prune |
+| `memory_consolidate` | End-of-session: store memories, create episode (mood/surprises), promote, prune. Answers with one `Stored: <uuid>` line per memory |
 | `memory_episodes` | Search session episodes (narrative summaries) |
 | `memory_link` | Create explicit typed link between two of the caller's own memories that the session may change |
 | `memory_timeline` | Time-range queries ("what happened last week?"), team records included |
@@ -138,8 +139,9 @@ src/
 - Reflection uses two-tier contradiction detection: structural signal (sentiment divergence or contradicts link) at cosine 0.65+, pure similarity at 0.75+
 - Types in `src/types/memory.ts` are the contract — read them first
 - Goals use tagging convention (`goal:active`, `goal:completed`, `goal:abandoned`) — regular memories, no separate kind.
-  One door (v0.4.1): the pipeline moves goals through `goalUpdates` (allowlisted, in place) alongside the
-  interactive `memory_goal`, never as a side effect of fact storage. `stripReservedTags` in
+  One door (v0.4.1): the pipeline moves goals through `goalUpdates` (allowlisted, in place) and creates
+  stated ones through `createOrUpdateGoal` (`newGoals`, below) alongside the interactive
+  `memory_goal`, never as a side effect of fact storage. `stripReservedTags` in
   `processSession` removes `goal:*` and `pattern:*` from what arbitration decided to store, ADD and
   UPDATE alike, with one count-only warn. Both families share `RESERVED_FACT_TAG_PREFIXES` in
   extract.ts, which is where the next family goes; `storeMemory` keeps its own `pattern:*` guard as
@@ -153,7 +155,8 @@ src/
   no supersede chain. Goal staleness is measured from `progressAt`, never `lastAccessed`
 - `touchMemory(id, { countAccess })` splits reinforcement from display. Injection passes `false`:
   being shown resets the decay clock but must not increment `accessCount`, which drives promotion
-  at >= 5. Counting display as access is how 72 of 116 facts reached long-tier
+  at >= 5. Counting display as access is how 72 of 116 facts reached long-tier. A state fact is left
+  out of the touch altogether
 - `invalidatedAt` is stamped wherever confidence drops to 0, so the believed-set at a past date can
   be reconstructed. `confidence > 0` remains the only active-set filter
 - Injection hygiene: episode headers carry a relative age past 14 days, emotional priming only
@@ -397,10 +400,11 @@ src/
   reachable by setting `QDRANT_COLLECTION` / `REDIS_PREFIX` explicitly. Per-sandbox collections
   were considered and rejected; do not build them
 - Project attribution over the gateway comes from the `X-Jarilo-Project` header, registered once
-  per container alongside the bearer token. `resolveProject(explicit, defaultProject)` in
-  server-core.ts is the single implementation of the precedence: explicit `project` param >
-  header > CWD (stdio) / 'unknown' (gateway). stdio behavior is unchanged — `defaultProject`
-  is never set on that path
+  per container alongside the bearer token, or else from the session's directory (below).
+  `resolveProject(explicit, defaultProject)` in server-core.ts is the single implementation of the
+  precedence: explicit `project` param > `defaultProject` > CWD (stdio) / 'unknown' (gateway);
+  http-server.ts builds `defaultProject` from the header, then the directory. stdio behavior is
+  unchanged — `defaultProject` is never set on that path
 - Sandbox sessions feed the SAME capture pipeline: `src/hooks/sandbox-capture.mjs` (installed per
   container by `install-sandbox-capture.sh`) POSTs the transcript to `POST /ingest`, which lands
   it in `$JARILO_HOME/ingest/<session>.jsonl`, writes the ordinary queue entry and spawns the
@@ -576,8 +580,9 @@ src/
   what led to a call, so the PIPELINE attributes them from the transcript: the slicer records
   `toolWrites` — the id from a `memory_save` result that begins exactly `Memory saved: <uuid>`
   (a near-duplicate notice names the memory that was NOT written; an `is_error` result is ignored),
-  matched by `tool_use_id` to a `mcp__jarilo__memory_save` call seen in the same transcript, so an
-  id printed by any other tool's output is text and is not believed — and whether that call was
+  and each `Stored: <uuid>` line of a `memory_consolidate` answer, matched by `tool_use_id` to a
+  call of that same tool seen in the same transcript, so an id printed by any other tool's output
+  is text and is not believed — and whether that call was
   made after a READ. `attributeToolWrites` then sets the real `sessionId` on those memories and
   `origin: 'external'` on the ones saved after a read; it touches only memories whose origin is
   `tool`, so a transcript cannot relabel anything else, and it is safe to repeat. Demotion changes
@@ -589,8 +594,9 @@ src/
   lines carry `saved=<n> demoted=<n>`
 - `npm run purge` (`src/ops/purge.ts`) lists and deletes by `sessionId`, through `db` so ownership
   holds. No `--delete`, no change. It restores what a deleted memory had superseded only when the
-  deleted memory was itself still active (a later replacement stands), skips goals and patterns,
-  and logs counts only. Setting a payload key to null REMOVES it in Qdrant (probed): a "cleared"
+  deleted memory was itself still active (a later replacement stands), restores what that session's
+  DELETE verdicts retired (`invalidatedBy`), skips goals and patterns, and logs counts only.
+  Setting a payload key to null REMOVES it in Qdrant (probed): a "cleared"
   `invalidatedAt` reads back absent, not null
 - The mark is `(external) ` — `originMark()` in types/memory.ts, one spelling for `formatMemory`,
   the compact bucket lines and the four listings in server-core.ts (search ×3, timeline).
@@ -647,17 +653,17 @@ src/
 - Purge and the team space (T74). A purge lists the ids of the copies it will withdraw and has
   withdrawn. `shareMemory` records `publishedSession` on the copy, read from the raw payload only
   and never part of `Memory`: a copy whose source decay had pruned was otherwise not found
-  (`copiesOfPurged`; older copies lack it, and a tool write shared before attribution records the
-  id the model supplied). `--owner <id> --all` (`purgeOwner`) filters by owner NAME as well as
-  scope, because a single-user scope also lets through unowned records, which are the operator's.
-  It refuses the configured owner, `@team` and an id with a token, and `--session` or
+  (`copiesOfPurged`; older copies lack it, and a tool write shared before its session was captured
+  gets the real id at attribution, `setPublishedSession`). `--owner <id> --all` (`purgeOwner`)
+  filters by owner NAME as well as scope, because a single-user scope also lets through unowned
+  records, which are the operator's. It refuses the configured owner, `@team` and an id with a token, and `--session` or
   `--external-only` beside it. `shown.log` becomes `shown.log.1` past 5 MB; `shownTo` reads both
 - Operator and gateway loose ends (T85), each found in review: the timeline did not read the team
   space; `queue/`, `ingest/` and `state/` made before the 0700 mode kept the old one (now
   tightened); removing an owner left their queued sessions, which the next sweep stored under the
   removed id (`queuedFor`, queue first); a session purge left Redis cache entries and links.
-  `queuedFor` reads `queue/*.json` only: entries in `queue/failed/` survive `--all`, and
-  `--requeue` would bring them back under the removed id
+  `queuedFor` reads `queue/` and `queue/failed/`: an entry set aside would otherwise survive
+  `--all`, and `--requeue` would bring it back under the removed id
 - `retrieval.ts` builds linked memories by hand, not through `pointToMemory`: a field added to
   `Memory` that matters when a memory is SHOWN has to be added there too. `origin` was missing, so
   a memory reached through a link arrived without its `(external)` mark until step 3
@@ -688,13 +694,12 @@ src/
   written). A dead claim is taken over under `.claim.takeover`, never unlink-then-create, the same
   race the inject marker had. The sixteen-process race test cannot detect that mistake (planted,
   it passed 6 of 6: the processes do not start close enough), so a deterministic assertion holds a
-  fresh `.takeover`. Five failed runs (`attempts`, 30 minutes apart) move the entry to
-  `queue/failed/`; `--requeue` links it back, never over a newer one. An entry rewritten while it
-  runs is kept and run again, three runs at most, and takes no `attempts` from the run it
-  replaced. A `deferred` upload is due at once. Not covered: an outage spends attempts, a run that
-  kills its process adds none, and ingested transcripts are pruned at 30 days even if a set-aside
-  entry names them (requeued, it is then `trivial`). Before this the sweep took no claim and a
-  failing entry was retried for ever
+  fresh `.takeover`. Five runs (`attempts`, counted as each STARTS, 30 minutes apart) move the
+  entry to `queue/failed/`; `--requeue` links it back, never over a newer one. An entry rewritten
+  while it runs is kept and run again, three runs at most, and takes no `attempts` from the run it
+  replaced. A `deferred` upload is due at once. Not covered: an outage of the extraction model
+  spends attempts (a store that is down does not, below). Before this the sweep took no claim and
+  a failing entry was retried for ever
 - A read that means "all of them" goes through `db.scrollAll`, where `limit` is the PAGE SIZE, not
   a cap. Three reads took one page and treated it as everything — `getRecentEpisodes` (50),
   `getAllMemories` (200), `getMemoriesByTag` (50) — and each was right until the store outgrew its
@@ -778,17 +783,16 @@ src/
 - What is SHOWN asks, and so does what changes; what only maintains the store never does.
   `SearchFilters.visibleTo` puts the rule INSIDE the query (`searchByEmbedding`, `searchEpisodes`)
   so hidden records do not use up the top-K; `getPinnedMemories` and `getRecentEpisodes` filter
-  BEFORE they take their top few;
-  `gatherContext` filters the four buckets once more for what arrives through links, which are
-  fetched by id. The read tools pass the session's own project (`sessionProjectOf`), never one
-  named in the call. Promotion, pruning, purge, backup and export leave `visibleTo` undefined and
+  BEFORE they take their top few; what arrives through links is fetched by id, and `retrieval.ts`
+  filters it where it loads it. The read tools pass the session's own project
+  (`sessionProjectOf`), never one named in the call. Promotion, pruning, purge, backup and export leave `visibleTo` undefined and
   see everything; arbitration compares a session's facts with what that session may CHANGE, the
   pipeline's duplicate check with what it may be shown
 - Episodes are returned by the ordinary memory search too. The first version of the filter keyed
   on tags only, and a private project's session narrative arrived in another project as a
   "relevant memory" — the dry run caught it. So the query excludes by the `project` field as well,
-  and `Memory.project` exists so the last-line filter can recognise an episode that reached a
-  memory path. `retrieval.ts` builds linked memories by hand: the field is set there too
+  and `Memory.project` exists so that an episode that reached a memory path can be recognised.
+  `retrieval.ts` builds linked memories by hand: the field is set there too
 - The project is written by CODE, because a missing tag is a leak. `stampProject` in extract.ts
   adds the session's project to every fact the pipeline stores (a fact filed under another
   project stays there, unless the session's own project is private — then it carries both);
@@ -796,8 +800,8 @@ src/
   an arbitration UPDATE onto a private record keeps that record's private tag whichever session
   wrote it; `storeEpisode` records `project`. Existing episodes were given theirs from the
   pipeline log, where it could be read. No session but a private project's own writes that
-  project's tag (`keepInPrivateProject`, `stampProject`, the consolidation merge), with one
-  exception: `memory_pattern`'s `project` argument becomes a tag unchecked
+  project's tag (`keepInPrivateProject`, `stampProject`, the consolidation merge, and
+  `namedProject` for `memory_pattern`'s `project` argument)
 - Two things cross on purpose. A private project's stalled goal is replaced, at gather time, by
   `concealGoal()`: the same dates and no id, the text "A goal in a private project", the label
   `private` — so every renderer downstream has nothing to leak. And one record can be RELEASED: the tag
@@ -806,8 +810,9 @@ src/
   reserved, so no save, extraction or inherited tag can release anything; an update to a released
   record is private again. `shareMemory` refuses an unreleased private record. The doctor's
   `private projects` check prints a count, never the names
-- What may be shown follows the SESSION's project — its directory, or the `X-Jarilo-Project`
-  header (`sessionProjectOf`, and `sessionProject` in `gatherContext` / `BundleOptions`) — never
+- What may be shown follows the SESSION's project — its directory, or on a gateway the
+  `X-Jarilo-Project` header, else the directory the caller sends (`sessionProjectOf`, and
+  `sessionProject` in `gatherContext` / `BundleOptions`) — never
   a name in a call. `memory_load`'s `project` still chooses what the context is built around.
   Before, any session could ask for a private project's whole context by name
 - Hiding the text is not enough, because an id is a handle on the record. The line that stands for
@@ -816,9 +821,11 @@ src/
 - CHANGING is narrower than showing, by one rule (`sameDomain()` in `src/scope.ts`): update,
   replace or retire through `supersedes`, merge, goal fold, progress, link. A session in no
   private project changes only records of no private project, so a released record is read-only
-  there (publishing it still sets `sharedAs` on it); a private project's session changes only its
-  own project's records that it may be shown. So a goal restated in another project becomes a new
-  goal there, and `example-private`'s session cannot record progress on a goal of `example-open`.
+  there, and `memory_share` refuses it too, since publishing writes `sharedAs` on the source; a
+  private project's session changes only its own project's records that it may be shown. A goal the
+  session cannot change is listed `(read-only here)`: no id, no staleness marker, no prompt,
+  because an id and a nag invite a call `memory_goal` would refuse. So a goal restated in another
+  project becomes a new goal there, and `example-private`'s session cannot record progress on a goal of `example-open`.
   Every id-addressed write in the tools asks `writableHere` in server-core.ts, which THROWS when
   the store cannot be asked; what it leaves out is one count, and `memory_link` / `memory_goal`
   answer `No memory with that id in this project.` — a reason would confirm the id exists.
@@ -837,8 +844,12 @@ src/
   inject hook's local mode) and in `processSession`, which re-derives the project from the queue
   entry's `cwd`. A session one level down, or in a checkout differing only in case, was another,
   public project, and what it wrote was shown everywhere. The match is by name against every
-  directory in the path. A gateway caller's project stays what its header says: a container has
-  no declaration to consult
+  directory in the path, and inside two private projects the innermost decides. On a gateway a
+  project header is taken as it says (letter case aside); a directory the caller sends goes through
+  `projectNameFromPath` like a local one. A private name in another letter case is rewritten to the
+  declared spelling in tool arguments, model-supplied `project:` tags and the header
+  (`declaredProjectName`); records stored under another spelling stay public, and
+  `npm run scope -- list` counts them
 - A goal updated in place loses its release (`updateGoal` drops `scope:*`): text rewritten after
   the operator released the record is not what they released
 - A memory QUOTED anywhere is one line, with its mark. `quoteOf(m, max)` in types/memory.ts is
@@ -894,13 +905,64 @@ src/
   It showed that the cross-project fill is unscoped and re-returns the project's own records
   (dropped as duplicates), so it can add fewer than the free places: 0 lost in 12 cases, 3 in an
   earlier one. Injection was left as it is
+- A released record is ANONYMOUS outside its project (`asSeenBy()` in `src/scope.ts`): the
+  project's tag reads `project:private`, `scope:*` tags are gone, an episode's `project` reads
+  `private`. Releasing a record was a decision about its text, not about naming the project. It is
+  done in one place, where records are LOADED for a session, so no renderer has to remember it,
+  and what comes out is never written back. It is not applied to `findNearDuplicate`:
+  consolidation copies the matched record's tags into a new memory. The team copy of a released
+  record is stored the same way, or the project's tag without the release would hide it
+- State facts (`Memory.state`). A fact such as "awaiting review" is true for days and was
+  retrieved for months (21 of 354 active facts). The session's own extraction call proposes it
+  (`"state": true`, the boolean only; `STATE_DEFINITION` in prompts.ts) and code decides:
+  `storeMemory` never marks an external memory, a goal or a pattern, and puts a state fact in the
+  short tier; neither promotion path takes it, and a gather does not touch it. An unused one of
+  importance 0.5 is pruned about 11.5 days after it was written (ln(0.5 / 0.05) / 0.2). Arbitration
+  labels `[state]` (ahead of `id:`, so it cannot be copied into a `targetId`) and says the rule only
+  when a label is there, so other prompts are byte-identical. A state candidate may UPDATE or DELETE
+  only a state record; a lasting one may do either to a state record, and what an UPDATE stores is
+  of the candidate's kind. Shown as `(as of YYYY-MM-DD) ` (`stateMark`) after the origin marks.
+  `retrieval.ts` sets the field on linked records. `memory_share` drops the flag
+- `npm run reconcile` (`src/ops/reconcile.ts`) finds facts stored before the flag existed: the
+  configured owner's active plain facts older than 7 days, 30 to a model call, with the same
+  definition of state. Without `--apply` it changes nothing; with it, `state` and the short tier
+  are set by id and nothing else, and nothing is deleted there. A private project's records go to
+  the model only when `--project` names it. An unknown argument is refused, since a misspelled
+  `--older-than` would widen what `--apply` touches
+- Goals stated in conversation. "My goal this month is…" became a `goal`-tagged fact that Active
+  Goals never showed. The session's own extraction call now proposes `newGoals` (description and
+  quote; the outside pass is never read), and `statedGoals` in extract.ts decides: the quote, at
+  least 12 characters, spacing and case aside, must occur in one message the USER typed in this
+  slice — not pasted, not external, not text riding on a tool result (`untyped` in
+  transcript.ts). Description at most 500 characters and naming no signalled pattern; two per run.
+  Each goes through `createOrUpdateGoal`, so a restatement folds into the goal of the session's
+  domain, before `goalUpdates` is applied, so a close wins. `claimGoal` is not called: a goal
+  marked external that one folds into keeps its mark
+- The session directory (gateway). A laptop has many projects and one registration, so its tool
+  calls were filed under `unknown`. The caller sends `?cwd=${PWD}` in the registered URL or
+  `X-Jarilo-Cwd` (header wins; `sanitizeCwd`: absolute, ≤ 1024, no control character, no `${`;
+  anything else is ignored, and it is never logged or echoed), and `projectFromCwd` names the
+  project as the host would. Measured on Claude Code 2.1.346: it does not connect at all with a
+  header value above U+00FF, and it leaves `&`, `+`, `#`, `%` unencoded in a URL — so
+  `cwdFromTarget` reads the raw target, not `URLSearchParams`, and a `#` cuts the path unseen.
+  The client hooks send the header only when the registration names no project, strip `cwd` from
+  the registered URL, and no longer make up a name from the base name
+- What the pipeline says and can undo. The run line carries `arb_outside` / `arb_stored`
+  (ok|failed|none) and `converted=`, because a failed call and a conversion to external left no
+  trace. `invalidate()` records `invalidatedBy` and `invalidatedConfidence`, so a purge undoes a
+  DELETE. `storeAvailable()` asks Qdrant, Redis and Ollama before any run, so stopped containers
+  no longer spend every entry's attempts; attempts are counted when a run STARTS, so a run that
+  kills its process counts. An uploaded transcript a queue or `failed/` entry names is not pruned.
+  `memory_consolidate` answers `Stored:` lines and files under the session's project as
+  `memory_save` does. The "already stored?" call leaves out memories this run retires, and the
+  calibration log holds each pair once per consolidation
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1612 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1794 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
-npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
+npm run test:e2e       # 15 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
 ```
 
 `test:e2e` is hermetic: `--setting-sources project` (the user's hooks are not loaded), its own
@@ -930,11 +992,13 @@ tried and it failed: six months produced 121 memories, with zero fact saves in J
 ```
 SessionEnd / PreCompact hook
   → writes ~/.jarilo/queue/<session_id>.json, spawns dist/pipeline/extract.js detached, exits 0
+  → check that Qdrant, Redis and Ollama answer (if not: nothing runs, no attempt is counted)
   → slice transcript (drop tool output, thinking, plumbing; keep prose + tool names; mark outside content)
   → extract candidate facts            (headless Claude, JARILO_EXTRACT_MODEL)
   → extract from outside content       (a second call, only when the slice has any; stored as external)
   → arbitrate against stored neighbours (one batched call per kind of candidate — the session's
     own, then the outside ones): ADD / UPDATE / DELETE / NOOP
+  → create the goals the user stated (quote required), apply goalUpdates
   → consolidateSession: store facts + episode, auto-link, promote, prune
   → append a summary line to ~/.jarilo/pipeline.log
 ```
@@ -942,7 +1006,8 @@ SessionEnd / PreCompact hook
 Guarantees that matter:
 - A queue entry is deleted only after a successful run. Anything else leaves it for `--sweep`,
   which every invocation runs first — so a crashed or killed run self-heals. One extractor holds
-  an entry at a time, and five failed runs set it aside in `queue/failed/`.
+  an entry at a time, and five runs that did not finish set it aside in `queue/failed/`.
+- With the store or the embedding endpoint down nothing is processed and no attempt is spent.
 - A `targetId` that was not in the candidate's own neighbour list is refused and downgraded to ADD.
   A hallucinated id must never reach a write.
 - A candidate with no verdict defaults to ADD. A redundant memory is recoverable; a dropped one is not.
@@ -963,7 +1028,7 @@ Manual run: `node dist/pipeline/extract.js --session <id>`, `--sweep` or `--requ
 | `EMBED_MODEL` | `nomic-embed-text` | Embedding model |
 | `JARILO_LOG` / `JARILO_LOG_LEVEL` / `JARILO_LOG_SOURCE` | `~/.jarilo/jarilo.log` / `info` / `mcp` | Logging |
 | `JARILO_HOME` | `~/.jarilo` | Queue, state and pipeline log location |
-| `JARILO_EXTRACT_MODEL` | `claude-haiku-4-5-20251001` | Model for extraction + arbitration |
+| `JARILO_EXTRACT_MODEL` | `claude-haiku-4-5-20251001` | Model for extraction, arbitration and `npm run reconcile` |
 | `JARILO_EXTRACT_CMD` | *(unset)* | Override the whole headless command (documented, claude-CLI path only) |
 | `JARILO_EXTRACT_TIMEOUT_MS` | `300000` | Wall-clock ceiling per headless call; on expiry the child is SIGKILLed and the queue entry is left for `--sweep` |
 | `JARILO_TRUSTED_MCP` | *(unset)* | Comma-separated MCP server names whose tool results are not outside content (`jarilo` never is) |
