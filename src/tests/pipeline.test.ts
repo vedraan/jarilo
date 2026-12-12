@@ -6115,11 +6115,14 @@ async function testOriginPipeline() {
 
   assert(counts.add === 4 && counts.update === 1 && counts.delete === 0 && counts.noop === 0,
     `three verdicts refused and stored as ADDs, and none taken from the wrong call (add ${counts.add}, update ${counts.update}, delete ${counts.delete}, noop ${counts.noop})`);
-  assert(arbitrationPrompts.length === 2
+  assert(arbitrationPrompts.length === 3
     && !arbitrationPrompts[0].includes('800 rows') && !arbitrationPrompts[0].includes('no longer batches')
     && !arbitrationPrompts[0].includes(outsideTarget.content) && arbitrationPrompts[0].includes('owned by the data team')
     && arbitrationPrompts[1].includes('800 rows') && !arbitrationPrompts[1].includes('owned by the data team'),
     "the session's own facts are arbitrated in a call that holds no outside text — no outside fact, no external memory — and the outside facts in a second one");
+  assert(arbitrationPrompts[2]?.includes(outsideTarget.content) === true && arbitrationPrompts[2].includes('30 requests per minute')
+    && !arbitrationPrompts[2].includes('800 rows') && !arbitrationPrompts[2].includes('owned by the data team'),
+    'the fact that reads like an external memory is then asked about in a third call, which holds that fact and that memory and nothing else');
   const rewrite = memories.find((m) => m.content === 'The quasar exporter batch size is 800 rows.');
   assert(!!rewrite && !rewrite.supersedes && rewrite.origin === 'external',
     'an external fact may not UPDATE a trusted memory: it is stored beside it, marked external');
@@ -6235,6 +6238,67 @@ async function testPipelineThirdReview() {
     // Everything this owner has, whatever its tags: goals, facts, what the runs above stored.
     const left = await qdrant.scroll(TEST_COLLECTION, {
       filter: { must: [{ key: 'owner', match: { value: 'thr-ann' } }] }, limit: 200, with_payload: false, with_vector: false,
+    });
+    if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
+  }
+}
+
+// ── Arbitration: is this already stored? ────────────────────────────
+
+async function testAlreadyStoredQuestion() {
+  console.log('\n[origin] Arbitration: a fact that reads like an external memory is first asked whether it is already stored');
+
+  const { runAsOwner } = await import('../owner.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const fact = (content: string) => ({ content, tier: 'mid' as const, tags: ['project:askedtest'], importance: 0.6 });
+  const page = 'The dipper gateway allows 40 connections per client.';
+  const echo = 'The dipper gateway allows 40 connections per client!';
+
+  try {
+    await as('ask-ann', () => storeMemory({
+      content: page, tier: 'long', tags: ['project:askedtest'], sessionId: 's-askedtest', importance: 0.8, origin: 'external',
+    }));
+
+    // ── the echo: what is stored already says this ──
+    const prompts: string[] = [];
+    const echoed = await as('ask-ann', () => arbitrate([fact(echo), fact('The dipper gateway is restarted on Sundays.')], async (prompt: string) => {
+      prompts.push(prompt);
+      // The call that decides for the session's own facts: both are new to it.
+      if (prompts.length === 1) return [{ index: 0, action: 'ADD' as const }, { index: 1, action: 'ADD' as const }];
+      // The question: one candidate, one external memory.
+      return [{ index: 0, action: 'NOOP' as const }];
+    }));
+    assert(prompts.length === 2 && !prompts[0].includes(page) && prompts[1].includes(page) && prompts[1].includes(echo)
+      && !prompts[1].includes('restarted on Sundays'),
+      'the question is a call of its own: only the fact that reads like an external memory, and that memory — which the first call never saw');
+    assert(echoed.counts.add === 1 && echoed.counts.noop === 1 && echoed.memories.length === 1
+      && echoed.memories[0].content.includes('restarted on Sundays'),
+      `"already stored" keeps the stored memory and drops the echo; the other fact is untouched (add ${echoed.counts.add}, noop ${echoed.counts.noop})`);
+
+    // ── anything else: stored as before, for consolidation to decide ──
+    const corrected = await as('ask-ann', () => arbitrate([fact('The dipper gateway allows 60 connections per client.')], async (prompt: string) =>
+      (prompt.includes(page)
+        ? [{ index: 0, action: 'UPDATE' as const, targetId: 'not-a-neighbour', content: 'TEXT WRITTEN BY THE QUESTION' }]
+        : [{ index: 0, action: 'ADD' as const }])));
+    assert(corrected.counts.add === 1 && corrected.memories[0]?.content === 'The dipper gateway allows 60 connections per client.'
+      && corrected.memories[0].origin === 'session' && !corrected.memories[0].supersedes,
+      'any other answer changes nothing: the fact goes on as it was, in its own words, and the question wrote none of it');
+    const failed = await as('ask-ann', () => arbitrate([fact('The dipper gateway allows 80 connections per client.')], async (prompt: string) => {
+      if (prompt.includes(page)) throw new Error('model returned no JSON');
+      return [{ index: 0, action: 'ADD' as const }];
+    }));
+    assert(failed.counts.add === 1 && failed.memories.length === 1, 'and neither does a question that fails');
+
+    // ── no question where there is nothing to ask ──
+    let calls = 0;
+    await as('ask-ann', () => arbitrate([fact('The dipper gateway logs to the east rack.')], async () => {
+      calls++;
+      return [{ index: 0, action: 'ADD' as const }];
+    }));
+    assert(calls === 1, `a fact that reads like no external memory costs no extra call (calls ${calls})`);
+  } finally {
+    const left = await qdrant.scroll(TEST_COLLECTION, {
+      filter: { must: [{ key: 'owner', match: { value: 'ask-ann' } }] }, limit: 200, with_payload: false, with_vector: false,
     });
     if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
   }
@@ -8251,6 +8315,7 @@ async function main() {
     await testGatewayRobustness();
     await testOriginPipeline();
     await testPipelineThirdReview();
+    await testAlreadyStoredQuestion();
     await testOriginRendering();
     await testToolWrites();
     await testTeamSpaceReads();

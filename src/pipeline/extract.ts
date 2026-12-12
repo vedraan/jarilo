@@ -90,6 +90,15 @@ const STATE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 /** Neighbours shown to arbitration per candidate fact. */
 const ARBITRATION_NEIGHBORS = 10;
 
+/**
+ * How alike a session's own fact and an external memory must read before the
+ * question "is this already stored?" is put. The same number consolidation's
+ * duplicate check uses (findNearDuplicate's default): below it, the fact is
+ * simply stored; at or above it, consolidation would replace the external
+ * memory with it.
+ */
+const RESTATEMENT_SIMILARITY = 0.87;
+
 // ─── Queue + state ──────────────────────────────────────────────────
 
 export interface QueueEntry {
@@ -422,6 +431,11 @@ export async function arbitrate(
         external: n.memory.origin === 'external',
         tags: n.memory.tags,
       })),
+      // The external memories a candidate in the session's own words reads
+      // almost exactly like. It is not shown them above; see step 4.
+      restated: fact.external === true ? [] : neighbors
+        .filter((n) => n.memory.origin === 'external' && n.score >= RESTATEMENT_SIMILARITY)
+        .map((n) => ({ id: n.memory.id, content: n.memory.content, createdAt: n.memory.createdAt, tier: n.memory.tier, score: n.score })),
     });
   }
 
@@ -481,6 +495,9 @@ export async function arbitrate(
 
   // Step 3: apply.
   const now = new Date().toISOString();
+  // What each candidate would be stored as if it is stored as NEW. Step 4 looks
+  // for these very objects in `memories`: an update is a different object.
+  const stored = new Map<number, ExtractedMemory>();
 
   for (const candidate of withNeighbors) {
     const verdict = byIndex.get(candidate.index);
@@ -503,6 +520,7 @@ export async function arbitrate(
       importance: candidate.fact.importance,
       origin,
     };
+    stored.set(candidate.index, base);
 
     // Outside content may add to memory, and may correct what earlier outside
     // content said. It may not rewrite or retire anything else: a web page that
@@ -580,6 +598,50 @@ export async function arbitrate(
 
     memories.push(base);
     counts.add++;
+  }
+
+  // Step 4: "is this already stored?" — for a fact in the session's own words
+  // that is about to be stored as new and reads almost exactly like an EXTERNAL
+  // memory it was never shown. Consolidation will replace that memory with it
+  // and keep it external, because code cannot tell a correction from an echo;
+  // and the commonest case by far is the echo — the assistant saved a memory
+  // after reading a page, and extraction found the same fact in the
+  // conversation. Replacing the save with its echo cost it the tier it was
+  // saved with, every time.
+  //
+  // So a model is asked, in a call of its own that holds only these candidates
+  // and the external memories they resemble. The one answer that is honoured is
+  // NOOP: what is stored already says this, the stored memory stays as it is
+  // and the candidate is dropped. Any other verdict, none, or a failed call
+  // leaves everything as it was. The call cannot raise trust and writes no
+  // text. What it can do wrong is keep an external memory that a correction
+  // should have replaced — and that memory is still marked external.
+  const asked = withNeighbors.filter((c) => c.restated.length > 0 && memories.includes(stored.get(c.index) as ExtractedMemory));
+  if (asked.length) {
+    let answered: ArbitrationVerdict[] = [];
+    try {
+      answered = await runArbitration(buildArbitrationPrompt({
+        today,
+        candidates: asked.map((c, position) => ({ index: position, content: c.fact.content, neighbors: c.restated })),
+      }));
+    } catch (err) {
+      log.warn('the already-stored question failed; storing the facts as before', {
+        candidates: asked.length,
+        error: err instanceof Error ? err.message : err,
+      });
+    }
+    let kept = 0;
+    for (const verdict of answered) {
+      const candidate = Number.isInteger(verdict?.index) ? asked[verdict.index] : undefined;
+      if (!candidate || verdict.action !== 'NOOP') continue;
+      const at = memories.indexOf(stored.get(candidate.index) as ExtractedMemory);
+      if (at === -1) continue;
+      memories.splice(at, 1);
+      counts.add--;
+      counts.noop++;
+      kept++;
+    }
+    log.info('already-stored question', { asked: asked.length, kept });
   }
 
   log.info('arbitration complete', counts);
