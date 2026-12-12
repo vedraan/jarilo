@@ -317,7 +317,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       sentiment: z.enum(['positive', 'neutral', 'negative', 'mixed']).optional().describe('Emotional tone of the memory'),
       temporalRef: z.string().optional().describe('ISO-8601 date of what the memory is ABOUT (not when stored)'),
       snippet: z.string().optional().describe('Original conversation excerpt (truncated to 500 chars)'),
-      supersedes: z.array(z.string()).optional().describe(
+      supersedes: z.array(z.string()).max(100).optional().describe(
         'IDs of existing memories this one replaces. Use when correcting or updating a fact rather than adding one — ' +
         'the named memories are marked inactive and this content takes their place. Skips the duplicate check.',
       ),
@@ -536,7 +536,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         tier: z.enum(['short', 'mid', 'long']),
         tags: z.array(z.string()),
         importance: z.number().min(0).max(1).optional(),
-        supersedes: z.array(z.string()).optional(),
+        supersedes: z.array(z.string()).max(100).optional(),
       })).describe('Memories extracted from the session'),
       sessionSummary: z.string().optional().describe('Narrative summary of the session — if provided, an episode is created'),
       keyDecisions: z.array(z.string()).optional().describe('Key decisions made during the session'),

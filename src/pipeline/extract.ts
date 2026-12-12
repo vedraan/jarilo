@@ -688,10 +688,14 @@ export async function attributeToolWrites(
 
   const demote = tool.filter((id) => marked.has(String(id)));
   if (demote.length) {
-    await db.setPayload({ points: demote, payload: { origin: 'external' } });
-    // A memory saved after an outside read may have been published in the same
-    // session, before this ran. The team's copy takes the mark too.
+    // The team's copy first. A memory saved after an outside read may have been
+    // published in the same session, before this ran, and the copy takes the
+    // mark too. In this order a failure half way leaves the source still
+    // `tool`, so the next run does both again; the other way round the source
+    // was already `external`, the retry passed it by, and the copy stayed
+    // unmarked for good.
     const copies = await followPublished(demote.map(String), 'external');
+    await db.setPayload({ points: demote, payload: { origin: 'external' } });
     log.info('tool writes made after an outside read marked external', { sessionId, demoted: demote.length, copies });
   }
   return { saved: tool.length, demoted: demote.length };

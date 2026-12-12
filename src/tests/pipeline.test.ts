@@ -6761,6 +6761,103 @@ async function testPublishedFollows() {
   }
 }
 
+// ── Ownership: what a second review found ───────────────────────────
+
+async function testOwnershipLooseEnds() {
+  console.log('\n[owners] Loose ends: supersede links, the team space and records with no owner, an id that only published');
+
+  const { runAsOwner, TEAM_OWNER } = await import('../owner.js');
+  const { db } = await import('../memory/db.js');
+  const { getOutgoingLinks, getIncomingLinks } = await import('../cache/redis.js');
+  const { teamRecords } = await import('../ops/team.js');
+  const identity = await import('../identity.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const payloadOf = async (id: string) =>
+    ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
+  const created: string[] = [];
+  const store = async (owner: string, content: string, extra: Record<string, unknown> = {}) => {
+    const memory = await as(owner, () => storeMemory({
+      content, tier: 'mid', tags: ['project:loosetest'], sessionId: 's-loosetest', importance: 0.7, ...extra,
+    } as Parameters<typeof storeMemory>[0]));
+    created.push(memory.id);
+    return memory;
+  };
+  const savedIdOf = (text: string) => /^Memory saved: ([0-9a-f-]{36})/.exec(text)?.[1] ?? '';
+  const home = mkdtempSync(join(tmpdir(), 'jarilo-loose-'));
+  const users = (args: string[]) =>
+    spawnSync('node', ['dist/ops/users.js', ...args], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, JARILO_HOME: home } });
+
+  try {
+    // ── supersedes: only the caller's own is replaced, and only it is linked ──
+    const mine = await store('lse-ann', 'The osprey queue retries three times.');
+    const theirs = await store('lse-bob', 'The osprey queue is drained at midnight.');
+    const shared = await store(TEAM_OWNER, 'The osprey queue has two partitions.',
+      { extraPayload: { publishedBy: 'lse-bob', publishedAt: new Date().toISOString() } });
+    const saved = await as('lse-ann', () => callTool('memory_save', {
+      content: 'The osprey queue retries five times, with backoff.', tier: 'mid', tags: ['project:loosetest'],
+      supersedes: [mine.id, theirs.id, shared.id, mine.id],
+    }));
+    const newId = savedIdOf(saved.text);
+    if (newId) created.push(newId);
+    assert(!!newId && (await payloadOf(mine.id))?.confidence === 0
+      && Number((await payloadOf(theirs.id))?.confidence) > 0 && Number((await payloadOf(shared.id))?.confidence) > 0,
+      `supersedes replaces the caller's own memory and leaves the others as they were (${saved.text.slice(0, 40)})`);
+    const out = async (id: string) => (await getOutgoingLinks(id)).length;
+    const counts = [await out(mine.id), await out(theirs.id), await out(shared.id), (await getIncomingLinks(newId)).length];
+    assert(counts.join() === '1,0,0,1',
+      `a link is written for that one, once: none onto another person's memory or a team record (${counts.join()})`);
+    const tooMany = await as('lse-ann', () => callTool('memory_save', {
+      content: 'The osprey queue has a dead-letter topic.', tier: 'mid', tags: ['project:loosetest'], supersedes: Array(101).fill(mine.id),
+    })).then((result) => {
+      const id = savedIdOf(result.text);
+      if (id) created.push(id);
+      return result.isError;
+    }, () => true);
+    assert(tooMany, 'a supersedes list of more than a hundred ids is refused, and nothing is written');
+
+    // ── a record with no owner is the single user's, never the team space's ──
+    const unownedId = randomUUID();
+    created.push(unownedId);
+    const now = new Date().toISOString();
+    await qdrant.upsert(TEST_COLLECTION, {
+      wait: true,
+      points: [{
+        id: unownedId,
+        vector: await embed('The osprey queue predates owners.', 'document'),
+        payload: {
+          content: 'The osprey queue predates owners.', tier: 'mid', importance: 0.7,
+          createdAt: now, lastAccessed: now, accessCount: 0, tags: ['project:loosetest'],
+          sessionId: 'lse-unowned', supersedes: [], confidence: 0.8, kind: 'fact',
+        },
+      }],
+    });
+    const asTeam = await as(TEAM_OWNER, () => db.retrieve({ ids: [unownedId], with_payload: false }));
+    const asSelf = await db.retrieve({ ids: [unownedId], with_payload: false });
+    assert(asTeam.length === 0 && asSelf.length === 1 && !(await teamRecords()).some((r) => r.id === unownedId),
+      "outside strict mode a record with no owner is still the single user's, and is not in the team space");
+
+    // ── the pipeline marks the team's copy before the source ──
+    const extractSource = readFileSync(new URL('../pipeline/extract.ts', import.meta.url).pathname, 'utf8');
+    const follows = extractSource.indexOf("await followPublished(demote.map(String), 'external')");
+    const demotes = extractSource.indexOf("await db.setPayload({ points: demote, payload: { origin: 'external' } })");
+    assert(follows !== -1 && demotes !== -1 && follows < demotes,
+      'a demoted save marks its published copy first: if that fails the source is still `tool`, and the next run does both');
+
+    // ── an id whose own memories are gone but whose publications remain ──
+    await store(TEAM_OWNER, 'The osprey queue was sized by a contractor.',
+      { extraPayload: { publishedBy: 'lse-gone', publishedAt: new Date().toISOString() } });
+    const refused = users(['add', 'lse-gone']);
+    assert(refused.status === 1 && refused.stderr.includes('already in the store') && identity.loadUsers(home).length === 0,
+      `an id that owns nothing but still has publications is not handed to a new user either (exit ${refused.status})`);
+    const optionFirst = users(['add', '--inherit', 'lse-gone']);
+    assert(optionFirst.status === 2 && optionFirst.stderr.includes('The id comes first') && identity.loadUsers(home).length === 0,
+      `and an option where the id belongs is a usage error, not a user called "--inherit" (exit ${optionFirst.status})`);
+  } finally {
+    await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
 // ── The pipeline runs each session as its owner ─────────────────────
 
 async function testPipelineOwners() {
@@ -7530,6 +7627,7 @@ async function main() {
     await testTeamSpacePublish();
     await testTeamAdmin();
     await testPublishedFollows();
+    await testOwnershipLooseEnds();
     await testPipelineOwners();
     await testIdentities();
     await testSharedHost();

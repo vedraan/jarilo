@@ -392,8 +392,14 @@ export async function storeMemory(input: {
   // They stop appearing in search but aren't deleted from Qdrant.
   // Also create superseded_by links in the associative graph.
   if (memory.supersedes?.length) {
-    log.info('superseding memories', { newId: memory.id, superseded: memory.supersedes });
-    for (const oldId of memory.supersedes) {
+    // Only what is the caller's own, and each id once however often it was
+    // named. db.setPayload already passes by an id that is somebody else's, but
+    // a link used to be written for EVERY id named — onto a team record, onto
+    // another person's memory — and the link graph is one namespace, walked by
+    // retrieval for whoever is shown the record at the other end.
+    const own = (await db.ownedIds([...new Set(memory.supersedes)])).map(String);
+    log.info('superseding memories', { newId: memory.id, superseded: own, named: memory.supersedes.length });
+    for (const oldId of own) {
       // invalidatedAt records WHEN belief changed, so the active set at any
       // past date can be reconstructed. confidence alone only says "not now".
       await db.setPayload({

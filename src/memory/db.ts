@@ -105,10 +105,16 @@ function strict(): boolean {
  * record stays out of reach of everything that changes or deletes by id.
  */
 function ownerClause(shared = false): Filter {
-  const mine = { key: 'owner', match: { value: currentOwner() } };
+  const owner = currentOwner();
+  const mine = { key: 'owner', match: { value: owner } };
   const team = { key: 'owner', match: { value: TEAM_OWNER } };
   if (strict()) return shared ? { should: [mine, team] } : { must: [mine] };
-  return { should: [mine, { is_empty: { key: 'owner' } }, ...(shared ? [team] : [])] };
+  // "Not yet anyone's" is the single user's, never a reserved owner's. A process
+  // acting as `@team` outside strict mode — the operator's team command,
+  // publishing on a single-user install — must not be shown, or be able to
+  // delete, a record that merely has no owner yet.
+  const unowned = owner.startsWith('@') ? [] : [{ is_empty: { key: 'owner' } }];
+  return { should: [mine, ...unowned, ...(shared ? [team] : [])] };
 }
 
 /** `filter`, narrowed to the current owner's records — and, with `shared`, the team space. */

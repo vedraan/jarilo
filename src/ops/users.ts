@@ -12,6 +12,7 @@
 import { isMain } from '../is-main.js';
 import { addUser, assertNewUser, loadUsers, revokeUser, rotateUser, usersFile } from '../identity.js';
 import { db } from '../memory/db.js';
+import { runAsOwner, TEAM_OWNER } from '../owner.js';
 
 const USAGE = 'usage: npm run user -- add <id> [--admin] [--inherit] | rotate <id> | revoke <id> | list';
 
@@ -25,7 +26,13 @@ const USAGE = 'usage: npm run user -- add <id> [--admin] [--inherit] | rotate <i
  */
 async function ownsMemories(id: string): Promise<boolean | null> {
   try {
-    return (await db.listOwners()).includes(id);
+    if ((await db.listOwners()).includes(id)) return true;
+    // What they published outlives their own memories: a team record stays
+    // until it is withdrawn, and only its publisher — by id — or an admin may
+    // withdraw it.
+    const published = await runAsOwner(TEAM_OWNER, () =>
+      db.count({ filter: { must: [{ key: 'publishedBy', match: { value: id } }] }, exact: true }));
+    return published.count > 0;
   } catch (err) {
     // No collection yet: nothing is stored, so nothing is owned.
     if ((err as { status?: unknown } | null)?.status === 404) return false;
@@ -42,6 +49,11 @@ function showToken(id: string, token: string): void {
 if (isMain(import.meta.url)) {
   const [command, id, ...rest] = process.argv.slice(2);
   try {
+    if (id?.startsWith('-')) {
+      // `add --inherit bob` would otherwise add a user called "--inherit".
+      console.error(`The id comes first, then the options.\n${USAGE}`);
+      process.exit(2);
+    }
     if (command === 'list') {
       const users = loadUsers();
       if (!users.length) console.log(`No users. The gateway accepts the operator's token only (${usersFile()} does not list anyone).`);
@@ -57,7 +69,7 @@ if (isMain(import.meta.url)) {
           process.exit(1);
         }
         if (owns) {
-          console.error(`Memories owned by "${id}" are already in the store — left by a user of that name who was removed, or by an installation that ran as that owner.\n`
+          console.error(`Memories owned by "${id}", or records published under that id, are already in the store — left by a user of that name who was removed, or by an installation that ran as that owner.\n`
             + 'A new user by that id would be handed all of them. Choose another id, or add --inherit if they are this person\'s to have.');
           process.exit(1);
         }
