@@ -30,6 +30,11 @@
 // process is in strict mode — a memory operation outside a scope is an error,
 // and a record with no owner is nobody's.
 //
+// Plain HTTP by default, which is right for the default bind address: only
+// containers on this host reach it. Given a certificate and key it serves HTTPS
+// instead, and it warns at start when other machines can reach it without them.
+// See gateway-listen.ts.
+//
 // Two routes, both POST, both behind a bearer token that says who is calling:
 //
 //   /mcp     — MCP requests, stateless, one server per request, 1 MB body cap.
@@ -39,6 +44,7 @@
 
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { openSync, closeSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,6 +57,7 @@ import {
   MAX_MCP_BODY_BYTES,
   MAX_INGEST_BODY_BYTES,
 } from './gateway-ingest.js';
+import { exposureWarning, readTlsSettings } from './gateway-listen.js';
 import { createLogger } from '../logger.js';
 import { authenticate, strictWhenShared } from '../identity.js';
 import { currentOwner, runAsOwner } from '../owner.js';
@@ -397,6 +404,13 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // Read once, here: a new certificate takes a restart.
+  const tls = readTlsSettings(process.env);
+  if (tls.mode === 'error') {
+    console.error(tls.message);
+    process.exit(1);
+  }
+
   // The last line of defence. Everything a request does is inside a try, but a
   // promise nobody awaited — inside a dependency, on a socket that closed — is
   // outside all of them, and node's answer to an unhandled rejection is to end
@@ -405,7 +419,10 @@ async function main(): Promise<void> {
     log.error('unhandled rejection survived', { error: reason instanceof Error ? reason.message : String(reason) });
   });
 
-  const httpServer = createServer(async (req, res) => {
+  const onRequest = async (
+    req: import('node:http').IncomingMessage,
+    res: import('node:http').ServerResponse,
+  ): Promise<void> => {
     const auth = req.headers.authorization ?? '';
     const presented = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
 
@@ -448,7 +465,9 @@ async function main(): Promise<void> {
         res.end();
       }
     }
-  });
+  };
+
+  const httpServer = tls.mode === 'on' ? createHttpsServer(tls.options, onRequest) : createServer(onRequest);
 
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRNOTAVAIL' || err.code === 'EADDRINUSE') {
@@ -469,12 +488,20 @@ async function main(): Promise<void> {
     // sees what the gateway will actually talk to, not an empty env var.
     const collection = process.env.QDRANT_COLLECTION ?? 'jarilo_memories';
     const redisPrefix = process.env.REDIS_PREFIX ?? 'jarilo';
-    log.info('gateway listening', { host: HOST, port: PORT, collection, redisPrefix });
-    console.error(`Jarilo sandbox gateway on http://${HOST}:${PORT}/mcp`);
+    const scheme = tls.mode === 'on' ? 'https' : 'http';
+    log.info('gateway listening', {
+      host: HOST, port: PORT, collection, redisPrefix, ...(tls.mode === 'on' ? { scheme } : {}),
+    });
+    console.error(`Jarilo sandbox gateway on ${scheme}://${HOST}:${PORT}/mcp`);
     // The defaults ARE the intended configuration now — shared personal
     // universe — so these print the effective values, not a warning.
     console.error(`  collection: ${collection}`);
     console.error(`  redis prefix: ${redisPrefix}`);
+    const warning = exposureWarning(HOST, tls.mode === 'on');
+    if (warning) {
+      log.warn(warning);
+      console.error(warning);
+    }
   });
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
