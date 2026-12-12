@@ -634,31 +634,38 @@ function watchFirstEmbed(stages) {
   return () => { globalThis.fetch = original; };
 }
 
+/** Where the built code is. JARILO_DIST points the tests at a stand-in. */
+function distDir() {
+  return process.env.JARILO_DIST || join(REPO_ROOT, 'dist');
+}
+
+/**
+ * The one module of the built code this hook imports: src/hooks/inject-local.ts,
+ * where every operation below is type-checked against what it calls.
+ */
+function importLocalEntry() {
+  return import(pathToFileURL(join(distDir(), 'hooks', 'inject-local.js')).href);
+}
+
 /**
  * Host sessions call the same code memory_load calls — `buildContextBundle`,
  * with its consolidation off — rather than going out over HTTP to reach their
  * own machine.
  *
- * The dist path is configurable so the parity test can point it at a stub, and
- * `projectNameFromPath` is imported rather than reimplemented: the worktree rule
- * (`~/jarilo/.claude/worktrees/foo` is project `jarilo`, not `foo`) already
- * exists in two places that must agree, and a third copy here would be the one
- * that drifts.
+ * The project name comes from the built code rather than a copy here: the
+ * worktree rule (`~/jarilo/.claude/worktrees/foo` is project `jarilo`, not
+ * `foo`) already exists in two places that must agree, and a third copy would be
+ * the one that drifts.
  */
 async function fetchLocal(payload, query, stages) {
-  const dist = process.env.JARILO_DIST || join(REPO_ROOT, 'dist');
-  const url = (file) => pathToFileURL(join(dist, file)).href;
+  const dist = distDir();
 
   // Tagged separately: an unbuilt or half-built dist is the single most likely
   // local failure after the store itself, and "run docker compose" does not fix
   // it. `npm run build` does.
-  let projectNameFromPath;
-  let ensureCollection;
-  let buildContextBundle;
+  let entry;
   try {
-    ({ projectNameFromPath } = await import(url('mcp/server-core.js')));
-    ({ ensureCollection } = await import(url('memory/store.js')));
-    ({ buildContextBundle } = await import(url('memory/inject.js')));
+    entry = await importLocalEntry();
   } catch (err) {
     throw fail('build error', `cannot load ${dist} (${err?.code ?? err?.message ?? 'error'})`);
   }
@@ -666,24 +673,26 @@ async function fetchLocal(payload, query, stages) {
   // A MISSING export is `undefined`, not a link error, so it never reaches the
   // catch above — it becomes a TypeError at call time and gets categorised as a
   // store problem, sending the operator to restart Docker for an unbuilt repo. That is
-  // precisely the wrong-remedy failure the category table exists to prevent, and
-  // buildContextBundle is new in v0.3.6: a `git pull` without `npm run build`
-  // lands here on every prompt.
-  for (const [name, fn] of [
-    ['projectNameFromPath', projectNameFromPath],
-    ['ensureCollection', ensureCollection],
-    ['buildContextBundle', buildContextBundle],
-  ]) {
-    if (typeof fn !== 'function') {
+  // precisely the wrong-remedy failure the category table exists to prevent.
+  for (const name of ['projectForDirectory', 'loadContextModules', 'prepareStore', 'contextBundle']) {
+    if (typeof entry[name] !== 'function') {
       throw fail('build error', `${dist} does not export ${name} — the build is stale or incomplete`);
     }
   }
 
+  // Still the import stage: the store and context modules, timed as loading
+  // rather than as the first call that needs them.
+  try {
+    await entry.loadContextModules();
+  } catch (err) {
+    throw fail('build error', `cannot load ${dist} (${err?.code ?? err?.message ?? 'error'})`);
+  }
+
   const cwd = typeof payload?.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
-  const project = projectNameFromPath(cwd);
+  const project = entry.projectForDirectory(cwd);
 
   stages.enter('store');
-  await ensureCollection();
+  await entry.prepareStore();
   stages.enter('gather');
   // consolidate: false — injection runs once per session HALF since v0.3.5, so
   // the opening promote+prune would land in front of the user at every
@@ -695,7 +704,7 @@ async function fetchLocal(payload, query, stages) {
   const budget = budgetBytes();
   const stopWatching = watchFirstEmbed(stages);
   try {
-    const bundle = await buildContextBundle(query, TOP_K, project, {
+    const bundle = await entry.contextBundle(query, TOP_K, project, {
       consolidate: false,
       ...(budget ? { budgetBytes: Math.max(500, budget - HOOK_OVERHEAD_BYTES - SIGNAL_RESERVE_BYTES) } : {}),
     });
@@ -1479,15 +1488,14 @@ async function matchTier2(mode, snapshot, fired, prompt) {
     // The embeddings module logs every call to jarilo.log under its process's
     // source tag; without this a hook's embed reads as an MCP server's.
     process.env.JARILO_LOG_SOURCE ||= 'inject';
-    const dist = process.env.JARILO_DIST || join(REPO_ROOT, 'dist');
-    const { embed } = await import(pathToFileURL(join(dist, 'memory', 'embeddings.js')).href);
-    if (typeof embed !== 'function') throw new Error('dist does not export embed');
+    const { embedText } = await importLocalEntry();
+    if (typeof embedText !== 'function') throw new Error('dist does not export embedText');
     // Document prefix: the prompt is an utterance compared with utterances, the
     // exemplars were embedded the same way. The same head as the retrieval
     // query — past a few sentences an embedding drifts toward the prompt's
     // shape rather than its meaning.
     const text = Array.from(prompt).slice(0, MAX_QUERY_CHARS).join('');
-    vector = await withTimeout(embed(text, 'document'), SEMANTIC_TIMEOUT_MS, 'semantic embed');
+    vector = await withTimeout(embedText(text, 'document'), SEMANTIC_TIMEOUT_MS, 'semantic embed');
     if (!Array.isArray(vector) || !vector.length) throw new Error('embed returned no vector');
   } catch (err) {
     note(`jarilo-inject: semantic tier skipped (${err?.message ?? 'error'})`);

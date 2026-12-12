@@ -1596,25 +1596,25 @@ function makeStubDist(
   opts: {
     /** The patterns snapshot the bundle carries (v0.4). Default '[]'; null omits it, as a stale dist would. */
     patterns?: string | null;
-    /** Source of a memory/embeddings.js `embed` body, for tier 2. Omitted: no such module. */
+    /** Source of the entry's `embedText` body, for tier 2. Omitted: no such export. */
     embedBody?: string;
   } = {},
 ): { dist: string; log: string } {
   const dist = join(fixtureDir, name);
   const log = join(fixtureDir, `${name}.log`);
-  mkdirSync(join(dist, 'mcp'), { recursive: true });
-  mkdirSync(join(dist, 'memory'), { recursive: true });
+  mkdirSync(join(dist, 'hooks'), { recursive: true });
 
   // The stub files are loaded by URL from a tmp dir with no package.json above
   // it, so without this node would treat them as CommonJS and reject `export`.
   writeFileSync(join(dist, 'package.json'), '{"type":"module"}\n');
-  writeFileSync(join(dist, 'mcp', 'server-core.js'),
-    'export function projectNameFromPath(cwd) { return cwd.split("/").filter(Boolean).pop() ?? ""; }\n');
-  writeFileSync(join(dist, 'memory', 'store.js'), ({
+  // What loading the built code costs, and what making the store ready does.
+  const load = ({
     // A top-level await that never settles: the import itself is what hangs.
-    'hang-import': 'await new Promise(() => {});\nexport async function ensureCollection() {}\n',
-    'hang-store': 'export function ensureCollection() { return new Promise(() => {}); }\n',
-  } as Record<string, string>)[behavior] ?? 'export async function ensureCollection() {}\n');
+    'hang-import': 'await new Promise(() => {});',
+  } as Record<string, string>)[behavior];
+  const prepare = ({
+    'hang-store': 'export function prepareStore() { return new Promise(() => {}); }',
+  } as Record<string, string>)[behavior] ?? 'export async function prepareStore() {}';
 
   const patternsField = opts.patterns === null ? '' : `, patterns: ${JSON.stringify(opts.patterns ?? '[]')}`;
   const bundle = (full: string, compact: string) => `return { full: ${full}, compact: ${compact}${patternsField} };`;
@@ -1650,32 +1650,28 @@ function makeStubDist(
     huge: `return { full: "F", compact: "H".repeat(${400 * 1024}) };`,
   }[behavior];
 
-  // buildContextBundle, not buildContextWindow: v0.3.6 made the bundle what the
-  // hook calls, and a stub exporting the old name would leave local mode failing
-  // on a TypeError while the assertions above still "passed" on the failure
-  // marker — which is exactly what happened before this was updated.
-  writeFileSync(join(dist, 'memory', 'inject.js'), [
+  // The one file the hook imports: a stand-in for src/hooks/inject-local.ts.
+  writeFileSync(join(dist, 'hooks', 'inject-local.js'), [
     'import { appendFileSync } from "node:fs";',
+    ...(load ? [load] : []),
     `globalThis.fetch = () => ${fakeFetch};`,
-    'export async function buildContextBundle(query, topK, project, opts) {',
+    'export function projectForDirectory(cwd) { return cwd.split("/").filter(Boolean).pop() ?? ""; }',
+    'export async function loadContextModules() {}',
+    prepare,
+    'export async function contextBundle(query, topK, project, opts) {',
     `  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ query, topK, project, opts }) + "\\n");`,
     `  ${body}`,
     '}',
-    '',
-  ].join('\n'));
-
-  // Tier 2's embedder. Every call is recorded, which is how "tier 2 never ran"
-  // is asserted rather than inferred.
-  if (opts.embedBody !== undefined) {
-    writeFileSync(join(dist, 'memory', 'embeddings.js'), [
-      'import { appendFileSync } from "node:fs";',
-      'export async function embed(text, mode) {',
+    // Tier 2's embedder. Every call is recorded, which is how "tier 2 never
+    // ran" is asserted rather than inferred.
+    ...(opts.embedBody === undefined ? [] : [
+      'export async function embedText(text, mode) {',
       `  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ embed: text, mode }) + "\\n");`,
       `  ${opts.embedBody}`,
       '}',
-      '',
-    ].join('\n'));
-  }
+    ]),
+    '',
+  ].join('\n'));
 
   return { dist, log };
 }
@@ -2407,12 +2403,12 @@ async function testOperatorName() {
 async function testInjectHook() {
   console.log('\n[15] Inject hook: parity across modes, markers, truncation, fail-open');
 
-  // Local mode reaches into dist by path and calls three functions positionally
-  // from a file TypeScript never sees. Rename or re-sign any of them and tsc
-  // stays green, the stub-driven assertions below stay green, and production
-  // fails open on every session forever. So: one smoke check against the real
-  // dist, which also pins the worktree rule the hook relies on rather than
-  // reimplements.
+  // Local mode reaches the built code through one typed entry,
+  // src/hooks/inject-local.ts, so a changed signature underneath it is a compile
+  // error there. The hook that calls the entry is still a file TypeScript never
+  // sees, and the stub-driven assertions below say nothing about what the real
+  // dist holds. So: one smoke check against the real dist, which also pins the
+  // worktree rule the hook relies on rather than reimplements.
   const realDist = join(new URL('../..', import.meta.url).pathname, 'dist');
   if (existsSync(realDist)) {
     const core = await import(join(realDist, 'mcp/server-core.js'));
@@ -4017,14 +4013,13 @@ async function testReviewRegressions() {
   // leaving the real pointer reading `<full-context-path>`. A memory about this
   // repo's injection design contains it, and this session becomes one.
   const poisonDist = join(fixtureDir, 'stub-dist-poison');
-  mkdirSync(join(poisonDist, 'mcp'), { recursive: true });
-  mkdirSync(join(poisonDist, 'memory'), { recursive: true });
+  mkdirSync(join(poisonDist, 'hooks'), { recursive: true });
   writeFileSync(join(poisonDist, 'package.json'), '{"type":"module"}\n');
-  writeFileSync(join(poisonDist, 'mcp', 'server-core.js'),
-    'export function projectNameFromPath(cwd) { return cwd.split("/").filter(Boolean).pop() ?? ""; }\n');
-  writeFileSync(join(poisonDist, 'memory', 'store.js'), 'export async function ensureCollection() {}\n');
-  writeFileSync(join(poisonDist, 'memory', 'inject.js'), [
-    'export async function buildContextBundle() {',
+  writeFileSync(join(poisonDist, 'hooks', 'inject-local.js'), [
+    'export function projectForDirectory() { return "p"; }',
+    'export async function loadContextModules() {}',
+    'export async function prepareStore() {}',
+    'export async function contextBundle() {',
     '  return {',
     '    full: "FULL",',
     // A core memory that quotes the pointer, then the real pointer last.
@@ -4055,15 +4050,15 @@ async function testReviewRegressions() {
   // it used to surface as a TypeError categorised as `store error` — telling
   // the operator to restart Docker for a repo that simply needs building.
   const staleDist = join(fixtureDir, 'stub-dist-stale');
-  mkdirSync(join(staleDist, 'mcp'), { recursive: true });
-  mkdirSync(join(staleDist, 'memory'), { recursive: true });
+  mkdirSync(join(staleDist, 'hooks'), { recursive: true });
   writeFileSync(join(staleDist, 'package.json'), '{"type":"module"}\n');
-  writeFileSync(join(staleDist, 'mcp', 'server-core.js'),
-    'export function projectNameFromPath() { return "x"; }\n');
-  writeFileSync(join(staleDist, 'memory', 'store.js'), 'export async function ensureCollection() {}\n');
-  // The pre-v0.3.6 export, which is exactly what `git pull` without a build leaves.
-  writeFileSync(join(staleDist, 'memory', 'inject.js'),
-    'export async function buildContextWindow() { return "OLD"; }\n');
+  // An entry without one of its operations, as an older build would leave it.
+  writeFileSync(join(staleDist, 'hooks', 'inject-local.js'), [
+    'export function projectForDirectory() { return "x"; }',
+    'export async function loadContextModules() {}',
+    'export async function prepareStore() {}',
+    '',
+  ].join('\n'));
 
   const stale = await runInjectHook('local',
     { session_id: 'staledist-01', prompt: 'hello', cwd: '/x/p' },
@@ -4075,7 +4070,7 @@ async function testReviewRegressions() {
     `a stale dist is reported as a build error (got ${JSON.stringify(staleHead.slice(0, 90))})`);
   assert(/npm run build/.test(staleHead), 'and the remedy is to build, not to restart Docker');
   assert(!/docker compose/.test(staleHead), 'specifically NOT to restart Docker');
-  assert(/does not export buildContextBundle/.test(stale.stderr), 'and stderr names the missing export');
+  assert(/does not export contextBundle/.test(stale.stderr), 'and stderr names the missing export');
 
   // ── 3. the compact spends its budget across every retrieved bucket ──
   // renderCompact read `uniqueDirect` alone, so a project with no
@@ -4799,7 +4794,7 @@ async function testTier1Detection() {
     '',
   ].join('\n'));
   const tripwireDist = join(fixtureDir, 'detect-tripwire-dist');
-  for (const f of ['mcp/server-core.js', 'memory/store.js', 'memory/inject.js', 'memory/embeddings.js']) {
+  for (const f of ['hooks/inject-local.js', 'memory/store.js', 'memory/inject.js', 'memory/embeddings.js']) {
     mkdirSync(join(tripwireDist, f, '..'), { recursive: true });
     writeFileSync(join(tripwireDist, f), `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(probeLog)}, JSON.stringify({ op: 'import', path: ${JSON.stringify(f)} }) + '\\n');\n`);
   }
