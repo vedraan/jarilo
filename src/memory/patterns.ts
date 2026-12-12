@@ -373,7 +373,7 @@ export async function findPattern(ref: { patternId?: string; name?: string }): P
   return null;
 }
 
-async function embedAll(texts: string[]): Promise<number[][]> {
+export async function embedAll(texts: string[]): Promise<number[][]> {
   const out: number[][] = [];
   // Document prefix on both sides: an exemplar is an utterance and so is the
   // prompt it will be compared with — the dedup precedent, not search.

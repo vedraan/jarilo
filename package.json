@@ -19,6 +19,8 @@
     "install:client": "bash src/hooks/install-client.sh",
     "backup": "JARILO_LOG_SOURCE=backup node dist/ops/backup.js",
     "restore:drill": "JARILO_LOG_SOURCE=backup node dist/ops/backup.js --drill",
+    "export": "JARILO_LOG_SOURCE=export node dist/ops/export.js",
+    "import": "JARILO_LOG_SOURCE=export node dist/ops/export.js --import",
     "doctor": "JARILO_LOG_SOURCE=doctor node dist/ops/doctor.js",
     "purge": "JARILO_LOG_SOURCE=purge node dist/ops/purge.js",
     "user": "JARILO_LOG_SOURCE=users node dist/ops/users.js",

@@ -249,6 +249,17 @@ export const db = {
   },
 
   /**
+   * Which of these ids exist, whoever owns them. ADMINISTRATION, like
+   * listOwners(): it sees across owners and returns ids only. It exists so that
+   * an import can refuse to write over ANY record, whoever's it is.
+   */
+  async existingIds(ids: PointId[]): Promise<PointId[]> {
+    if (!ids.length) return [];
+    const points = await rawQdrant().retrieve(COLLECTION, { ids, with_payload: false, with_vector: false });
+    return points.map((p) => p.id);
+  },
+
+  /**
    * Every owner that has at least one record. ADMINISTRATION, like rawQdrant():
    * it sees across owners. It exists so that maintenance in a store several
    * people share can run once per person, inside that person's scope.

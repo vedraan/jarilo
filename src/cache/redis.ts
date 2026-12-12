@@ -331,6 +331,34 @@ export async function getLinkCount(): Promise<number> {
   return count;
 }
 
+/** Every link in the namespace, each with its fields as stored. For export and import. */
+export async function listLinks(): Promise<Array<Record<string, string>>> {
+  const redis = getRedis();
+  const keys = new Set<string>();
+  let cursor = '0';
+  do {
+    const [nextCursor, batch] = await redis.scan(cursor, 'MATCH', `${LINK_PREFIX}*`, 'COUNT', 500);
+    cursor = nextCursor;
+    for (const key of batch) keys.add(key);
+  } while (cursor !== '0');
+
+  const links: Array<Record<string, string>> = [];
+  for (const key of keys) {
+    const data = await redis.hgetall(key);
+    if (data.id) links.push(data);
+  }
+  return links;
+}
+
+/** Write a link back exactly as listLinks() returned it, with both of its index entries. */
+export async function restoreLink(link: Record<string, string>): Promise<void> {
+  const pipeline = getRedis().pipeline();
+  pipeline.hset(`${LINK_PREFIX}${link.id}`, link);
+  pipeline.zadd(`${LINK_OUT_PREFIX}${link.sourceId}`, Number(link.strength), link.id);
+  pipeline.zadd(`${LINK_IN_PREFIX}${link.targetId}`, Number(link.strength), link.id);
+  await pipeline.exec();
+}
+
 /** Helper: fetch full link objects from a list of link IDs. */
 async function fetchLinks(redis: Redis, linkIds: string[]): Promise<MemoryLink[]> {
   if (!linkIds.length) return [];
