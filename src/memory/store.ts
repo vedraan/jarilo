@@ -187,7 +187,7 @@ export async function ensureCollection(): Promise<void> {
 export async function findNearDuplicate(
   embedding: number[],
   threshold = 0.87,
-  filters?: { tags?: string[]; excludeTags?: readonly string[]; excludeOrigin?: MemoryOrigin },
+  filters?: { tags?: string[]; excludeTags?: readonly string[]; excludeOrigin?: MemoryOrigin; visibleTo?: string | null },
 ): Promise<MemorySearchResult | null> {
 
   // Only compare against active memories (confidence > 0).
@@ -203,8 +203,19 @@ export async function findNearDuplicate(
   // supersedes" — which would disarm the tripwire — and the calibration log
   // below would otherwise write a pattern's description into jarilo.log, where
   // only its name may ever appear.
-  const mustNot = [...PATTERN_TAGS, ...(filters?.excludeTags ?? [])]
+  const mustNot: Array<Record<string, unknown>> = [...PATTERN_TAGS, ...(filters?.excludeTags ?? [])]
     .map((tag) => ({ key: 'tags', match: { value: tag } }));
+  // Private projects, for a caller that will QUOTE the match to a session:
+  // memory_save names its near-duplicate and offers to replace it. A record the
+  // session may not be shown is no match at all. Consolidation and the goal
+  // match leave this unset and compare with everything.
+  if (filters?.visibleTo !== undefined) {
+    const hidden = hiddenProjectTags(filters.visibleTo);
+    if (hidden.length) {
+      mustNot.push({ must: [{ key: 'tags', match: { any: hidden } }], must_not: [{ key: 'tags', match: { value: RELEASED_TAG } }] });
+      mustNot.push({ key: 'project', match: { any: hidden.map((tag) => tag.slice('project:'.length)) } });
+    }
+  }
   // For a caller whose memory must not be judged a duplicate of one of these.
   // See consolidateSession: what the session said is not a duplicate of what a
   // page said.

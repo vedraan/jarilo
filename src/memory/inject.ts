@@ -251,7 +251,9 @@ function trimContent(content: string, max = 140): string {
  * project's name. The id stays, and so do the dates the staleness is read from.
  */
 function concealGoal(goal: Memory): Memory {
-  return { ...goal, content: 'A goal in a private project', tags: ['goal:active', 'project:private'], snippet: undefined };
+  // No id either. The id of a goal is a handle: memory_goal updates the goal it
+  // names, and this line is an invitation to do something about it.
+  return { ...goal, id: 'not shown here', content: 'A goal in a private project', tags: ['goal:active', 'project:private'], snippet: undefined };
 }
 
 /** Name of the first project tag, for labelling a goal outside the current project. */
@@ -551,6 +553,7 @@ export async function gatherContext(
   topK = 20,
   project?: string,
   consolidate = true,
+  sessionProject?: string | null,
 ): Promise<ContextParts> {
   // ── Step 1: Auto-consolidate from previous sessions ──
   // Promote THEN prune, sequentially. Order matters: the rescue path in
@@ -575,7 +578,10 @@ export async function gatherContext(
   // Everything gathered below is for showing, so everything is filtered — inside
   // the query where there is one, and once more as the last line for what
   // arrives through links.
-  const visibleTo = project ?? null;
+  // The SESSION's project where the caller knows it, and not the one the
+  // context is built around: memory_load takes a `project` parameter, and what
+  // a session may be shown must not depend on a name it can simply say.
+  const visibleTo = sessionProject !== undefined ? sessionProject : (project ?? null);
   const hiddenTags = hiddenProjectTags(visibleTo);
   const shown = <T extends { memory: Memory }>(results: T[]): T[] =>
     (hiddenTags.length ? results.filter((r) => !hiddenFrom(visibleTo, r.memory, hiddenTags)) : results);
@@ -1078,8 +1084,9 @@ export async function buildContextWindow(
   sessionQuery: string,
   topK = 20,
   project?: string,
+  sessionProject?: string | null,
 ): Promise<string> {
-  return renderFull(await gatherContext(sessionQuery, topK, project, true));
+  return renderFull(await gatherContext(sessionQuery, topK, project, true, sessionProject));
 }
 
 export interface ContextBundle {
@@ -1147,6 +1154,12 @@ export interface BundleOptions {
   consolidate?: boolean;
   /** Compact budget in bytes. Defaults to JARILO_COMPACT_BUDGET, then 8000. */
   budgetBytes?: number;
+  /**
+   * The project of the session being served, when it is not `project` — the
+   * memory_load tool, whose `project` is a parameter. Decides what private
+   * projects' records may be shown; `null` is a session with no project.
+   */
+  sessionProject?: string | null;
 }
 
 /**
@@ -1163,7 +1176,7 @@ export async function buildContextBundle(
   opts: BundleOptions = {},
 ): Promise<ContextBundle> {
   const [parts, patterns] = await Promise.all([
-    gatherContext(sessionQuery, topK, project, opts.consolidate ?? true),
+    gatherContext(sessionQuery, topK, project, opts.consolidate ?? true, opts.sessionProject),
     patternsSnapshot(),
   ]);
   return {

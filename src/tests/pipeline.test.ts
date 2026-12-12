@@ -7875,9 +7875,9 @@ async function testPrivateProjectInjection() {
       "a session in another project is shown none of a private project's core memories, context, episodes or goal text");
     assert(holds(elsewhere, 'published on Fridays') && holds(elsewhere, 'lists six volunteers') && elsewhere.full.includes('Sorted the plover roster'),
       "and all of its own: the private project's records took none of its places");
-    assert(elsewhere.full.includes(`- [private] A goal in a private project — 10 days without progress (id: ${goal.id})`)
-      && elsewhere.compact.includes(goal.id),
-      'a stalled goal of a private project is still on the board elsewhere, as a line without its text or its project');
+    assert(elsewhere.full.includes('- [private] A goal in a private project — 10 days without progress (id: not shown here)')
+      && elsewhere.compact.includes('A goal in a private project') && !elsewhere.full.includes(goal.id) && !elsewhere.compact.includes(goal.id),
+      'a stalled goal of a private project is still on the board elsewhere, as a line without its text, its project, or an id that could be used on it');
 
     const own = await bundleFor('example-private');
     assert(holds(own, 'written every evening') && holds(own, 'locked appendix') && own.full.includes('about a hard week')
@@ -8042,6 +8042,64 @@ async function testPrivateProjectOperator() {
     if (savedDeclared === undefined) delete process.env.JARILO_PRIVATE_PROJECTS;
     else process.env.JARILO_PRIVATE_PROJECTS = savedDeclared;
     await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
+  }
+}
+
+// ── Private projects: names and handles ─────────────────────────────
+
+async function testPrivateProjectHandles() {
+  console.log("\n[scope] Private projects: a session cannot name its way in, and an id is not a way in either");
+
+  const { runAsOwner } = await import('../owner.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const savedDeclared = process.env.JARILO_PRIVATE_PROJECTS;
+  const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  const mk = (content: string, extra: Record<string, unknown>) => as('prh-ann', () => storeMemory({
+    content, tier: 'mid', sessionId: 's-prhtest', importance: 0.7, tags: ['project:example-private'], ...extra,
+  } as Parameters<typeof storeMemory>[0]));
+  const tool = (name: string, args: Record<string, unknown>) => as('prh-ann', () => callTool(name, args));
+  const payloadOf = async (id: string) =>
+    ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
+
+  try {
+    process.env.JARILO_PRIVATE_PROJECTS = 'example-private';
+    await mk('The pipit ledger has a second key in the blue box.', { tier: 'long', importance: 0.95 });
+    const quoted = await mk('The pipit ledger is closed on the last Friday.', {});
+    const goal = await mk('Finish the pipit ledger audit by June.', {
+      tags: ['goal:active', 'project:example-private'], extraPayload: { createdAt: tenDaysAgo },
+    });
+
+    // ── saying the project's name ──
+    const named = await tool('memory_load', { currentTask: 'the pipit ledger', project: 'example-private' });
+    const bundled = await tool('memory_load', { currentTask: 'the pipit ledger', project: 'example-private', format: 'bundle' });
+    assert(!named.text.includes('blue box') && !named.text.includes('last Friday') && !named.text.includes('pipit ledger audit')
+      && !bundled.text.includes('blue box') && !bundled.text.includes('last Friday') && !bundled.text.includes('pipit ledger audit'),
+      "memory_load asked for a private project BY NAME, from a session elsewhere, shows none of it — in either format");
+    assert(named.text.includes('A goal in a private project') && !named.text.includes(goal.id) && !bundled.text.includes(goal.id),
+      'and the line that stands for its stalled goal carries no id');
+
+    // ── an id is not a way in ──
+    const forced = await tool('memory_goal', { goalId: goal.id, description: 'Overwritten from outside.', status: 'active' });
+    assert(forced.isError && forced.text.includes('private project') && (await payloadOf(goal.id))?.content === 'Finish the pipit ledger audit by June.',
+      `memory_goal does not change a private project's goal from a session elsewhere, even given its id (${forced.text.slice(0, 50)})`);
+
+    const alike = await tool('memory_save', { content: 'The pipit ledger is closed on the last Friday!', tier: 'mid', tags: ['project:example-open'] });
+    assert(alike.text.startsWith('Memory saved: ') && !alike.text.includes(quoted.id) && !alike.text.includes('Near-duplicate'),
+      `a save that reads like a private record is simply saved: no notice quoting that record, no offer to replace it (${alike.text.slice(0, 40)})`);
+
+    const replacing = await tool('memory_save', {
+      content: 'The pipit ledger is closed on the first Monday.', tier: 'mid', tags: ['project:example-open'], supersedes: [quoted.id],
+    });
+    assert(replacing.text.startsWith('Memory saved: ') && !replacing.text.includes(`superseded: ${quoted.id}`)
+      && Number((await payloadOf(quoted.id))?.confidence) > 0,
+      'and supersedes does not retire a private record from outside its project, whoever knows the id');
+  } finally {
+    if (savedDeclared === undefined) delete process.env.JARILO_PRIVATE_PROJECTS;
+    else process.env.JARILO_PRIVATE_PROJECTS = savedDeclared;
+    const left = await qdrant.scroll(TEST_COLLECTION, {
+      filter: { must: [{ key: 'owner', match: { value: 'prh-ann' } }] }, limit: 200, with_payload: false, with_vector: false,
+    });
+    if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
   }
 }
 
@@ -8338,6 +8396,7 @@ async function main() {
     await testPrivateProjectInjection();
     await testPrivateProjectTools();
     await testPrivateProjectOperator();
+    await testPrivateProjectHandles();
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,

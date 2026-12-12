@@ -185,6 +185,25 @@ const VERSION = (JSON.parse(readFileSync(new URL('../../package.json', import.me
  */
 export function buildServer(opts: BuildServerOptions = {}): McpServer {
   const { defaultProject } = opts;
+
+  /**
+   * Is this record one the calling session may not be shown — a record of a
+   * private project other than the session's own? An id is a handle, and a
+   * handle that reached a tool call must not work where the record is hidden.
+   */
+  const hiddenHere = async (id: string): Promise<boolean> => {
+    let point: { payload?: Record<string, unknown> | null } | undefined;
+    try {
+      [point] = await db.retrieve({ ids: [id], with_payload: true, with_vector: false });
+    } catch {
+      return false; // not an id the store knows how to look up: nothing to hide
+    }
+    const p = (point?.payload ?? {}) as Record<string, unknown>;
+    return hiddenFrom(sessionProjectOf(defaultProject) ?? null, {
+      tags: Array.isArray(p.tags) ? (p.tags as string[]) : [],
+      project: typeof p.project === 'string' ? p.project : undefined,
+    });
+  };
   const server = new McpServer(
     { name: 'jarilo', version: VERSION },
     {
@@ -293,7 +312,11 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       // consolidating — a deliberate mid-session memory_load may be the only
       // maintenance a tool-only session ever runs.
       if (format === 'bundle') {
-        const bundle = await buildContextBundle(currentTask, 20, resolvedProject, { consolidate: false });
+        // What is SHOWN is decided by the session's own project, not by the
+        // `project` parameter: any session can say a name.
+        const bundle = await buildContextBundle(currentTask, 20, resolvedProject, {
+          consolidate: false, sessionProject: sessionProjectOf(defaultProject) ?? null,
+        });
         log.info('memory_load returning bundle', {
           compactLength: bundle.compact.length,
           fullLength: bundle.full.length,
@@ -312,7 +335,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         };
       }
 
-      const context = await buildContextWindow(currentTask, 20, resolvedProject);
+      const context = await buildContextWindow(currentTask, 20, resolvedProject, sessionProjectOf(defaultProject) ?? null);
       log.info('memory_load returning', { contextLength: context.length, project: resolvedProject });
       return { content: [{ type: 'text' as const, text: context }] };
     },
@@ -359,7 +382,11 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       await ensureCollection();
       // Which of the named ids are the caller's own: only those are replaced, and
       // only those are reported as replaced.
-      const replaced = supersedes?.length ? (await db.ownedIds([...new Set(supersedes)])).map(String) : [];
+      const owned = supersedes?.length ? (await db.ownedIds([...new Set(supersedes)])).map(String) : [];
+      // ...and that are not records of a private project this session may not
+      // be shown: knowing an id is not being in the project.
+      const replaced: string[] = [];
+      for (const id of owned) if (!(await hiddenHere(id))) replaced.push(id);
 
       // Refused before anything is embedded or written: a pattern changes only
       // through memory_pattern, and a half-applied call would still have stored
@@ -381,7 +408,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       // An explicit supersedes is a declared update: the new content is meant to
       // resemble what it replaces, so the duplicate check would only block it.
       if (!supersedes?.length) {
-        const duplicate = await findNearDuplicate(embedding);
+        const duplicate = await findNearDuplicate(embedding, undefined, { visibleTo: sessionProjectOf(defaultProject) ?? null });
         if (duplicate) {
           // Byte-identical content carries no new information — nothing to record
           // but the fact that this memory came up again.
@@ -434,7 +461,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         sentiment: sentiment as Memory['sentiment'],
         temporalRef,
         snippet,
-        supersedes,
+        supersedes: supersedes?.length ? replaced : supersedes,
         // Saved by the session's model, not extracted. The pipeline decides
         // later, from the transcript, whether it followed an outside read.
         origin: 'tool',
@@ -803,6 +830,15 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       await ensureCollection();
 
       if (goalId) {
+        // A goal of a private project is changed from that project's sessions.
+        // Elsewhere it is a line with no text and no id; an id that reached this
+        // call anyway does not open it.
+        if (await hiddenHere(goalId)) {
+          return {
+            content: [{ type: 'text' as const, text: 'That goal belongs to a private project. Open a session in that project to change it.' }],
+            isError: true,
+          };
+        }
         const updated = await updateGoal({ goalId, status, description, progress });
         if (!updated) {
           return {
