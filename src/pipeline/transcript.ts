@@ -77,6 +77,11 @@ export interface SlicedMessage {
    *               session and before the user next typed
    */
   external?: 'pasted' | 'derived';
+  /**
+   * A user-role text that came in the same entry as a tool result: it is kept
+   * as conversation, and it is not something the user typed.
+   */
+  untyped?: true;
 }
 
 export interface TranscriptSlice {
@@ -415,7 +420,9 @@ export function sliceTranscript(path: string, afterLine = 0): TranscriptSlice {
       // result rather than something typed.
       tainted = pasted.length > 0 ? 'paste' : hasToolResult ? tainted : false;
       if (!emit) continue;
-      if (typed) messages.push({ role, text: clip(typed), line: lineNo });
+      if (typed) {
+        messages.push({ role, text: clip(typed), line: lineNo, ...(hasToolResult ? { untyped: true as const } : {}) });
+      }
       for (const block of pasted) {
         messages.push({ role, text: clip(block), line: lineNo, external: 'pasted' });
       }

@@ -34,7 +34,7 @@ import { join } from 'node:path';
 import { ensureCollection, searchByEmbedding, getMemoriesByTag, promoteMemories, pruneMemories } from '../memory/store.js';
 import { embed } from '../memory/embeddings.js';
 import { consolidateSession, type ExtractedMemory } from '../memory/consolidation.js';
-import { updateGoal } from '../memory/goals.js';
+import { updateGoal, createOrUpdateGoal } from '../memory/goals.js';
 import { closeRedis } from '../cache/redis.js';
 import { db } from '../memory/db.js';
 import { createLogger } from '../logger.js';
@@ -45,7 +45,7 @@ import { followPublished } from '../memory/team.js';
 import { strictWhenShared } from '../identity.js';
 import { asSeenBy, declaredProjectTags, isProjectName, privateProjectAt, privateProjects, sameDomain } from '../scope.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
-import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
+import { sliceTranscript, isTrivial, type SlicedMessage, type TranscriptSlice } from './transcript.js';
 import { DUPLICATE_SIMILARITY } from '../types/memory.js';
 import {
   buildExtractionPrompt,
@@ -820,6 +820,82 @@ async function applyGoalUpdates(
   return applied;
 }
 
+// ─── Stated goals ───────────────────────────────────────────────────
+
+/** Shortest quote that counts as evidence that the user stated a goal. */
+const GOAL_QUOTE_MIN = 12;
+/** Longest description a proposed goal may have. */
+const GOAL_DESCRIPTION_MAX = 500;
+/** Goals one run may take from its proposals. */
+const NEW_GOALS_PER_RUN = 2;
+
+/** How a quote and what the user typed are compared: spacing and case aside. */
+const comparable = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowerCase();
+
+/**
+ * Which proposed goals count. The model proposes; this decides.
+ *
+ * The evidence is a quote that occurs in one message the USER typed in this
+ * slice — not in pasted text, not in anything the assistant wrote, not in text
+ * that rode on a tool result. A description that names a signalled pattern is
+ * refused like a fact that does: a tripwire causes no write.
+ *
+ * @returns The descriptions to create, at most NEW_GOALS_PER_RUN.
+ */
+function statedGoals(
+  proposals: ExtractionOutput['newGoals'],
+  messages: SlicedMessage[],
+  fromSignal: (text: string) => boolean,
+): string[] {
+  if (!Array.isArray(proposals)) return [];
+
+  const typed = messages
+    .filter((m) => m.role === 'user' && !m.external && !m.untyped)
+    // The slicer's own mark on a long message is not something the user typed.
+    .map((m) => comparable(m.text.replace(/…\[truncated\]$/, '')));
+
+  const accepted: string[] = [];
+  for (const proposal of proposals) {
+    if (accepted.length === NEW_GOALS_PER_RUN) break;
+    const description = typeof proposal?.description === 'string' ? proposal.description.trim() : '';
+    const quote = typeof proposal?.quote === 'string' ? comparable(proposal.quote) : '';
+    if (!description || description.length > GOAL_DESCRIPTION_MAX || fromSignal(description)) continue;
+    if (quote.length < GOAL_QUOTE_MIN || !typed.some((text) => text.includes(quote))) continue;
+    accepted.push(description);
+  }
+
+  // A count only: a dropped proposal is model-authored text.
+  const dropped = proposals.length - accepted.length;
+  if (dropped) log.warn('proposed goals dropped', { dropped });
+  return accepted;
+}
+
+/**
+ * Create the goals that count, through the door memory_goal uses: a restated
+ * goal of the session's domain is folded into the one it restates, and never
+ * stored beside it.
+ *
+ * @returns How many are new records.
+ */
+async function createStatedGoals(descriptions: string[], project: string): Promise<number> {
+  const here = isProjectName(project) ? project : null;
+  let created = 0;
+  for (const description of descriptions) {
+    try {
+      const goal = await createOrUpdateGoal({
+        description,
+        status: 'active',
+        tags: ['goal:active', ...(here ? [`project:${here}`] : [])],
+        sessionProject: here,
+      });
+      if (goal.created) created++;
+    } catch (err) {
+      log.warn('goal create failed', { error: err instanceof Error ? err.message : err });
+    }
+  }
+  return created;
+}
+
 // ─── Pattern outcomes ───────────────────────────────────────────────
 
 /**
@@ -918,6 +994,8 @@ export interface ProcessResult {
   counts: ArbitrationCounts;
   episodeId?: string;
   goalsUpdated: number;
+  /** Goals this run created from what the user stated. A folded restatement is not one. */
+  goalsNew: number;
   /** Pattern signals recorded on the episode (v0.4). */
   patternOutcomes: number;
   /** Facts taken from outside content, or 'failed' when that pass threw. */
@@ -979,7 +1057,7 @@ export async function processSession(
     // two-message increments, three "trivial" runs, nothing stored). Left
     // pending, the next run slices them together with whatever came after.
     // Re-slicing a short tail is a file read; it costs no model call.
-    return { status: 'trivial', extracted: 0, counts: empty, goalsUpdated: 0, patternOutcomes: 0, external: 0, saved, demoted, state: 0 };
+    return { status: 'trivial', extracted: 0, counts: empty, goalsUpdated: 0, goalsNew: 0, patternOutcomes: 0, external: 0, saved, demoted, state: 0 };
   }
 
   await ensureCollection();
@@ -1080,10 +1158,9 @@ export async function processSession(
   // down a fact about something "scoped", and a dropped fact is unrecoverable.
   const namePatterns = [...new Set(slice.patternSignals)]
     .map((name) => new RegExp(`(?<![a-z0-9-])${name}(?![a-z0-9-])`, 'i'));
-  const facts = namePatterns.length
-    ? extractedFacts.filter((f) => !f.content.includes('Jarilo pattern signal')
-      && !namePatterns.some((re) => re.test(f.content)))
-    : extractedFacts;
+  const fromSignal = (text: string): boolean => namePatterns.length > 0
+    && (text.includes('Jarilo pattern signal') || namePatterns.some((re) => re.test(text)));
+  const facts = extractedFacts.filter((f) => !fromSignal(f.content));
   if (facts.length !== extractedFacts.length) {
     log.warn('facts derived from pattern signals dropped', { dropped: extractedFacts.length - facts.length });
   }
@@ -1091,6 +1168,14 @@ export async function processSession(
   const arbitrated = await arbitrate(facts, deps.runArbitration, isProjectName(entry.project) ? entry.project : null);
   const { counts } = arbitrated;
   const memories = stampProject(stripReservedTags(arbitrated.memories), entry.project);
+
+  // From the session's own pass only: what the outside pass returns under this
+  // name is never read. Created before the updates are applied, so that where a
+  // restatement folds into a goal the session also closed, closed wins.
+  const goalsNew = await createStatedGoals(
+    statedGoals(extraction.newGoals, slice.messages, fromSignal),
+    entry.project,
+  );
 
   const goalsUpdated = extraction.goalUpdates?.length
     ? await applyGoalUpdates(extraction.goalUpdates, new Set(activeGoals.map((g) => g.id)))
@@ -1109,7 +1194,7 @@ export async function processSession(
       log.info('pattern outcomes not recorded: no episode', { signals: patternOutcomes.length });
     }
     writeState(entry.sessionId, slice.lastLine);
-    return { status: 'empty', extracted: facts.length, counts, goalsUpdated, patternOutcomes: 0, external, ...toolWrites, state: 0 };
+    return { status: 'empty', extracted: facts.length, counts, goalsUpdated, goalsNew, patternOutcomes: 0, external, ...toolWrites, state: 0 };
   }
 
   const episode = extraction.episode;
@@ -1136,6 +1221,7 @@ export async function processSession(
     counts,
     episodeId: result.episodeId,
     goalsUpdated,
+    goalsNew,
     patternOutcomes: result.episodeId ? patternOutcomes.length : 0,
     external,
     ...toolWrites,
@@ -1442,7 +1528,7 @@ async function runEntry(
     logLine(
       `${label} session=${entry.sessionId} status=${result.status} extracted=${result.extracted} ` +
       `add=${result.counts.add} update=${result.counts.update} delete=${result.counts.delete} ` +
-      `noop=${result.counts.noop} goals=${result.goalsUpdated} patterns=${result.patternOutcomes} external=${result.external} saved=${result.saved} demoted=${result.demoted} state=${result.state} ` +
+      `noop=${result.counts.noop} goals=${result.goalsUpdated} goals_new=${result.goalsNew} patterns=${result.patternOutcomes} external=${result.external} saved=${result.saved} demoted=${result.demoted} state=${result.state} ` +
       `episode=${result.episodeId ?? 'none'} project=${entry.project}${entry.owner ? ` owner=${entry.owner}` : ''}`,
     );
 

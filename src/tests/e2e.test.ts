@@ -162,6 +162,24 @@ async function waitFor(done: () => boolean, timeoutMs: number): Promise<boolean>
   return done();
 }
 
+/** One `## heading` section of what the hook injected into a session, from its transcript. */
+function injectedSection(sessionId: string, heading: string): string {
+  let transcript = '';
+  try {
+    transcript = readFileSync(join(homedir(), '.claude', 'projects', work.replace(/[^A-Za-z0-9]/g, '-'), `${sessionId}.jsonl`), 'utf8');
+  } catch {
+    return '';
+  }
+  const injected = transcript.split('\n').filter(Boolean).flatMap((line) => {
+    const { attachment } = JSON.parse(line) as { attachment?: { type?: string; content?: unknown } };
+    return attachment?.type === 'hook_additional_context' ? [attachment.content].flat().map(String) : [];
+  }).join('\n');
+  const start = injected.indexOf(`## ${heading}\n`);
+  if (start === -1) return '';
+  const end = injected.indexOf('\n## ', start + 1);
+  return injected.slice(start, end === -1 ? undefined : end);
+}
+
 async function storedPoints(): Promise<Array<Record<string, unknown>>> {
   const res = await fetch(`${QDRANT_URL}/collections/${COLLECTION}/points/scroll`, {
     method: 'POST',
@@ -264,8 +282,29 @@ async function main() {
   assert(logLines().some((l) => l.includes(' inject pattern=example-e2e cue=1')),
     'its cue in the first prompt of a session was detected by the hook');
 
-  // ── 5. None of it reached the real store's pipeline ──
-  console.log('\n[5] The real home is untouched');
+  // ── 5. A goal the user states in conversation is a goal ──
+  console.log('\n[5] A stated goal reaches Active Goals');
+  const goalTurns = [
+    'My goal for this month is to have the importer handle malformed rows without stopping. Acknowledge in one sentence.',
+    'For nimbus: the importer reads CSV exports from the warehouse system. Acknowledge in one sentence.',
+    'Also for nimbus: the importer runs every night at 02:00. Acknowledge in one sentence.',
+  ];
+  const stated = await claude(
+    ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'],
+    goalTurns.map((content) => JSON.stringify({ type: 'user', message: { role: 'user', content } })).join('\n') + '\n',
+  );
+  const goalSession = /"session_id":"([0-9a-f-]{36})"/.exec(stated.stdout)?.[1] ?? '';
+  sessionIds.push(goalSession);
+  await waitFor(() => runLines(goalSession).some((l) => /status=(stored|empty|failed)/.test(l)), 300_000);
+  const goalRun = runLines(goalSession).pop() ?? '(no run line)';
+  const next = await ask('Reply with the single word: ready.');
+  sessionIds.push(next.sessionId);
+  const activeGoals = injectedSection(next.sessionId, 'Active Goals');
+  assert(/malformed rows/i.test(activeGoals),
+    `the stated goal is listed under Active Goals in the next session (${goalRun.slice(25, 200)}; section: ${JSON.stringify(activeGoals.slice(0, 300))})`);
+
+  // ── 6. None of it reached the real store's pipeline ──
+  console.log('\n[6] The real home is untouched');
   let realLog = '';
   try {
     realLog = readFileSync(join(homedir(), '.jarilo', 'pipeline.log'), 'utf8');

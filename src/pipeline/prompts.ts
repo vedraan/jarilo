@@ -36,6 +36,11 @@ export interface ExtractionOutput {
     status: 'active' | 'completed' | 'abandoned';
   }>;
   /**
+   * Goals the model says the user stated. A proposal only: processSession
+   * decides which count, against the words the user typed.
+   */
+  newGoals?: Array<{ description: string; quote: string }>;
+  /**
    * Whether the conversation engaged with each pattern signal (v0.4). Asked
    * for only when the slice carries signal notes; names outside those notes
    * are dropped in code.
@@ -144,13 +149,15 @@ Return ONLY a JSON object, no prose before or after, in exactly this shape:
   },
   "goalUpdates": [
     { "goalId": "uuid copied verbatim from the ACTIVE GOALS section above", "progress": "what moved", "status": "active" | "completed" | "abandoned" }
-  ]${signals.schema}
+  ],
+  "newGoals": [ { "description": "the goal, self-contained", "quote": "the user's own words, copied exactly" } ]${signals.schema}
 }
 
 Rules for facts:
 - Each fact must stand alone. A reader with no access to this transcript must understand it. Never write "the bug we fixed" or "as discussed above" — name the thing.
 - At most 2 sentences each. Prefer specific over comprehensive: 5 facts that will matter in a month beat 20 that restate the session.
 - Deduplicate within your own list. Do not emit two facts that say the same thing at different lengths.
+- A goal you put under newGoals is not also a fact.
 - Do NOT record: what files you read, routine tool usage, transient command output, or anything a reader could recover from the repository or git history. Record decisions, constraints, preferences, causes, and conclusions.
 - If the session itself later corrected or reversed something, record only where it ended — never the version that was abandoned.
 - tier: "short" = task context that stops mattering this week; "mid" = project knowledge, architecture, active decisions, open problems; "long" = durable facts about the user, their preferences, their way of working. Bias to "mid". Use "long" only for user-level facts that will still be true next year.
@@ -167,6 +174,12 @@ Rules for goalUpdates:
 - Only for goals listed in the ACTIVE GOALS section above, and only when this session actually moved one of them. Progress means something changed: work done, a blocker hit, the goal finished or abandoned. Merely mentioning a goal is not progress.
 - The goalId must be copied character-for-character from that section. If there is no ACTIVE GOALS section, or no listed goal moved, return an empty list. Never invent an id, never guess, and never identify a goal by its description alone — an id that is not in the list above will be discarded.
 - Omit the key entirely if there is nothing to report.
+
+Rules for newGoals:
+- Only when the USER states a goal or a commitment of their own in this transcript, in their own words: something they intend to achieve, with or without a date. Not a task being done in this session, not a step of a plan, not something the assistant proposed (unless the user then adopted it in their own words), not anything from pasted or fetched material.
+- "quote" is a passage copied character-for-character from what the user wrote, long enough to show the intent (one sentence is enough). No quote, no goal.
+- If the goal is one already listed under ACTIVE GOALS, do not repeat it here: report movement through goalUpdates.
+- Omit the key when there is nothing. Expect this to be rare: most sessions state none.
 ${signals.rules}
 Transcript:
 ---
