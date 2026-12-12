@@ -43,6 +43,7 @@ import { isMain } from '../is-main.js';
 import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { followPublished } from '../memory/team.js';
 import { strictWhenShared } from '../identity.js';
+import { isProjectName, privateProjects } from '../scope.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
 import {
@@ -373,6 +374,7 @@ export async function arbitrate(
   runArbitration: (prompt: string) => Promise<ArbitrationVerdict[]>,
 ): Promise<{ memories: ExtractedMemory[]; counts: ArbitrationCounts }> {
   const counts: ArbitrationCounts = { add: 0, update: 0, delete: 0, noop: 0 };
+  const privateTags = privateProjects().map((name) => `project:${name}`);
   const memories: ExtractedMemory[] = [];
 
   if (!candidates.length) return { memories, counts };
@@ -418,6 +420,7 @@ export async function arbitrate(
         tier: n.memory.tier,
         score: n.score,
         external: n.memory.origin === 'external',
+        tags: n.memory.tags,
       })),
     });
   }
@@ -559,8 +562,14 @@ export async function arbitrate(
       // (memory_save with supersedes), never as a side effect. Since the calls
       // were split, a candidate in the session's own words is not shown external
       // memories and cannot name one here; the rule stays as the last line.
+      // An update onto a record of a private project stays in that project,
+      // whichever session wrote it: the merged text is that record's text too,
+      // and the new fact's own tags may name another project only.
+      const kept = (candidate.neighbors.find((n) => n.id === verdict.targetId)?.tags ?? [])
+        .filter((tag) => privateTags.includes(tag));
       memories.push({
         ...base,
+        tags: kept.length ? [...new Set([...base.tags, ...kept])] : base.tags,
         content: verdict.content,
         supersedes: [verdict.targetId],
         origin: externalTargets.has(verdict.targetId) ? 'external' : origin,
@@ -595,6 +604,27 @@ const RESERVED_FACT_TAG_PREFIXES = ['goal:', 'pattern:', 'scope:'];
 
 const isReservedFactTag = (tag: unknown): boolean =>
   typeof tag === 'string' && RESERVED_FACT_TAG_PREFIXES.some((prefix) => tag.startsWith(prefix));
+
+/**
+ * Every fact a session leaves carries that session's project, written by code.
+ *
+ * The extraction prompt asks the model for the tag, and a fact without one —
+ * from a private project's session — would be shown in every project. A fact
+ * the model filed under ANOTHER project stays there, since sessions do report
+ * on other projects; unless this session's project is private, in which case it
+ * carries this one as well: nothing said in a private project's session leaves
+ * it by being filed elsewhere.
+ */
+function stampProject(memories: ExtractedMemory[], project: string): ExtractedMemory[] {
+  if (!isProjectName(project)) return memories;
+  const own = `project:${project}`;
+  const isPrivate = privateProjects().includes(project);
+  return memories.map((memory) => {
+    if (memory.tags.includes(own)) return memory;
+    const filedElsewhere = memory.tags.some((tag) => tag.startsWith('project:'));
+    return filedElsewhere && !isPrivate ? memory : { ...memory, tags: [...memory.tags, own] };
+  });
+}
 
 /**
  * Strip reserved tags from what arbitration decided to store, ADD and UPDATE
@@ -910,7 +940,7 @@ export async function processSession(
   const external: ProcessResult['external'] = outsideFailed ? 'failed' : facts.filter((f) => f.external).length;
   const arbitrated = await arbitrate(facts, deps.runArbitration);
   const { counts } = arbitrated;
-  const memories = stripReservedTags(arbitrated.memories);
+  const memories = stampProject(stripReservedTags(arbitrated.memories), entry.project);
 
   const goalsUpdated = extraction.goalUpdates?.length
     ? await applyGoalUpdates(extraction.goalUpdates, new Set(activeGoals.map((g) => g.id)))
@@ -944,6 +974,7 @@ export async function processSession(
     turningPoints: episode?.turningPoints,
     surprises: episode?.surprises,
     patternOutcomes: patternOutcomes.length ? patternOutcomes : undefined,
+    project: isProjectName(entry.project) ? entry.project : undefined,
   });
 
   writeState(entry.sessionId, slice.lastLine);

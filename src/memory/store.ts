@@ -464,6 +464,7 @@ export async function storeEpisode(input: {
   turningPoints?: string[];
   surprises?: string[];
   patternOutcomes?: Array<{ name: string; engaged: boolean }>;
+  project?: string;
 }): Promise<Episode> {
   const now = new Date().toISOString();
   const embedding = await embed(input.summary, 'document');
@@ -487,6 +488,7 @@ export async function storeEpisode(input: {
     turningPoints: input.turningPoints,
     surprises: input.surprises,
     patternOutcomes: input.patternOutcomes?.length ? input.patternOutcomes : undefined,
+    project: input.project || undefined,
   };
 
   await db.upsert({
@@ -516,6 +518,7 @@ export async function storeEpisode(input: {
           // Written only when something fired, so an episode from a session
           // without signals has exactly the payload it had before v0.4.
           ...(episode.patternOutcomes ? { patternOutcomes: episode.patternOutcomes } : {}),
+          ...(episode.project ? { project: episode.project } : {}),
         },
       },
     ],
@@ -596,6 +599,7 @@ export async function searchEpisodes(
         turningPoints: p.turningPoints as string[] | undefined,
         surprises: p.surprises as string[] | undefined,
         patternOutcomes: hydrateOutcomes(p.patternOutcomes),
+        project: typeof p.project === 'string' ? p.project : undefined,
       },
       score: point.score ?? 0,
     };
@@ -703,6 +707,7 @@ export async function getRecentEpisodes(limit = 3): Promise<Episode[]> {
       turningPoints: p.turningPoints as string[] | undefined,
       surprises: p.surprises as string[] | undefined,
       patternOutcomes: hydrateOutcomes(p.patternOutcomes),
+      project: typeof p.project === 'string' ? p.project : undefined,
     };
   });
 

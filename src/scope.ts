@@ -70,6 +70,14 @@ export function privateProjects(): string[] {
 }
 
 /**
+ * A project name that can stand in a tag. `unknown` is what a session with no
+ * project is called, and it names none.
+ */
+export function isProjectName(name: unknown): name is string {
+  return typeof name === 'string' && PROJECT_PATTERN.test(name) && name !== 'unknown';
+}
+
+/**
  * The project tags a session in `sessionProject` must not be shown: those of
  * every private project but its own. `null` or undefined is a session whose
  * project is not known, and it is shown none of them.

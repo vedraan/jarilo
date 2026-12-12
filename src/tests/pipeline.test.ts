@@ -7608,6 +7608,90 @@ async function testPrivateProjects() {
   }
 }
 
+// ── Private projects: what is written ───────────────────────────────
+
+async function testPrivateProjectWrites() {
+  console.log('\n[scope] Private projects: the project is written by code — on episodes, on pipeline facts, through an update, and on tool writes');
+
+  const { runAsOwner } = await import('../owner.js');
+  const { consolidateSession } = await import('../memory/consolidation.js');
+  const { getRecentEpisodes } = await import('../memory/store.js');
+  const { projectNameFromPath } = await import('../mcp/server-core.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const savedDeclared = process.env.JARILO_PRIVATE_PROJECTS;
+  const human = (content: string) => ({ type: 'user', origin: { kind: 'human' }, message: { role: 'user', content } });
+  const says = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  const tagsOf = async (id: string) =>
+    (((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.tags as string[] | undefined) ?? [];
+  const mine = () => as('prw-ann', () => getMemoriesByTag('prwtest'));
+  mkdirSync(join(process.env.JARILO_HOME!, 'state'), { recursive: true });
+  const run = (project: string, facts: Array<{ content: string; tags: string[] }>) => as('prw-ann', () => processSession({
+    sessionId: `prw-${project}-${Date.now()}`,
+    transcriptPath: writeFixture(`prw-${project}.jsonl`, [human('How is the siskin index?'), says('Rebuilt.'), human('And the cache?'), says('Warm.')]),
+    cwd: '/tmp/prwtest', project, enqueuedAt: new Date().toISOString(),
+  }, {
+    runExtraction: async () => ({ facts: facts.map((f) => ({ ...f, tier: 'mid' as const, importance: 0.6 })), episode: null }),
+    runArbitration: async () => [],
+  }));
+
+  try {
+    process.env.JARILO_PRIVATE_PROJECTS = 'example-private';
+
+    // ── an episode knows which project's session it narrates ──
+    const narrated = await as('prw-ann', () => consolidateSession({
+      sessionId: 'prw-episode', memories: [], sessionSummary: 'Rebuilt the siskin index and warmed its cache.', project: 'example-private',
+    }));
+    const episodes = await as('prw-ann', () => getRecentEpisodes(5));
+    assert(!!narrated.episodeId && episodes.find((e) => e.id === narrated.episodeId)?.project === 'example-private',
+      'an episode records the project of its session, as a field');
+
+    // ── the pipeline stamps the session's project on what it stores ──
+    await run('example-open', [
+      { content: 'The siskin index is rebuilt every night at two.', tags: ['prwtest'] },
+      { content: 'The linnet exporter moved to the new cluster.', tags: ['prwtest', 'project:example-other'] },
+    ]);
+    const fromOpen = await mine();
+    const untagged = fromOpen.find((m) => m.content.includes('siskin index is rebuilt'));
+    const elsewhere = fromOpen.find((m) => m.content.includes('linnet exporter'));
+    assert(untagged?.tags.includes('project:example-open') === true
+      && elsewhere?.tags.includes('project:example-other') === true && elsewhere.tags.includes('project:example-open') === false,
+      `a fact the model left untagged gets its session's project; one filed under another project stays there (${JSON.stringify(untagged?.tags)} / ${JSON.stringify(elsewhere?.tags)})`);
+    await run('example-private', [{ content: 'The redpoll ledger was closed for the year.', tags: ['prwtest', 'project:example-other'] }]);
+    const fromPrivate = (await mine()).find((m) => m.content.includes('redpoll ledger'));
+    assert(fromPrivate?.tags.includes('project:example-private') === true && fromPrivate.tags.includes('project:example-other') === true,
+      `in a private project's session even a fact filed elsewhere carries the private project too (${JSON.stringify(fromPrivate?.tags)})`);
+
+    // ── an update onto a private record stays private ──
+    const target = await as('prw-ann', () => storeMemory({
+      content: 'The dunlin vault code is rotated monthly.', tier: 'mid', tags: ['prwtest', 'project:example-private'], sessionId: 's-prwtest', importance: 0.6,
+    }));
+    const updated = await as('prw-ann', () => arbitrate(
+      [{ content: 'The dunlin vault code is rotated weekly.', tier: 'mid' as const, tags: ['prwtest', 'project:example-open'], importance: 0.6 }],
+      async () => [{ index: 0, action: 'UPDATE' as const, targetId: target.id, content: 'The dunlin vault code is rotated weekly.' }],
+    ));
+    assert(updated.counts.update === 1 && updated.memories[0]?.tags.includes('project:example-private') === true,
+      `an update onto a record of a private project keeps that project's tag, whichever session wrote it (${JSON.stringify(updated.memories[0]?.tags)})`);
+
+    // ── a tool write in a private project's session ──
+    const here = projectNameFromPath(process.cwd());
+    process.env.JARILO_PRIVATE_PROJECTS = here;
+    const saved = await as('prw-ann', () => callTool('memory_save', {
+      content: 'The whinchat roster is kept on paper.', tier: 'mid', tags: ['prwtest', 'project:example-other'],
+    }));
+    const savedId = /^Memory saved: ([0-9a-f-]{36})/.exec(saved.text)?.[1] ?? '';
+    assert(!!savedId && (await tagsOf(savedId)).includes(`project:${here}`) && (await tagsOf(savedId)).includes('project:example-other'),
+      `a save made in a private project's session carries that project even when it names another (${JSON.stringify(await tagsOf(savedId))})`);
+  } finally {
+    if (savedDeclared === undefined) delete process.env.JARILO_PRIVATE_PROJECTS;
+    else process.env.JARILO_PRIVATE_PROJECTS = savedDeclared;
+    // Everything this owner has: facts, the episode, whatever the runs stored.
+    const left = await qdrant.scroll(TEST_COLLECTION, {
+      filter: { must: [{ key: 'owner', match: { value: 'prw-ann' } }] }, limit: 200, with_payload: false, with_vector: false,
+    });
+    if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
+  }
+}
+
 // ── One version ─────────────────────────────────────────────────────
 
 async function testVersion() {
@@ -7895,6 +7979,7 @@ async function main() {
     await testWholeStoreReads();
     await testVersion();
     await testPrivateProjects();
+    await testPrivateProjectWrites();
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,

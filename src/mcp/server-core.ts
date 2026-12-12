@@ -44,6 +44,7 @@ import { consolidateSession, type ExtractedMemory } from '../memory/consolidatio
 import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/team.js';
 import { callerIsAdmin } from '../owner.js';
 import { db } from '../memory/db.js';
+import { isProjectName, privateProjects } from '../scope.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
@@ -129,16 +130,33 @@ export function resolveProject(
   return explicit ?? detectProject(defaultProject);
 }
 
+/** The project of the session this server runs for, when it has a name that can stand in a tag. */
+function sessionProjectOf(defaultProject?: string): string | undefined {
+  const name = detectProject(defaultProject);
+  return isProjectName(name) ? name : undefined;
+}
+
+/**
+ * What is written in a private project's session always carries that project's
+ * tag, whatever else the tags or a `project` param say: nothing saved there is
+ * filed under another project only, where every session would be shown it.
+ */
+function keepInPrivateProject(tags: string[], defaultProject?: string): string[] {
+  const here = sessionProjectOf(defaultProject);
+  return here && privateProjects().includes(here) && !tags.includes(`project:${here}`) ? [...tags, `project:${here}`] : tags;
+}
+
 /** Ensure a project tag exists in a tag array. Adds `project:{name}` if missing. */
 function ensureProjectTag(tags: string[], project?: string, defaultProject?: string): string[] {
-  const hasProjectTag = tags.some(t => t.startsWith('project:'));
-  if (hasProjectTag) return tags;
+  const kept = keepInPrivateProject(tags, defaultProject);
+  const hasProjectTag = kept.some(t => t.startsWith('project:'));
+  if (hasProjectTag) return kept;
 
   const name = resolveProject(project, defaultProject);
   if (name && name !== 'unknown') {
-    return [...tags, `project:${name}`];
+    return [...kept, `project:${name}`];
   }
-  return tags;
+  return kept;
 }
 
 export interface BuildServerOptions {
@@ -571,7 +589,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       }
       const result = await consolidateSession({
         sessionId,
-        memories: memories.map((m) => ({ ...m, origin: 'tool' as const })) as ExtractedMemory[],
+        memories: memories.map((m) => ({ ...m, tags: keepInPrivateProject(m.tags, defaultProject), origin: 'tool' as const })) as ExtractedMemory[],
+        project: sessionProjectOf(defaultProject),
         sessionSummary,
         keyDecisions,
         newFacts,

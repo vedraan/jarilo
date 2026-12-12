@@ -317,6 +317,14 @@ export interface Episode {
    * nothing fired.
    */
   patternOutcomes?: Array<{ name: string; engaged: boolean }>;
+
+  /**
+   * The project of the session this narrates. A payload FIELD, not a tag: a
+   * `project:` tag would make episodes match project-scoped searches. Absent on
+   * episodes from before projects were recorded, and those are nobody's private
+   * matter as far as code can tell.
+   */
+  project?: string;
 }
 
 export interface MemorySearchResult {

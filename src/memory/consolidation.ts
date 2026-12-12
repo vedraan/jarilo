@@ -59,6 +59,8 @@ export interface ConsolidationInput {
   surprises?: string[];
   /** Pattern signals in the session and whether they were engaged with (v0.4). */
   patternOutcomes?: Array<{ name: string; engaged: boolean }>;
+  /** The project of the session. Recorded on the episode; see Episode.project. */
+  project?: string;
 }
 
 /**
@@ -208,6 +210,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       turningPoints: input.turningPoints,
       surprises: input.surprises,
       patternOutcomes: input.patternOutcomes,
+      project: input.project,
     });
     episodeId = episode.id;
   }
