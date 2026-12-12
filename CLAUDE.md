@@ -69,7 +69,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1233 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1239 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -500,10 +500,15 @@ src/
   are shown — because an UPDATE there stores the MODEL'S content as a trusted memory; one shared
   prompt was where a page's words and a trusted write still met. The outside candidates go in a
   second call, and a verdict counts only for a candidate that was in the call that returned it
-  (indexes stay global, so the filter is one `Set`). The cost: a session fact can no longer
-  merge into or retire an external memory; it is stored beside it. `consolidateSession`'s
-  dedup is unchanged on purpose: a session fact that duplicates an external memory is dropped, which
-  is conservative in the same direction
+  (each call numbers its candidates from 0, as the prompt's example does, and answers are mapped
+  back by position — numbering across both calls made the second start at 3 or 7, and a model
+  that renumbered lost every verdict). A failure of the outside call is caught: its candidates
+  get no verdict and are stored as new. The cost: a session fact can no longer merge into or
+  retire an external memory; it is stored beside it. That REQUIRES `consolidateSession`'s dedup
+  not to judge a non-external memory against external ones (`findNearDuplicate` with
+  `excludeOrigin: 'external'`): with ADD the only verdict left, the dedup dropped the user's
+  correction of what a page said — "30 a minute" against a page's "20" scores 0.998 — and kept
+  the page's. An external fact that repeats anything already stored is still dropped
 - `storeMemory` caps an external memory at the mid tier, `promoteMemories` lets one climb short → mid
   and never to long, and `getPinnedMemories` excludes it. Behaviour keys on `origin === 'external'`
   ONLY: `session`, `tool` and a missing origin (everything stored before origins) are all trusted
@@ -636,7 +641,12 @@ src/
   unhandled rejection instead of dying of it. `/ingest` is limited per owner, in two tiers over
   a ten-minute window: past `JARILO_INGEST_LIMIT` (60) an upload is still stored and queued but
   starts NO extractor — the entry waits for the next sweep — and only past ten times that is it
-  refused (429, `Retry-After`). The first version refused at the limit, and a refused upload is
+  refused (429, `Retry-After`). Two lists per owner, because they bound different things:
+  extractors STARTED (the limit) and uploads TAKEN (ten times it). Counting every upload
+  against the first meant that at a steady rate above the limit nothing was started again
+  until the uploads stopped. The slot for the second is taken BEFORE the body is read and
+  given back if the request fails — counting after that await let any number of concurrent
+  uploads through together. The first version refused at the limit, and a refused upload is
   a session lost: the container hook does not retry, and every container of one operator is one
   owner. A request that fails validation takes no slot; `0` switches the limit off. Uploaded
   transcripts and queue entries are written 0600 in 0700 directories (a mode applies on creation
@@ -674,9 +684,11 @@ src/
   COMPACT view's lines go through `shownContent` — its `clip()` only collapsed newlines, so a
   bare carriage return or a line separator survived in the one rendering that is actually
   injected. `memory_timeline` flattens the date reference (a free string), and fading topics and
-  stale clusters read `shownTags`. A `goal:active` memory whose origin is `external` is filtered
-  out where goals are gathered for injection: it is not a commitment the user made, and it used
-  to be rendered as "You set a goal"
+  stale clusters read `shownTags`. A `goal:active` memory whose origin is `external` is listed
+  WITH its mark in both renderings, skipped by the stale-goal prompts ("You set a goal…"), and
+  not offered to the extraction call — its text was written after an outside read. Hiding it
+  was tried and reverted the same night: `memory_goal` folds a new goal into the hidden record
+  and reports success, so there was no way back
 - Ownership, the second pass. `storeMemory` writes `superseded_by` links only for the ids
   `db.ownedIds` returns, each once, and both tools cap `supersedes` at 100: a link used to be
   written for every id NAMED, which was the hole `memory_link` had just had closed. `ownerClause`
@@ -685,10 +697,16 @@ src/
   BEFORE it demotes the source, so a failure between the two is retried instead of leaving the
   copy unmarked for good. `npm run user -- add` also refuses an id that still has publications
   (`publishedBy`), and an id that begins with `-`
+- A trivial slice still has its tool writes attributed. Attribution needs no model call, and
+  skipping it with the rest left a memory saved after a web read, in a one-exchange session,
+  `tool` — trusted — for good. What remains, and is not closed: a `memory_save` made after an
+  outside read is `tool` until its OWN session is captured, and in that window another
+  session's arbitration can merge it into a trusted memory; the later demotion then finds only
+  the superseded record. See IMPROVEMENTS.md
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1233 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1239 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)

@@ -615,7 +615,9 @@ and no external memory among the neighbours it is shown — because an update
 there is stored, in the model's words, as a trusted memory. Outside facts are
 arbitrated in a second call, and a verdict counts only for a candidate that was
 in the call that returned it. A fact of yours therefore never merges into an
-external memory: it is stored beside it, trusted.
+external memory: it is stored beside it, trusted — also when the two read
+almost alike, as a correction does ("30 a minute" against a page's "20").
+What you said is never dropped as a duplicate of what a page said.
 
 An `external` memory
 
@@ -626,8 +628,8 @@ An `external` memory
   purpose, with `memory_save` and `supersedes`;
 - is capped at the mid tier, is never promoted to long, and is never a Core
   Memory;
-- is never shown as a goal, whatever tags it carries: a goal is a commitment
-  you made;
+- if it carries a goal tag, is listed among the goals with its mark, and is
+  never spoken of as a goal you set;
 - is shown with an `(external)` mark in the injected context and by the search
   tools, with one line saying what the mark means. The directive block in
   `CLAUDE.md` says the same, so re-run the installer after upgrading.
@@ -1013,8 +1015,9 @@ tell who had already been told it.
 - Each upload starts an extraction on the host, so they are limited per person: 60 in ten
   minutes, `JARILO_INGEST_LIMIT`. Past the limit an upload is still stored and queued — nothing
   a session said is dropped — but it waits for the next sweep instead of starting an extraction
-  of its own. Only past ten times the limit is an upload refused. All the containers of one
-  operator count as one person.
+  of its own. The limit counts extractions started, so a steady stream above it is slowed
+  down, not stopped. Only past ten times the limit, counted in uploads, is one refused. All
+  the containers of one operator count as one person.
 - Uploaded transcripts, queue entries and the log are created readable by the gateway's account
   only. A directory that already existed keeps its mode: on a host that ran the gateway before,
   `chmod 700 ~/.jarilo/ingest ~/.jarilo/queue` once.
@@ -1066,7 +1069,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1233 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1239 tests)
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
@@ -1110,7 +1113,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1233 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1239 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)
