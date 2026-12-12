@@ -7692,6 +7692,68 @@ async function testPrivateProjectWrites() {
   }
 }
 
+// ── Private projects: what injection shows ──────────────────────────
+
+async function testPrivateProjectInjection() {
+  console.log("\n[scope] Private projects: injection keeps a private project's memory to its own sessions, and names a stalled goal without its text");
+
+  const { runAsOwner } = await import('../owner.js');
+  const { consolidateSession } = await import('../memory/consolidation.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const savedDeclared = process.env.JARILO_PRIVATE_PROJECTS;
+  const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  const mk = (content: string, extra: Record<string, unknown>) => as('pri-ann', () => storeMemory({
+    content, tier: 'mid', sessionId: 's-pritest', importance: 0.7, tags: [], ...extra,
+  } as Parameters<typeof storeMemory>[0]));
+  const bundleFor = (project: string | undefined) => as('pri-ann', () =>
+    buildContextBundle('the curlew diary and the plover roster', 20, project, { consolidate: false, budgetBytes: 60_000 }));
+  const holds = (bundle: { full: string; compact: string }, text: string) => bundle.full.includes(text) || bundle.compact.includes(text);
+
+  try {
+    process.env.JARILO_PRIVATE_PROJECTS = 'example-private';
+
+    await mk('The curlew diary is written every evening before nine.', { tier: 'long', importance: 0.95, tags: ['project:example-private'] });
+    await mk('The curlew diary has a locked appendix.', { tags: ['project:example-private'] });
+    await mk('The plover roster is published on Fridays.', { tier: 'long', importance: 0.95, tags: ['project:example-open'] });
+    await mk('The plover roster lists six volunteers.', { tags: ['project:example-open'] });
+    const goal = await mk('Finish the curlew diary index by spring.', {
+      tags: ['goal:active', 'project:example-private'], extraPayload: { createdAt: tenDaysAgo },
+    });
+    await as('pri-ann', () => consolidateSession({
+      sessionId: 'pri-open', memories: [], sessionSummary: 'Sorted the plover roster and fixed two names.', project: 'example-open',
+    }));
+    await as('pri-ann', () => consolidateSession({
+      sessionId: 'pri-private', memories: [], sessionSummary: 'Wrote three curlew diary entries about a hard week.', project: 'example-private',
+    }));
+
+    const elsewhere = await bundleFor('example-open');
+    assert(!holds(elsewhere, 'written every evening') && !holds(elsewhere, 'locked appendix') && !holds(elsewhere, 'about a hard week')
+      && !holds(elsewhere, 'Finish the curlew diary index'),
+      "a session in another project is shown none of a private project's core memories, context, episodes or goal text");
+    assert(holds(elsewhere, 'published on Fridays') && holds(elsewhere, 'lists six volunteers') && elsewhere.full.includes('Sorted the plover roster'),
+      "and all of its own: the private project's records took none of its places");
+    assert(elsewhere.full.includes(`- [private] A goal in a private project — 10 days without progress (id: ${goal.id})`)
+      && elsewhere.compact.includes(goal.id),
+      'a stalled goal of a private project is still on the board elsewhere, as a line without its text or its project');
+
+    const own = await bundleFor('example-private');
+    assert(holds(own, 'written every evening') && holds(own, 'locked appendix') && own.full.includes('about a hard week')
+      && own.full.includes('Finish the curlew diary index by spring. (set:'),
+      "the private project's own sessions are shown all of it, as before");
+
+    const nowhere = await bundleFor(undefined);
+    assert(!holds(nowhere, 'written every evening') && !holds(nowhere, 'about a hard week') && !nowhere.full.includes('Finish the curlew diary index'),
+      'a session with no project is not shown it either');
+  } finally {
+    if (savedDeclared === undefined) delete process.env.JARILO_PRIVATE_PROJECTS;
+    else process.env.JARILO_PRIVATE_PROJECTS = savedDeclared;
+    const left = await qdrant.scroll(TEST_COLLECTION, {
+      filter: { must: [{ key: 'owner', match: { value: 'pri-ann' } }] }, limit: 200, with_payload: false, with_vector: false,
+    });
+    if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
+  }
+}
+
 // ── One version ─────────────────────────────────────────────────────
 
 async function testVersion() {
@@ -7980,6 +8042,7 @@ async function main() {
     await testVersion();
     await testPrivateProjects();
     await testPrivateProjectWrites();
+    await testPrivateProjectInjection();
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,

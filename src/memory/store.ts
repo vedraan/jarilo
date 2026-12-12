@@ -56,6 +56,7 @@ function pointToMemory(point: { id: string | number; payload?: Record<string, un
     origin: (p.origin as MemoryOrigin | null) ?? undefined,
     publishedBy: (p.publishedBy as string | null) ?? undefined,
     publishedFrom: (p.publishedFrom as string | null) ?? undefined,
+    project: typeof p.project === 'string' ? p.project : undefined,
   };
 }
 
@@ -656,7 +657,7 @@ export async function getRecentPatternOutcomes(since: string): Promise<Array<{ n
  * Fetch the most recent episodes by creation date.
  * Used by inject.ts to populate the "Recent Sessions" context section.
  */
-export async function getRecentEpisodes(limit = 3): Promise<Episode[]> {
+export async function getRecentEpisodes(limit = 3, opts: { visibleTo?: string | null } = {}): Promise<Episode[]> {
 
   // Qdrant's scroll cannot order by a payload field, so the ordering is done
   // here, in application code.
@@ -667,16 +668,27 @@ export async function getRecentEpisodes(limit = 3): Promise<Episode[]> {
         { key: 'confidence', range: { gt: 0 } },
       ],
     },
-    with_payload: ['createdAt'],
+    with_payload: ['createdAt', 'project'],
     with_vector: false,
     limit: 200,
   });
+
+  // Private projects: an episode of one is nobody else's "last session". Left
+  // out BEFORE the newest few are chosen, so that a session elsewhere is shown
+  // its own most recent episodes and not one fewer.
+  const hidden = opts.visibleTo === undefined ? [] : hiddenProjectTags(opts.visibleTo);
+  const visible = hidden.length
+    ? stamps.filter((point) => {
+      const project = (point.payload as Record<string, unknown> | null | undefined)?.project;
+      return !(typeof project === 'string' && hidden.includes(`project:${project}`));
+    })
+    : stamps;
 
   // Dates first, across ALL pages, then the newest few in full. One page of
   // fifty in id order was every episode until the fifty-first was stored; after
   // that it was an arbitrary fifty, and "the last session" was the newest of
   // those — right only while the newest happened to be among them.
-  const newest = stamps
+  const newest = visible
     .map((point) => ({
       id: point.id,
       createdAt: String((point.payload as Record<string, unknown> | null | undefined)?.createdAt ?? ''),
@@ -869,6 +881,10 @@ export async function searchByEmbedding(
         must: [{ key: 'tags', match: { any: hidden } }],
         must_not: [{ key: 'tags', match: { value: RELEASED_TAG } }],
       });
+      // An episode says its project in a FIELD, and episodes come back from this
+      // search like any other record: without this line a private project's
+      // session narrative was a "relevant memory" in every other project.
+      mustNot.push({ key: 'project', match: { any: hidden.map((tag) => tag.slice('project:'.length)) } });
     }
   }
 

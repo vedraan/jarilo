@@ -40,6 +40,7 @@ import type { IntuitionSignals } from './intuition.js';
 import type { Memory } from '../types/memory.js';
 import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, oneLine, originMark, shownContent, shownTags } from '../types/memory.js';
 import { recordShown } from './team.js';
+import { hiddenFrom, hiddenProjectTags } from '../scope.js';
 import type { Episode } from '../types/memory.js';
 import { calculateImportance } from './decay.js';
 import { listPatterns, recentPatternStats } from './patterns.js';
@@ -58,7 +59,8 @@ const log = createLogger('inject');
  *
  * Returns at most 5 to keep the core section focused.
  */
-async function getPinnedMemories(): Promise<Memory[]> {
+async function getPinnedMemories(sessionProject: string | null = null): Promise<Memory[]> {
+  const hidden = hiddenProjectTags(sessionProject);
   const all = await getAllMemories('long', { withVector: false });
 
   // Pre-calculate importance once per memory to avoid redundant calls
@@ -82,6 +84,9 @@ async function getPinnedMemories(): Promise<Memory[]> {
     // Outside content is never core. It is capped below the long tier when it
     // is stored; this is the same rule for one that got there some other way.
     .filter((m) => m.origin !== 'external')
+    // Nor is a record of a private project core to any session but its own.
+    // Here, before the top five are taken, so those five are five.
+    .filter((m) => !hiddenFrom(sessionProject, m, hidden))
     .map((m) => ({
       memory: m,
       effective: calculateImportance(m),
@@ -238,6 +243,15 @@ function scopeGoalsToProject(goals: Memory[], project?: string): Memory[] {
 function trimContent(content: string, max = 140): string {
   const cut = clipChars(content, max);
   return cut === content ? content : `${cut}…`;
+}
+
+/**
+ * A goal of a private project, as a session in another project may see it:
+ * that there is one, and how long it has been still. Not its text, not its
+ * project's name. The id stays, and so do the dates the staleness is read from.
+ */
+function concealGoal(goal: Memory): Memory {
+  return { ...goal, content: 'A goal in a private project', tags: ['goal:active', 'project:private'], snippet: undefined };
 }
 
 /** Name of the first project tag, for labelling a goal outside the current project. */
@@ -557,13 +571,22 @@ export async function gatherContext(
   // with unscoped cross-project results for serendipitous knowledge transfer.
   // The team space is read here and by the search tool — where memory is shown
   // — and nowhere else.
+  // Private projects: the project this session may see, `null` when it has none.
+  // Everything gathered below is for showing, so everything is filtered — inside
+  // the query where there is one, and once more as the last line for what
+  // arrives through links.
+  const visibleTo = project ?? null;
+  const hiddenTags = hiddenProjectTags(visibleTo);
+  const shown = <T extends { memory: Memory }>(results: T[]): T[] =>
+    (hiddenTags.length ? results.filter((r) => !hiddenFrom(visibleTo, r.memory, hiddenTags)) : results);
+
   const projectFilter = project
-    ? { tags: [`project:${project}`], includeShared: true }
-    : { includeShared: true };
+    ? { tags: [`project:${project}`], includeShared: true, visibleTo }
+    : { includeShared: true, visibleTo };
 
   const [pinned, episodes, retrieved] = await Promise.all([
-    getPinnedMemories(),
-    getRecentEpisodes(3),
+    getPinnedMemories(visibleTo),
+    getRecentEpisodes(3, { visibleTo }),
     multiHopRetrieve(sessionQuery, { maxDirectHits: topK }, projectFilter),
   ]);
 
@@ -574,7 +597,7 @@ export async function gatherContext(
     crossProjectResults = await multiHopRetrieve(sessionQuery, {
       maxDirectHits: remaining,
       maxLinkedExpansion: 5,
-    }, { includeShared: true });
+    }, { includeShared: true, visibleTo });
   }
 
   // ── Step 5: Deduplicate BEFORE touching ──
@@ -587,19 +610,19 @@ export async function gatherContext(
     ...pinned.map((m: Memory) => m.id),
     ...episodes.map((e: Episode) => e.id),
   ]);
-  const uniqueDirect = retrieved.direct.filter((r) => !excludeIds.has(r.memory.id));
+  const uniqueDirect = shown(retrieved.direct).filter((r) => !excludeIds.has(r.memory.id));
   // Re-add to excludeIds now that we've filtered
   uniqueDirect.forEach((r) => excludeIds.add(r.memory.id));
 
-  const uniqueLinked = retrieved.linked.filter((r) => !excludeIds.has(r.memory.id));
+  const uniqueLinked = shown(retrieved.linked).filter((r) => !excludeIds.has(r.memory.id));
   uniqueLinked.forEach((r) => excludeIds.add(r.memory.id));
 
   // Merge cross-project results (if any), excluding already-shown
   const crossProjectDirect = crossProjectResults
-    ? crossProjectResults.direct.filter((r) => !excludeIds.has(r.memory.id))
+    ? shown(crossProjectResults.direct).filter((r) => !excludeIds.has(r.memory.id))
     : [];
   const crossProjectLinked = crossProjectResults
-    ? crossProjectResults.linked.filter((r) => !excludeIds.has(r.memory.id))
+    ? shown(crossProjectResults.linked).filter((r) => !excludeIds.has(r.memory.id))
     : [];
 
   // ── Step 6: Touch shown memories, WITHOUT counting the access ──
@@ -650,6 +673,18 @@ export async function gatherContext(
       // listed, with their mark, in their own project's sessions and nowhere else.
       otherGoals = allGoals.filter((g) => !kept.has(g.id) && g.origin !== 'external');
       log.debug('goals scoped to project', { project, kept: goals.length, elsewhere: otherGoals.length });
+    }
+
+    // Private projects. A goal of one is never listed in full outside its own
+    // sessions — not as this session's (a session with no project is shown
+    // every goal, and so is one with JARILO_GOALS_ALL), not as another
+    // project's. It stays on the board as a line without its text or its
+    // project's name: the nudge is kept, the content is not.
+    const concealed = [...goals, ...otherGoals].filter((g) => hiddenFrom(visibleTo, g, hiddenTags));
+    if (concealed.length) {
+      const ids = new Set(concealed.map((g) => g.id));
+      goals = goals.filter((g) => !ids.has(g.id));
+      otherGoals = [...otherGoals.filter((g) => !ids.has(g.id)), ...concealed.map(concealGoal)];
     }
   } catch (err) {
     log.warn('goal fetch failed', { error: err instanceof Error ? err.message : err });

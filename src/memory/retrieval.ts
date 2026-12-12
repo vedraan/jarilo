@@ -131,6 +131,7 @@ export async function multiHopRetrieve(
         origin: (p.origin as Memory['origin'] | null) ?? undefined,
         publishedBy: (p.publishedBy as string | null) ?? undefined,
         publishedFrom: (p.publishedFrom as string | null) ?? undefined,
+        project: typeof p.project === 'string' ? p.project : undefined,
       });
     }
   }

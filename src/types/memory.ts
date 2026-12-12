@@ -248,6 +248,14 @@ export interface Memory {
    */
   publishedBy?: string;
   publishedFrom?: string;
+
+  /**
+   * The project of the session an EPISODE narrates, when this record is one.
+   * Episodes reach the memory paths too — a search returns them, a link leads
+   * to them — and a private project's episode has to be recognisable there.
+   * A memory proper says its project in a tag and leaves this unset.
+   */
+  project?: string;
 }
 
 /**
