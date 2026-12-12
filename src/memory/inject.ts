@@ -38,7 +38,7 @@ import type { RetrievalResult } from './retrieval.js';
 import { computeIntuitionSignals, formatIntuitionSignals } from './intuition.js';
 import type { IntuitionSignals } from './intuition.js';
 import type { Memory } from '../types/memory.js';
-import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, originMark } from '../types/memory.js';
+import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, oneLine, originMark, shownContent, shownTags } from '../types/memory.js';
 import { recordShown } from './team.js';
 import type { Episode } from '../types/memory.js';
 import { calculateImportance } from './decay.js';
@@ -96,12 +96,14 @@ async function getPinnedMemories(): Promise<Memory[]> {
 
 /** Format a memory as a markdown bullet point with optional tags, score, and metadata. */
 function formatMemory(m: Memory, score?: number): string {
-  const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';
+  const shown = shownTags(m);
+  const tags = shown.length ? ` [${shown.join(', ')}]` : '';
   const scoreStr = score !== undefined ? ` (relevance: ${score.toFixed(2)})` : '';
   const sentimentStr = m.sentiment && m.sentiment !== 'neutral' ? ` [${m.sentiment}]` : '';
-  let line = `- ${originMark(m)}${m.content}${tags}${sentimentStr}${scoreStr}`;
+  let line = `- ${originMark(m)}${shownContent(m)}${tags}${sentimentStr}${scoreStr}`;
   if (m.snippet) {
-    line += `\n  > ${m.snippet.slice(0, 200)}`;
+    // The excerpt follows the rule of the text it belongs to: one line when marked.
+    line += `\n  > ${(originMark(m) ? oneLine(m.snippet) : m.snippet).slice(0, 200)}`;
   }
   return line;
 }

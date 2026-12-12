@@ -43,7 +43,7 @@ import { consolidateSession, type ExtractedMemory } from '../memory/consolidatio
 import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/team.js';
 import { callerIsAdmin } from '../owner.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
-import { originMark } from '../types/memory.js';
+import { originMark, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { basename } from 'node:path';
 
@@ -449,15 +449,15 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         if (direct.length) {
           parts.push('## Direct Matches\n' + direct.map((r, i) => {
             const m = r.memory;
-            const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';
-            return `${i + 1}. (score: ${r.vectorScore.toFixed(3)}, tier: ${m.tier}) ${originMark(m)}${m.content}${tags}`;
+            const tags = shownTags(m).length ? ` [${shownTags(m).join(', ')}]` : '';
+            return `${i + 1}. (score: ${r.vectorScore.toFixed(3)}, tier: ${m.tier}) ${originMark(m)}${shownContent(m)}${tags}`;
           }).join('\n'));
         }
         if (linked.length) {
           parts.push('## Related (via links)\n' + linked.map((r, i) => {
             const m = r.memory;
-            const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';
-            return `${i + 1}. (composite: ${r.compositeScore.toFixed(3)}, tier: ${m.tier}) ${originMark(m)}${m.content}${tags}`;
+            const tags = shownTags(m).length ? ` [${shownTags(m).join(', ')}]` : '';
+            return `${i + 1}. (composite: ${r.compositeScore.toFixed(3)}, tier: ${m.tier}) ${originMark(m)}${shownContent(m)}${tags}`;
           }).join('\n'));
         }
 
@@ -473,8 +473,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       recordShown(results.filter((r) => r.memory.publishedBy).map((r) => r.memory.id), 'search');
       const formatted = results.map((r, i) => {
         const m = r.memory;
-        const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';
-        return `${i + 1}. (score: ${r.score.toFixed(3)}, tier: ${m.tier}) ${originMark(m)}${m.content}${tags}`;
+        const tags = shownTags(m).length ? ` [${shownTags(m).join(', ')}]` : '';
+        return `${i + 1}. (score: ${r.score.toFixed(3)}, tier: ${m.tier}) ${originMark(m)}${shownContent(m)}${tags}`;
       }).join('\n');
 
       return { content: [{ type: 'text' as const, text: formatted }] };
@@ -654,9 +654,9 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       const formatted = results.map((r, i) => {
         const m = r.memory;
         const date = m.temporalRef ?? m.createdAt.split('T')[0];
-        const tags = m.tags.length ? ` [${m.tags.join(', ')}]` : '';
+        const tags = shownTags(m).length ? ` [${shownTags(m).join(', ')}]` : '';
         const sentimentStr = m.sentiment && m.sentiment !== 'neutral' ? ` [${m.sentiment}]` : '';
-        return `${i + 1}. [${date}]${sentimentStr} ${originMark(m)}${m.content}${tags}`;
+        return `${i + 1}. [${date}]${sentimentStr} ${originMark(m)}${shownContent(m)}${tags}`;
       }).join('\n');
 
       return { content: [{ type: 'text' as const, text: formatted }] };

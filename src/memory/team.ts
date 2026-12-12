@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { db } from './db.js';
 import { findNearDuplicate, storeMemory } from './store.js';
 import { currentOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
-import { isGoalTagged, isPatternTagged, type MemoryOrigin, type MemoryTier } from '../types/memory.js';
+import { isGoalTagged, isPatternTagged, isPlainTag, oneLine, type MemoryOrigin, type MemoryTier } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('team');
@@ -123,9 +123,12 @@ export async function shareMemory(
   if (twin) return { id: twin.memory.id, status: 'exists', publishedBy: twin.memory.publishedBy ?? 'someone' };
 
   const copy = await runAsOwner(TEAM_OWNER, () => storeMemory({
-    content: String(p.content ?? ''),
+    // One line, and only tags that are plainly tags: a published record is
+    // shown to other people under one mark, and must not be able to look like
+    // more than one entry. Rendering flattens too; this is the stored half.
+    content: oneLine(String(p.content ?? '')),
     tier: (p.tier as MemoryTier | undefined) ?? 'mid',
-    tags,
+    tags: tags.filter(isPlainTag),
     sessionId: String(p.sessionId ?? ''),
     importance: typeof p.importance === 'number' ? p.importance : undefined,
     embedding: vector,
