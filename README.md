@@ -466,7 +466,7 @@ and are released with the marker.
 |---|---|---|
 | Snapshot | From dist, in process | Third part of the gateway's bundle |
 | Tier 1 | Yes | Yes, identical output from the same snapshot |
-| Tier 2 | When `JARILO_PATTERN_SEMANTIC=1` | **Never.** The container has no Ollama route; see IMPROVEMENTS.md |
+| Tier 2 | When `JARILO_PATTERN_SEMANTIC=1` | **Never.** The container has no Ollama route; see [Known limits](#known-limits-and-what-was-decided-against) |
 | Audit lines | `~/.jarilo/pipeline.log` | None |
 | `memory_intuition` "this session half" | Yes, via `CLAUDE_CODE_SESSION_ID` | No; the 7-day view only |
 
@@ -656,12 +656,18 @@ The slicer also drops two kinds of text that used to be extracted as if you had
 said them: task notifications and compaction summaries, which the harness writes
 under the user role.
 
-What this does not catch, deliberately: outside content fetched by a shell
-command (`curl`, `gh`) or read from a downloaded file. Those tools are also how
-every local file is read, and counting network-looking commands marked a quarter
-of all assistant text on real sessions against under 4% without them. The mark
-also ends when you next type, so a reply two turns later that repeats a page is
-not marked.
+What this does not catch, deliberately, and these two limits will stay:
+
+- **Outside content fetched by the shell is not marked.** `curl`, `wget`,
+  `gh issue view`, or a `Read` of a downloaded file bring in text nobody in the
+  conversation wrote, and the slicer cannot tell that from reading a local file.
+  Measured on real transcripts: counting network-looking commands marked 24% of
+  assistant prose (most of it calls to local services), and restricting that to
+  literal remote URLs still marked 15%, against 3.7% with the rule as it is. No
+  rule tried separates remote from local reliably.
+- **The mark ends when you next type.** A reply that restates a page two turns
+  later is extracted as the session's own. Keeping the mark for the rest of the
+  session marked 65% of assistant prose.
 
 **What the assistant saves itself.** `memory_save` and `memory_consolidate` are
 called by the session's model, and a model that has just read a page can be
@@ -1126,6 +1132,56 @@ before this was built keep that tag. Episodes stored before projects were record
 and are not private; the pipeline log can name the project of most of them. On a gateway the
 declaration is the installation's, not each person's.
 
+## Known limits, and what was decided against
+
+**The one lesson worth keeping from an early list of planned improvements:** every item on it
+was plausible, and none of them was the problem. The problem was a one-line filter bug plus
+three assumptions about who writes memory. Measure what the system actually did before
+reasoning about what it might need.
+
+### Limits that will stay
+
+- *Outside content fetched by the shell is not marked.* See
+  [Where a memory came from](#where-a-memory-came-from).
+- *The external mark ends when you next type.* See
+  [Where a memory came from](#where-a-memory-came-from).
+- *A session that opens with a slash command spends its one injection on it.*
+  `UserPromptSubmit` fires for slash commands, so `/model …` as the first prompt becomes the
+  retrieval query. Only "relevant context" degrades: pinned memories, episodes and goals do not
+  depend on the query. None of 24 recorded sessions began with a slash command, so the
+  alternative (skip the claim, and give an all-slash session nothing) was not worth its own
+  failure case.
+- *The extraction call runs with the operator's own Claude Code settings and login.* Tools, MCP
+  servers and the gateway token are withheld from it; the user-level settings are not, because
+  they can be where the login itself lives (an API-key helper, a cloud provider's environment).
+  So keeping the pipeline's own sessions out of the pipeline rests on each hook checking
+  `JARILO_PIPELINE`, and a test asserts that every hook does. A hook-free settings file for the
+  child was considered and not used for that reason.
+- *Tier-2 pattern matching is host-only.* A container has no route to the embedding model, and
+  giving it one is a new authenticated surface on the gateway. It is not built: whether tier 2
+  earns its keep on the host is decided first (see [Pattern tripwires](#pattern-tripwires)).
+- *Sign-in through a company identity provider is not built.* Tokens are issued by
+  `npm run user` and never expire. `authenticate()` in `src/identity.ts` is the one place that
+  would verify signed tokens instead (issuer, key set, which claim is the owner id).
+
+### Decided against
+
+- *Shrinking the full context until it fits inline, instead of a
+  [compact view plus a file](#why-a-compact-view-and-a-file).* Measured 2026-12-12: the full
+  rendering was 24–45 KB, and its bulk is the memory texts themselves (20 relevant-context items
+  alone were 18.8 KB), not the snippets and tag lists; no trimming of those brings it under the
+  10,000-byte inline limit. The file was read in 3 of 20 session halves, which is what it is
+  for: depth on demand.
+- *A self-model memory the assistant revises at every consolidation*, *injecting detected
+  contradictions as stated uncertainty*, *summarising a tag cluster into one memory*, and
+  *tracking predictions against outcomes.* None is built. Each adds a model-written record or an
+  extra pass per session to a store whose measured problems were elsewhere (see the lesson at
+  the top of this section); a self-model can be kept by hand as an ordinary long-term memory,
+  and `memory_reflect` reports contradictions on request.
+- *A second confidence formula for small stores.* The relative baseline is unreliable under
+  roughly 200 memories; a store passes that within weeks of real use, so a second formula for
+  the first weeks was not worth carrying.
+
 ## Project structure
 
 ```
@@ -1334,6 +1390,12 @@ FAIL  build: the source is newer than dist: the hooks are running old code
 Image versions are pinned on purpose: with `latest`, the next `docker compose
 pull` can change the storage engine under your data without anyone deciding to.
 Upgrade by editing the tag, after checking that a recent backup exists.
+
+Qdrant is pinned to 1.17.1 because 1.17.0 has a bug: one kind of filtered write,
+which Jarilo does not make, leaves a log entry after which the server will not
+start. An install created while the tag said 1.17.0 is still RUNNING 1.17.0
+until its container is recreated: run `npm run backup`, then
+`docker compose up -d qdrant`.
 
 Backups are automatic. Data only changes when the capture pipeline or a tool
 writes, and the pipeline's sweep runs at every session end, so the sweep takes a

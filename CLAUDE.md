@@ -446,10 +446,15 @@ src/
 - NEVER put point ids in the FILTER of an update. Qdrant 1.17.0 cannot read back a set-payload or
   delete whose filter contains `has_id` with UUID ids: the write-ahead-log entry fails to deserialize
   ("corrupted WAL or version mismatch", panic in wal.rs), and a snapshot taken afterwards cannot be
-  restored. Measured 2026-12-11 — the restore drill found it before it shipped; ids in `points`, and
-  filters without `has_id`, are fine, and so is `has_id` in a READ. The regression test changes and
-  deletes through `db`, backs up at once and drills that backup. Whether a restart also fails to
-  load such a collection is untested: do not try it on a live store
+  restored. Measured 2026-12-11 — the restore drill found it before it shipped; ids in `points`, a
+  field filter, integer ids, and `has_id` in a READ are fine. Measured 2026-12-12 in throwaway
+  containers: after such a write the 1.17.0 SERVER DOES NOT START AGAIN (exit code 101, panic at
+  `lib/shard/src/wal.rs:150`), and every collection is down with it. Fixed in 1.17.1 (upstream PR
+  8455, "Fix WAL reading issue introduced in 1.17.0"), which `docker-compose.yml` pins: 1.17.1
+  started on a copy of that storage and kept the data, 1.17.1 and 1.20.3 both restore the snapshot
+  1.17.0 could not, and 1.20.3 is fine too. The rule stays: it costs nothing, and an older server may
+  be what is running. The regression test changes and deletes through `db`, backs up at once and
+  drills that backup
 - One client, one retry. The store closes pooled connections that sat idle, and the request that
   next reuses one fails with `UND_ERR_SOCKET` / "other side closed" though nothing is wrong.
   `withSocketRetry()` wraps the single client in db.ts so any call is repeated ONCE for that cause
@@ -560,7 +565,8 @@ src/
   prose on real transcripts, 3.7% without; a rule that never cleared the mark reached 65%); a reply
   that restates a page AFTER the user typed again is not marked; goals and patterns written through
   their tools carry no origin, and `memory_consolidate`'s answer names no ids, so its memories keep
-  the session id the model supplied. See IMPROVEMENTS.md
+  the session id the model supplied. The first two will stay: see the README, "Known limits, and what
+  was decided against". For the rest see IMPROVEMENTS.md
 - Team mode (step 3). Identity: `src/identity.ts` answers "who is calling" from a bearer token.
   The operator's `JARILO_GATEWAY_TOKEN` is `configuredOwner()` and an admin; a per-user token is
   looked up by SHA-256 in `$JARILO_HOME/users.json` (hashes only, 0600, re-read when mtime or size
