@@ -59,7 +59,7 @@ export default async function (kit: TestKit): Promise<void> {
     lo: [nic('127.0.0.1')],
     eth0: [nic('192.0.2.10')],
     docker0: [nic('198.51.100.1')],
-    'br-0a1b2c3d': [nic('203.0.113.1'), nic('fd00:db8::1')],
+    'br-0a1b2c3d4e5f': [nic('203.0.113.1'), nic('fd00:db8::1')],
   };
   const classed = (hosts: string[]) => hosts.map((host) => `${host}=${classifyBindAddress(host, invented)}`);
   const all = (hosts: string[], as: string) => hosts.every((host) => classifyBindAddress(host, invented) === as);

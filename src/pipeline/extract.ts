@@ -1972,18 +1972,43 @@ async function storeAvailable(): Promise<boolean> {
   return up.every(Boolean);
 }
 
+const USAGE = 'usage: extract.js --session <id> | --sweep | --requeue';
+
+/**
+ * The command line, or null when it holds an argument this does not know.
+ *
+ * Read one argument at a time: what follows `--session` is its value whatever it
+ * looks like, and a flag counts only as an argument of its own. The id can come
+ * from outside this machine (an upload), and looking for the flags anywhere in
+ * the list let it name one.
+ */
+function parseArgs(args: string[]): { sessionId?: string; sweep: boolean; requeue: boolean } | null {
+  const parsed: { sessionId?: string; sweep: boolean; requeue: boolean } = { sweep: false, requeue: false };
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--session' && i + 1 < args.length) parsed.sessionId = args[++i];
+    else if (args[i] === '--sweep') parsed.sweep = true;
+    else if (args[i] === '--requeue') parsed.requeue = true;
+    else return null;
+  }
+  return parsed;
+}
+
 async function main(): Promise<number> {
+  // Before any work: a command line that is not understood does nothing.
+  const parsed = parseArgs(process.argv.slice(2));
+  if (!parsed) {
+    console.error(USAGE);
+    return 2;
+  }
+
   ensureDirs();
 
   // Strict wherever users are on record, not only under a gateway: the host's
   // own hook starts this too, and the sweep below runs whatever is queued.
   if (strictWhenShared()) log.info('users are on record: strict owner mode is on for this run');
 
-  const args = process.argv.slice(2);
-  const sessionIdx = args.indexOf('--session');
-  const sessionId = sessionIdx !== -1 ? args[sessionIdx + 1] : undefined;
-  const requeue = args.includes('--requeue');
-  const sweepOnly = args.includes('--sweep') || requeue;
+  const { sessionId, requeue } = parsed;
+  const sweepOnly = parsed.sweep || requeue;
 
   if (requeue) {
     const { moved, left, gone } = requeueFailed();
@@ -2010,7 +2035,7 @@ async function main(): Promise<number> {
   if (sweepOnly) return 0;
 
   if (!sessionId) {
-    console.error('usage: extract.js --session <id> | --sweep | --requeue');
+    console.error(USAGE);
     return 2;
   }
 

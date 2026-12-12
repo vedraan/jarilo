@@ -126,19 +126,18 @@ function detectProject(defaultProject?: string): string {
  *      name worked out from its X-Jarilo-Cwd header (projectFromCwd)
  *   3. per mode: CWD for stdio, 'unknown' for the gateway
  *
+ * An explicit param that is not a project name (isProjectName) is ignored, as
+ * an invalid header is: it would otherwise go into a tag and a log line as the
+ * caller wrote it.
+ *
  * Exported for testing.
  */
 export function resolveProject(
   explicit: string | undefined,
   defaultProject: string | undefined,
 ): string {
-  // `??`, not `||`. The tool schemas declare `project` as an optional string
-  // with no minimum length, so `{"project": ""}` is a legal call, and the code
-  // this replaced used `project ?? detectProject()`. Treating '' as absent
-  // would look like an improvement while quietly changing what a stdio session
-  // stores for that call — empty used to mean "no project tag at all".
   // A private project's name in another letter case is that project's name.
-  return declaredProjectName(explicit ?? detectProject(defaultProject));
+  return declaredProjectName(isProjectName(explicit) ? explicit : detectProject(defaultProject));
 }
 
 /** The project of the session this server runs for, when it has a name that can stand in a tag. */

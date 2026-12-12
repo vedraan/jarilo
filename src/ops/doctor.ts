@@ -268,6 +268,23 @@ export function checkPipeline(jariloHome: string, now: number): Finding {
 /** A client not seen for this long is left out: its container may be gone. */
 const CLIENT_SEEN_WITHIN_MS = 30 * 86_400_000;
 
+/** The most clients one finding names. */
+const CLIENTS_LISTED = 20;
+
+/**
+ * A client's project as a finding may print it. A private project is `private`,
+ * never its name; while the declaration cannot be read, no name is printed.
+ */
+function clientProjectNames(): (project: string) => string {
+  let privates: string[];
+  try {
+    privates = privateProjects().map((name) => name.toLowerCase());
+  } catch {
+    return () => '(project withheld)';
+  }
+  return (project) => (privates.includes(project.toLowerCase()) ? 'private' : project);
+}
+
 /**
  * Do the machines and containers that use this host's gateway run its version of
  * the hooks? The gateway records what each one sends (clients.json).
@@ -291,10 +308,15 @@ export function checkClientHooks(root: string, jariloHome: string, now: number):
   }
   const behind = recent.filter((c) => c.version !== version);
   if (!behind.length) return ok(check, `${recent.length} seen in the last 30 days, all with hooks of version ${version}`);
+  // The most recently seen first, so that those left out are the oldest.
+  const shown = clientProjectNames();
   const listed = behind
-    .map((c) => `${c.owner}/${c.project}: ${c.version ?? 'unversioned'}, last seen ${c.seenAt}`)
+    .sort((a, b) => Date.parse(b.seenAt) - Date.parse(a.seenAt))
+    .slice(0, CLIENTS_LISTED)
+    .map((c) => `${c.owner}/${shown(c.project)}: ${c.version ?? 'unversioned'}, last seen ${c.seenAt}`)
     .join('; ');
-  return warn(check, `not on this checkout's version ${version}: ${listed}`,
+  const more = behind.length > CLIENTS_LISTED ? `; and ${behind.length - CLIENTS_LISTED} more` : '';
+  return warn(check, `not on this checkout's version ${version}: ${listed}${more}`,
     `for a container, re-run ${join(root, 'src', 'hooks', 'install-sandbox-capture.sh')} <container> [project]; `
     + 'on a client machine, update its checkout and run `npm run install:client`');
 }

@@ -331,11 +331,22 @@ async function testGateway(kit: TestKit, dir: string): Promise<void> {
   // The declaration has to come from config.json here, which is what gets broken.
   delete gatewayEnv.JARILO_PRIVATE_PROJECTS;
   delete gatewayEnv.JARILO_OWNER;
-  const gateway = spawn(process.execPath, [SERVER], { env: gatewayEnv, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
-  gateway.stderr.setEncoding('utf8');
-  gateway.stderr.on('data', (d) => { stderr += d; });
-  const exited = new Promise((resolve) => gateway.once('close', resolve));
+  const start = () => {
+    const child = spawn(process.execPath, [SERVER], { env: gatewayEnv, stdio: ['ignore', 'ignore', 'pipe'] });
+    stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (d) => { stderr += d; });
+    return { child, exited: new Promise((resolve) => child.once('close', resolve)) };
+  };
+  let gateway = start();
+  /** The gateway reads clients.json once: a file changed under it is seen by the next one. */
+  const restart = async () => {
+    gateway.child.kill('SIGTERM');
+    await gateway.exited;
+    gateway = start();
+    await until(() => stderr.includes('redis prefix:'), 20_000);
+  };
   const pipelineLog = () => read(join(gatewayHome, 'pipeline.log'));
 
   const call = async (name: string, args: Record<string, unknown>, headers: Record<string, string> = {}, query = '') => {
@@ -371,9 +382,12 @@ async function testGateway(kit: TestKit, dir: string): Promise<void> {
   const clients = () => readClients(gatewayHome);
   const entryOf = (project: string) => clients().find((c) => c.project === project);
   /** Make an entry old enough for the next request to rewrite it. */
-  const age = (project: string) => writeFileSync(clientsFile(gatewayHome), JSON.stringify({
-    clients: clients().map((c) => (c.project === project ? { ...c, seenAt: '2026-01-01T00:00:00.000Z' } : c)),
-  }));
+  const age = async (project: string) => {
+    writeFileSync(clientsFile(gatewayHome), JSON.stringify({
+      clients: clients().map((c) => (c.project === project ? { ...c, seenAt: '2026-01-01T00:00:00.000Z' } : c)),
+    }));
+    await restart();
+  };
 
   const created: string[] = [];
   const save = async (content: string, headers: Record<string, string> = {}, query = '') => {
@@ -402,7 +416,7 @@ async function testGateway(kit: TestKit, dir: string): Promise<void> {
     'clients.json is readable by its owner only, and holds no token, address or path');
     await upload('installers-clients-0002', { 'X-Jarilo-Project': 'example-one', 'X-Jarilo-Hook-Version': '0.0.2' });
     kit.assert(read(clientsFile(gatewayHome)) === written, 'a second request within a minute does not rewrite it');
-    age('example-one');
+    await age('example-one');
     await upload('installers-clients-0003', { 'X-Jarilo-Project': 'example-one', 'X-Jarilo-Hook-Version': '0.0.2' });
     kit.assert(entryOf('example-one')?.version === '0.0.2' && clients().length === 1,
       `after a minute the one entry is updated (${JSON.stringify(clients().map((c) => [c.project, c.version]))})`);
@@ -412,7 +426,7 @@ async function testGateway(kit: TestKit, dir: string): Promise<void> {
     kit.assert(!loaded.failed && entryOf('example-two')?.version === null,
       `a hook's memory_load without the header, asking for the bundle, is recorded as unversioned (${
         JSON.stringify(entryOf('example-two'))})`);
-    age('example-one');
+    await age('example-one');
     const own = { currentTask: 'what is planned' };
     await call('memory_load', own, { 'X-Jarilo-Project': 'example-one' });
     await call('memory_load', own, { 'X-Jarilo-Project': 'example-model' });
@@ -432,8 +446,9 @@ async function testGateway(kit: TestKit, dir: string): Promise<void> {
 
     rmSync(clientsFile(gatewayHome));
     mkdirSync(clientsFile(gatewayHome));
-    const blocked = await upload('installers-clients-0004', { 'X-Jarilo-Project': 'example-one' });
-    const blockedLoad = await call('memory_load', load, { 'X-Jarilo-Project': 'example-one' });
+    // A client not seen yet, so that both requests have something to write.
+    const blocked = await upload('installers-clients-0004', { 'X-Jarilo-Project': 'example-blocked' });
+    const blockedLoad = await call('memory_load', load, { 'X-Jarilo-Project': 'example-blocked-too' });
     kit.assert(blocked.status === 202 && !blockedLoad.failed,
       `a clients.json that cannot be written affects no request (${blocked.status} ${blockedLoad.status})`);
     rmSync(clientsFile(gatewayHome), { recursive: true });
@@ -588,8 +603,8 @@ async function testGateway(kit: TestKit, dir: string): Promise<void> {
   } finally {
     if (privateBefore === undefined) delete process.env.JARILO_PRIVATE_PROJECTS;
     else process.env.JARILO_PRIVATE_PROJECTS = privateBefore;
-    if (gateway.exitCode === null) gateway.kill('SIGTERM');
-    await exited;
+    if (gateway.child.exitCode === null) gateway.child.kill('SIGTERM');
+    await gateway.exited;
     if (created.length) await db.delete({ points: created, wait: true });
   }
 }

@@ -47,11 +47,12 @@ const jariloHome = (): string => process.env.JARILO_HOME ?? `${process.env.HOME}
  * Claude Code session ids are UUIDs, so the character class is deliberately
  * narrower than "anything without a slash": no dots means no `..`, no path
  * separator on any platform, and a length floor that rejects the empty and
- * near-empty strings that would collide across sessions.
+ * near-empty strings that would collide across sessions. It may not begin with
+ * `-`: the id is an argument on the extractor's command line, where that is a flag.
  */
 export function sanitizeSessionId(v: unknown): string | null {
   if (typeof v !== 'string') return null;
-  return /^[A-Za-z0-9-]{8,64}$/.test(v) ? v : null;
+  return /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/.test(v) ? v : null;
 }
 
 /**
@@ -123,9 +124,10 @@ export function sanitizeCwd(v: unknown): string | null {
 
 /**
  * The directory from a request target's `cwd` query parameter, decoded and then
- * checked like the header.
+ * checked like the header. Looked for in the query only: what follows the first
+ * `?` and comes before any `#`.
  *
- * Only when the target, as it came, ENDS with `&end`. A `#` in the path cuts the
+ * Only when that query, as it came, ENDS with `&end`. A `#` in the path cuts the
  * URL before it is sent, and what arrives is a shorter path that names another
  * project; the marker that closes the registered URL is lost with the rest. So
  * the final `&end` is taken off and the parameter is read from what is left: an
@@ -137,8 +139,11 @@ export function sanitizeCwd(v: unknown): string | null {
  * value ends only at a parameter this gateway knows: `R&D` stays one path.
  */
 export function cwdFromTarget(target: string | undefined): string | null {
-  if (!target?.endsWith('&end')) return null;
-  const raw = /[?&]cwd=(.*?)(?=&(?:cwd|session|project)=|$)/.exec(target.slice(0, -'&end'.length))?.[1];
+  const sent = target?.split('#', 1)[0] ?? '';
+  const start = sent.indexOf('?');
+  const query = start === -1 ? '' : sent.slice(start);
+  if (!query.endsWith('&end')) return null;
+  const raw = /[?&]cwd=(.*?)(?=&(?:cwd|session|project)=|$)/.exec(query.slice(0, -'&end'.length))?.[1];
   if (raw === undefined) return null;
   try {
     return sanitizeCwd(decodeURIComponent(raw));
@@ -168,6 +173,9 @@ export const clientsFile = (home: string = jariloHome()): string => join(home, '
 /** How long one client's entry stands before a request may rewrite it. */
 const CLIENT_WRITE_INTERVAL_MS = 60_000;
 
+/** The most entries clients.json holds; past it the least recently seen are dropped. */
+export const MAX_CLIENTS = 500;
+
 /** The X-Jarilo-Hook-Version header, or null when it is absent or not a version. */
 export function hookVersionFrom(header: unknown): string | null {
   return typeof header === 'string' && /^[A-Za-z0-9.+-]{1,32}$/.test(header) ? header : null;
@@ -196,34 +204,71 @@ export function readClients(home: string = jariloHome()): ClientSeen[] {
 }
 
 /**
- * Put one client's request on record, at most once a minute. Written whole and
- * renamed into place, readable by its owner only.
- *
- * @returns true when the file was written.
- * @throws when it cannot be written; the caller's request must not fail for it.
+ * The entries of each clients.json this process writes, by path, the one
+ * written longest ago first. Read from the file once; after that this is what
+ * the file is written from.
  */
-export function recordClient(owner: string, project: string, version: string | null, now: number = Date.now()): boolean {
-  const home = jariloHome();
+const books = new Map<string, Map<string, ClientSeen>>();
+/** When a clients.json that could not be opened was last tried. */
+const unopened = new Map<string, number>();
+
+/** The entries for one home, or null while its file is not to be tried again. */
+function bookFor(home: string, now: number): Map<string, ClientSeen> | null {
+  const path = clientsFile(home);
+  const known = books.get(path);
+  if (known) return known;
+  const since = now - (unopened.get(path) ?? NaN);
+  if (since >= 0 && since < CLIENT_WRITE_INTERVAL_MS) return null;
+
   let clients: ClientSeen[];
   try {
     clients = readClients(home);
   } catch (err) {
     // Ours, and a record of what was last seen: unreadable as JSON, it is
     // started again. A file that cannot be opened at all is left alone.
-    if ((err as NodeJS.ErrnoException).code !== undefined) throw err;
+    if ((err as NodeJS.ErrnoException).code !== undefined) {
+      unopened.set(path, now);
+      throw err;
+    }
     clients = [];
   }
-  const same = (c: ClientSeen): boolean => c.owner === owner && c.project === project;
-  const before = clients.find(same);
+  const seen = (c: ClientSeen): number => Date.parse(c.seenAt) || 0;
+  const book = new Map(clients.sort((a, b) => seen(a) - seen(b)).map((c) => [`${c.owner}\n${c.project}`, c]));
+  books.set(path, book);
+  return book;
+}
+
+/**
+ * Put one client's request on record, at most once a minute — a rule answered
+ * from memory, before the file is touched. Written whole and renamed into
+ * place, readable by its owner only.
+ *
+ * @returns true when the file was written.
+ * @throws when it cannot be written; the caller's request must not fail for it.
+ */
+export function recordClient(owner: string, project: string, version: string | null, now: number = Date.now()): boolean {
+  const home = jariloHome();
+  const book = bookFor(home, now);
+  if (!book) return false;
+  const key = `${owner}\n${project}`;
+  const before = book.get(key);
   const age = before ? now - Date.parse(before.seenAt) : NaN;
   if (age >= 0 && age < CLIENT_WRITE_INTERVAL_MS) return false;
 
-  const next = [...clients.filter((c) => !same(c)), { owner, project, version, seenAt: new Date(now).toISOString() }];
+  // Kept whether or not the write succeeds: a file that cannot be written is
+  // tried again for this client in a minute, not on its next request.
+  book.delete(key);
+  book.set(key, { owner, project, version, seenAt: new Date(now).toISOString() });
+  for (const oldest of book.keys()) {
+    if (book.size <= MAX_CLIENTS) break;
+    book.delete(oldest);
+  }
+
   mkdirSync(home, { recursive: true });
   const path = clientsFile(home);
   const tmp = `${path}.${process.pid}.tmp`;
   try {
-    writeFileSync(tmp, `${JSON.stringify({ clients: next }, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(tmp, `${JSON.stringify({ clients: [...book.values()] }, null, 2)}\n`, { mode: 0o600 });
     chmodSync(tmp, 0o600);
     renameSync(tmp, path);
   } catch (err) {
@@ -231,6 +276,73 @@ export function recordClient(owner: string, project: string, version: string | n
     throw err;
   }
   return true;
+}
+
+// ── what leaves this host, and what reaches its log ──────────────────
+
+/** The most of a tool's error text that is sent to its caller. */
+export const ERROR_ANSWER_CHARS = 2_000;
+
+/** The most of any text a caller can influence that goes into one log line. */
+export const LOG_TEXT_CHARS = 300;
+
+export const forLog = (text: string): string => text.slice(0, LOG_TEXT_CHARS);
+
+/**
+ * A tool's error text as its caller may see it: the head of it, with every run
+ * that looks like an absolute path (`/…`, or a drive letter and `:\`), up to
+ * the next whitespace or quote, replaced by `<path>`.
+ *
+ * The text quotes the caller — an unknown tool's name is in it — so it is cut
+ * first, and the pattern is one repetition of one character class with nothing
+ * after it: there is nothing to backtrack into, and the pass is linear.
+ */
+export function withoutHostPaths(text: string): string {
+  return text.slice(0, ERROR_ANSWER_CHARS).replace(/(?:[A-Za-z]:\\|\/)[^\s'"`]*/g, '<path>');
+}
+
+/** How many refused requests are logged one by one within a minute. */
+export const REFUSALS_LOGGED_PER_MINUTE = 10;
+
+/**
+ * The log of refused requests, for the whole gateway. Anyone who can reach the
+ * port can be refused, as often as they like, so only so many a minute get a
+ * line of their own; the rest are counted, and the count is one line a minute
+ * for as long as there is something to count.
+ */
+export function refusalLog(
+  write: (message: string, data: Record<string, unknown>) => void,
+  /** Milliseconds on a clock that does not go back. */
+  clock: () => number = () => performance.now(),
+): { note(message: string, data: Record<string, unknown>): void; flush(): void } {
+  let began = -Infinity;
+  let written = 0;
+  let counted = 0;
+  let timer: NodeJS.Timeout | undefined;
+  const flush = (): void => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (counted) write('more requests were refused than are logged one by one', { count: counted });
+    counted = 0;
+  };
+  return {
+    note(message, data) {
+      const now = clock();
+      if (now - began >= 60_000) {
+        flush();
+        began = now;
+        written = 0;
+      }
+      if (written < REFUSALS_LOGGED_PER_MINUTE) {
+        written += 1;
+        write(message, data);
+        return;
+      }
+      counted += 1;
+      timer ??= setTimeout(flush, began + 60_000 - now).unref();
+    },
+    flush,
+  };
 }
 
 /** Append one audit line to the pipeline log. Never throws — this is bookkeeping. */

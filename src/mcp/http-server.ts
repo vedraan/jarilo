@@ -37,40 +37,54 @@
 //
 // Two routes, both POST, both behind a bearer token that says who is calling:
 //
-//   /mcp     — MCP requests, stateless, one server per request, 1 MB body cap.
+//   /mcp     — MCP requests, stateless, one server per request, 1 MB body cap,
+//              at most 64 in flight (one more: 503).
 //   /ingest  — a container's session transcript, queued for the same extractor
-//              host sessions use, 25 MB body cap. This is what makes sandbox
+//              host sessions use, 25 MB body cap, at most 4 being received per
+//              owner and 16 in all (one more: 429). This is what makes sandbox
 //              work visible to host-side accountability. See gateway-ingest.ts.
 
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { openSync, closeSync, mkdirSync } from 'node:fs';
+import { openSync, closeSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { buildServer, projectFromCwd } from './server-core.js';
 import { declaredProjectName, privateProjects } from '../scope.js';
 import {
   cwdFromTarget,
   directoryProject,
+  forLog,
   headerText,
   hookVersionFrom,
   ingestTranscript,
   projectCharacters,
   recordClient,
+  refusalLog,
   sanitizeCwd,
   sanitizeProject,
   sanitizeSessionId,
+  withoutHostPaths,
   MAX_MCP_BODY_BYTES,
   MAX_INGEST_BODY_BYTES,
 } from './gateway-ingest.js';
 import { exposureWarning, readTlsSettings } from './gateway-listen.js';
 import { createLogger } from '../logger.js';
-import { authenticate, strictWhenShared } from '../identity.js';
+import { authenticate, loadUsers, strictWhenShared, usersFile } from '../identity.js';
 import { configuredOwner, currentOwner, runAsOwner } from '../owner.js';
 
+// Every caller of this process is a gateway caller, whatever the environment it
+// was started in says: without this, tool calls ignore the project header and
+// directory, and every session is the gateway's own working directory.
+// server-core reads it once, when it is loaded — hence the import from here.
+process.env.JARILO_GATEWAY = '1';
+const { buildServer, projectFromCwd } = await import('./server-core.js');
+
 const log = createLogger('gateway');
+/** Refused requests are logged at a limited rate: see refusalLog(). */
+const refusals = refusalLog((message, data) => log.warn(message, data));
 
 /** Default docker bridge gateway address — reachable from containers as the host. */
 const HOST = process.env.JARILO_GATEWAY_HOST ?? '172.17.0.1';
@@ -138,6 +152,38 @@ function giveBack(list: Map<string, number[]>, owner: string, at: number): void 
   if (recent && position !== -1) recent.splice(position, 1);
 }
 
+/**
+ * Bounds on what is open at once. An upload buffers up to 25 MB while it is
+ * received, and the two limits above count uploads over time, not at once.
+ */
+const UPLOADS_RECEIVING_PER_OWNER = 4;
+const UPLOADS_RECEIVING = 16;
+const MCP_IN_FLIGHT = 64;
+/** Per owner, and in all: uploads whose body is still arriving. */
+const receiving = new Map<string, number>();
+let receivingAll = 0;
+let mcpInFlight = 0;
+
+/**
+ * A place among the uploads being received, or null when there is none. The
+ * function returned gives the place back; calling it again does nothing.
+ */
+function takeUploadPlace(owner: string): (() => void) | null {
+  const own = receiving.get(owner) ?? 0;
+  if (own >= UPLOADS_RECEIVING_PER_OWNER || receivingAll >= UPLOADS_RECEIVING) return null;
+  receiving.set(owner, own + 1);
+  receivingAll += 1;
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    receivingAll -= 1;
+    const left = (receiving.get(owner) ?? 1) - 1;
+    if (left > 0) receiving.set(owner, left);
+    else receiving.delete(owner);
+  };
+}
+
 /** A body that grew past its limit. Reading has stopped; the request still has to be answered. */
 class BodyTooLarge extends Error {}
 
@@ -159,6 +205,10 @@ function readBody(req: import('node:http').IncomingMessage, limit: number): Prom
     req.on('data', onData);
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
+    // A client that goes away must not leave this waiting, and a place taken.
+    req.on('close', () => {
+      if (!req.complete) reject(new Error('the client went away before the body was complete'));
+    });
   });
 }
 
@@ -166,7 +216,7 @@ function readBody(req: import('node:http').IncomingMessage, limit: number): Prom
 const REFUSED_BODY_LINGER_MS = 5_000;
 
 /**
- * Answer 413 for a body that is still arriving, then close.
+ * Answer a refusal while the body is unread or still arriving, then close.
  *
  * The whole answer is written at once. The response is ENDED only when the
  * client has finished sending, or after a few seconds: ending it closes the
@@ -174,12 +224,15 @@ const REFUSED_BODY_LINGER_MS = 5_000;
  * reports as a connection error in place of the status. What arrives meanwhile
  * is discarded, not kept.
  */
-function refuseOversize(
+function refuseUnread(
   req: import('node:http').IncomingMessage,
   res: import('node:http').ServerResponse,
+  status: number,
   body: string,
+  headers: Record<string, string> = {},
 ): void {
-  res.writeHead(413, {
+  res.writeHead(status, {
+    ...headers,
     'Content-Type': 'application/json',
     'Content-Length': Buffer.byteLength(body),
     Connection: 'close',
@@ -269,46 +322,37 @@ function noteClient(req: import('node:http').IncomingMessage, project: string): 
   try {
     recordClient(currentOwner(), project, hookVersionFrom(req.headers['x-jarilo-hook-version']));
   } catch (err) {
-    log.warn('could not record the client version', { error: err instanceof Error ? err.message : String(err) });
+    log.warn('could not record the client version', { error: forLog(err instanceof Error ? err.message : String(err)) });
   }
 }
 
 /**
- * noteClient() for each memory_load among the calls of one /mcp body that says
- * something about the hooks. A model loads memory mid-session too, through
+ * noteClient(), once, for an /mcp body with a memory_load among its calls that
+ * says something about the hooks. A model loads memory mid-session too, through
  * Claude Code's own client, which sends no version: a call without one counts
  * only when it asks for the bundle, as the inject hook does.
+ *
+ * The client is the request's own session: the project its header or directory
+ * names. A `project` argument is the caller's free text, and one body can hold
+ * any number of them.
  */
 function noteLoads(req: import('node:http').IncomingMessage, body: unknown, defaultProject: string | undefined): void {
-  for (const message of Array.isArray(body) ? body : [body]) {
-    const call = message as
-      { method?: unknown; params?: { name?: unknown; arguments?: { project?: unknown; format?: unknown } } } | null;
-    if (call?.method !== 'tools/call' || call.params?.name !== 'memory_load') continue;
-    if (req.headers['x-jarilo-hook-version'] === undefined && call.params.arguments?.format !== 'bundle') continue;
-    // The project the call resolves to, as resolveProject() has it. The
-    // argument is the caller's free text: only a project name is ever stored.
-    const named = projectCharacters(call.params.arguments?.project);
-    let project = named ?? defaultProject ?? 'unknown';
-    try {
-      if (named) project = declaredProjectName(named);
-    } catch {
-      // The private projects cannot be read; the call itself will say so.
-    }
-    noteClient(req, project);
-  }
+  const aboutHooks = (Array.isArray(body) ? body : [body]).some((message) => {
+    const call = message as { method?: unknown; params?: { name?: unknown; arguments?: { format?: unknown } } } | null;
+    return call?.method === 'tools/call' && call.params?.name === 'memory_load'
+      && (req.headers['x-jarilo-hook-version'] !== undefined || call.params.arguments?.format === 'bundle');
+  });
+  if (aboutHooks) noteClient(req, defaultProject ?? 'unknown');
 }
 
 /** Put in place of an error whose own text is about this host. */
 const WITHHELD = 'The gateway could not do this; see the gateway log';
 
-/** A system error as node words it, quoting a path: it names a place on this host. */
-const HOST_PATH_ERROR = /\bE[A-Z]{2,}\b[^\n]*'[^'\n]*[\\/][^'\n]*'/;
-
 /**
- * A tool that threw is answered by the MCP SDK with the error's own text. Where
- * that text is about this host — a path on it, or any error while its
- * configuration cannot be read — a fixed sentence goes out and the text stays
- * in the log. What a tool refuses on purpose goes out as it is.
+ * A tool that threw is answered by the MCP SDK with the error's own text. What
+ * goes out of that text is its head with every absolute path taken out
+ * (withoutHostPaths); while this host's configuration cannot be read it is a
+ * fixed sentence instead. The log keeps the head of what was changed.
  */
 function withholdInternalErrors(transport: StreamableHTTPServerTransport): void {
   const send = transport.send.bind(transport);
@@ -323,10 +367,9 @@ function withholdInternalErrors(transport: StreamableHTTPServerTransport): void 
       } catch {
         configured = false;
       }
-      if (!configured || HOST_PATH_ERROR.test(text)) {
-        log.error('a tool failed', { error: text });
-        return send({ ...message, result: { isError: true, content: [{ type: 'text', text: WITHHELD }] } } as typeof message, options);
-      }
+      const answer = configured ? withoutHostPaths(text) : WITHHELD;
+      if (answer !== text) log.error('a tool failed', { error: forLog(text) });
+      return send({ ...message, result: { isError: true, content: [{ type: 'text', text: answer }] } } as typeof message, options);
     }
     return send(message, options);
   };
@@ -345,7 +388,7 @@ async function handleIngest(
 ): Promise<void> {
   const sessionId = sanitizeSessionId(url.searchParams.get('session'));
   if (!sessionId) {
-    plainError(res, 400, 'Missing or invalid `session` query param (expected [A-Za-z0-9-]{8,64})');
+    plainError(res, 400, 'Missing or invalid `session` query param (expected [A-Za-z0-9-]{8,64}, not beginning with `-`)');
     return;
   }
 
@@ -366,7 +409,7 @@ async function handleIngest(
     // the name as it came; the run that extracts it fails until the declaration
     // can be read.
     log.error('private projects unreadable: an upload is queued under the name as it came', {
-      error: err instanceof Error ? err.message : String(err),
+      error: forLog(err instanceof Error ? err.message : String(err)),
     });
     project = named ?? (cwd ? directoryProject(cwd) : 'unknown');
     // That run resolves the project from the entry's `cwd`, where it looks for a
@@ -374,18 +417,23 @@ async function handleIngest(
     // gave is found there and takes its declared spelling.
     if (named) cwd = `gateway:/${named}`;
   }
-  // Noted whatever becomes of the upload: the client did say what it runs.
-  noteClient(req, project);
-
   // Refused only far past the limit: this bound is for the disk. The slot is
   // TAKEN here, before the body is read. Reading is an await, and counting
   // after it let any number of concurrent uploads pass this check together,
   // each buffering up to 25 MB. A request that fails below gives its slot back.
   const owner = currentOwner();
   if (inWindow(uploadsTaken, owner).length >= INGEST_HARD_LIMIT) {
-    log.warn('ingest refused: far too many uploads from one owner', { owner, limit: INGEST_HARD_LIMIT });
-    res.setHeader('Retry-After', String(INGEST_WINDOW_MS / 1000));
-    plainError(res, 429, 'Too many uploads; try again later');
+    refusals.note('ingest refused: far too many uploads from one owner', { owner, limit: INGEST_HARD_LIMIT });
+    refuseUnread(req, res, 429, JSON.stringify({ error: 'Too many uploads; try again later' }),
+      { 'Retry-After': String(INGEST_WINDOW_MS / 1000) });
+    return;
+  }
+  // And only so many bodies arrive at once: each is held in memory as it does.
+  const leave = takeUploadPlace(owner);
+  if (!leave) {
+    refusals.note('ingest refused: too many uploads at once', { owner });
+    refuseUnread(req, res, 429, JSON.stringify({ error: 'Too many uploads at once; try again shortly' }),
+      { 'Retry-After': '10' });
     return;
   }
   const slot = note(uploadsTaken, owner);
@@ -394,6 +442,7 @@ async function handleIngest(
   // client can make the gateway buffer the full 25 MB before being cut off.
   const announced = Number(req.headers['content-length']);
   if (Number.isFinite(announced) && announced > MAX_INGEST_BODY_BYTES) {
+    leave();
     giveBack(uploadsTaken, owner, slot);
     plainError(res, 413, `Transcript too large (${announced} bytes; limit ${MAX_INGEST_BODY_BYTES})`);
     return;
@@ -405,16 +454,21 @@ async function handleIngest(
   } catch (err) {
     giveBack(uploadsTaken, owner, slot);
     if (err instanceof BodyTooLarge) {
-      refuseOversize(req, res, JSON.stringify({ error: `Transcript too large (limit ${MAX_INGEST_BODY_BYTES} bytes)` }));
+      refuseUnread(req, res, 413, JSON.stringify({ error: `Transcript too large (limit ${MAX_INGEST_BODY_BYTES} bytes)` }));
       return;
     }
     throw err;
+  } finally {
+    leave();
   }
   if (!body.length) {
     giveBack(uploadsTaken, owner, slot);
     plainError(res, 400, 'Empty transcript body');
     return;
   }
+  // Past authentication, validation and the limits: the client is on record,
+  // whatever becomes of the upload.
+  noteClient(req, project);
 
   const deferred = inWindow(extractorsStarted, owner).length >= INGEST_LIMIT;
 
@@ -428,7 +482,7 @@ async function handleIngest(
     log.error('could not land ingested transcript', {
       sessionId,
       project,
-      error: err instanceof Error ? err.message : String(err),
+      error: forLog(err instanceof Error ? err.message : String(err)),
     });
     giveBack(uploadsTaken, owner, slot);
     plainError(res, 500, 'Could not store the transcript; see the gateway log');
@@ -455,6 +509,40 @@ async function handleIngest(
     bytes: Buffer.byteLength(body),
     ...(deferred ? { deferred: true } : {}),
   }));
+}
+
+/** A home with no users.json and never one: authenticate() then answers for the operator only. */
+const NO_USERS_HOME = join(JARILO_HOME, `no-users-${randomUUID()}`);
+/** The state of a users file that could not be read, when it was last logged. */
+let brokenUsersFile: string | undefined;
+
+/**
+ * authenticate(), with a users file that cannot be read logged once for each
+ * state of that file rather than once for each request: a request can be sent
+ * by anyone, as often as they like. While the file is unreadable no user token
+ * is accepted and the operator's still is.
+ */
+function identify(presented: string): ReturnType<typeof authenticate> {
+  let state: string | undefined;
+  let reason = '';
+  try {
+    loadUsers();
+  } catch (err) {
+    reason = err instanceof Error ? err.message : String(err);
+    let stamp = '';
+    try {
+      const stat = statSync(usersFile());
+      stamp = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+    } catch {
+      // The reason alone tells one state from another.
+    }
+    state = `${stamp} ${reason}`;
+  }
+  if (state !== undefined && state !== brokenUsersFile) {
+    log.warn('users file unreadable: no user token is accepted', { error: forLog(reason) });
+  }
+  brokenUsersFile = state;
+  return authenticate(presented, state === undefined ? undefined : NO_USERS_HOME);
 }
 
 /**
@@ -491,12 +579,22 @@ async function serve(
     try {
       await handleIngest(req, res, url);
     } catch (err) {
-      log.error('ingest failed', { error: err instanceof Error ? err.message : String(err) });
+      log.error('ingest failed', { error: forLog(err instanceof Error ? err.message : String(err)) });
       if (!res.headersSent) plainError(res, 400, 'Bad request: the upload could not be taken; see the gateway log');
       else res.end();
     }
     return;
   }
+
+  // One more than the gateway holds open is turned away before its body is read.
+  // The place is given back when the response closes, however that comes about.
+  if (mcpInFlight >= MCP_IN_FLIGHT) {
+    refusals.note('request refused: too many in flight', { limit: MCP_IN_FLIGHT });
+    refuseUnread(req, res, 503, jsonRpcError(-32000, 'The gateway is busy; try again shortly'));
+    return;
+  }
+  mcpInFlight += 1;
+  res.once('close', () => { mcpInFlight -= 1; });
 
   // Which project this caller's session is: the one its header names, else the
   // one its directory is. Node lowercases incoming header names. Absent or
@@ -530,16 +628,25 @@ async function serve(
       return;
     }
     const raw = await readBody(req, MAX_MCP_BODY_BYTES);
-    const body = raw.length ? JSON.parse(raw) : undefined;
+    let body: unknown;
+    try {
+      body = raw.length ? JSON.parse(raw) : undefined;
+    } catch {
+      // Not the parser's message: it quotes the body.
+      log.warn('request body is not JSON', { length: raw.length });
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(jsonRpcError(-32700, 'Bad request: the request could not be handled; see the gateway log'));
+      return;
+    }
     noteLoads(req, body, defaultProject);
     withholdInternalErrors(transport);
     await server.connect(transport);
     await transport.handleRequest(req, res, body);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    log.error('request failed', { error: message });
+    log.error('request failed', { error: forLog(message) });
     if (err instanceof BodyTooLarge) {
-      refuseOversize(req, res, jsonRpcError(-32600, `Request too large (limit ${MAX_MCP_BODY_BYTES} bytes)`));
+      refuseUnread(req, res, 413, jsonRpcError(-32600, `Request too large (limit ${MAX_MCP_BODY_BYTES} bytes)`));
       return;
     }
     if (!res.headersSent) {
@@ -562,6 +669,17 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // The configured owner and the private projects are read now, so that a
+  // config.json that cannot be read stops the start and is not found out by
+  // every request after it. The owner read here is the one requests run as.
+  try {
+    configuredOwner();
+    privateProjects();
+  } catch (err) {
+    console.error(`Refusing to start the gateway: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
   // Read once, here: a new certificate takes a restart.
   const tls = readTlsSettings(process.env);
   if (tls.mode === 'error') {
@@ -574,7 +692,7 @@ async function main(): Promise<void> {
   // outside all of them, and node's answer to an unhandled rejection is to end
   // the process, for everyone. It is logged, and survived.
   process.on('unhandledRejection', (reason) => {
-    log.error('unhandled rejection survived', { error: reason instanceof Error ? reason.message : String(reason) });
+    log.error('unhandled rejection survived', { error: forLog(reason instanceof Error ? reason.message : String(reason)) });
   });
 
   const onRequest = async (
@@ -586,17 +704,17 @@ async function main(): Promise<void> {
 
     let identity: ReturnType<typeof authenticate> = null;
     try {
-      identity = presented ? authenticate(presented) : null;
+      identity = presented ? identify(presented) : null;
     } catch (err) {
       // An installation whose own owner is misconfigured cannot say who anyone
-      // is. Refuse the request, loudly in the log, rather than die on it.
-      log.error('authentication could not run', { error: err instanceof Error ? err.message : String(err) });
+      // is. Refuse the request, in the log too, rather than die on it.
+      refusals.note('authentication could not run', { error: forLog(err instanceof Error ? err.message : String(err)) });
     }
     if (!identity) {
-      log.warn('rejected unauthenticated request', {
+      refusals.note('rejected unauthenticated request', {
         method: req.method,
         // Without the query: it can hold the caller's directory.
-        url: req.url?.split('?')[0],
+        url: req.url?.split('?')[0].slice(0, 200),
         remote: req.socket.remoteAddress,
       });
       res.writeHead(401, { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer' });
@@ -616,7 +734,9 @@ async function main(): Promise<void> {
     try {
       await runAsOwner(identity.owner, () => serve(req, res), { admin: identity.admin });
     } catch (err) {
-      log.error('request failed outside its own error handling', { error: err instanceof Error ? err.message : String(err) });
+      log.error('request failed outside its own error handling', {
+        error: forLog(err instanceof Error ? err.message : String(err)),
+      });
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(jsonRpcError(-32603, 'Internal error'));
@@ -666,6 +786,7 @@ async function main(): Promise<void> {
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
       log.info('gateway shutting down', { signal });
+      refusals.flush();
       httpServer.close(() => process.exit(0));
     });
   }

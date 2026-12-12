@@ -59,12 +59,12 @@ function readGatewayConfig() {
   try {
     const config = JSON.parse(readFileSync(join(homedir(), '.claude.json'), 'utf8'));
     const entry = config?.mcpServers?.jarilo;
-    const mcpUrl = typeof entry?.url === 'string' ? withoutCwd(entry.url) : undefined;
     const authorization = entry?.headers?.Authorization;
-    if (typeof mcpUrl !== 'string' || typeof authorization !== 'string') return null;
-    if (!mcpUrl.endsWith('/mcp')) return null;
+    if (typeof entry?.url !== 'string' || typeof authorization !== 'string') return null;
+    const ingestUrl = uploadUrl(entry.url);
+    if (!ingestUrl) return null;
     const project = registeredProject(entry.headers);
-    return { ingestUrl: `${mcpUrl.slice(0, -'/mcp'.length)}/ingest`, authorization, project };
+    return { ingestUrl, authorization, project };
   } catch {
     return null;
   }
@@ -82,14 +82,20 @@ function registeredProject(headers) {
 }
 
 /**
- * The registration's URL without its `cwd` parameter and the `end` marker that
- * closes it. Registered as `?cwd=${PWD}&end` it holds that text, which only
- * Claude Code expands; this hook says its directory in a header.
+ * The URL to upload to, from the registration's: `/mcp` becomes `/ingest`, the
+ * `cwd` parameter and the `end` marker that closes it are dropped, and any
+ * other parameter is kept. Registered as `?cwd=${PWD}&end` it holds that text,
+ * which only Claude Code expands; this hook says its directory in a header.
+ *
+ * Null for a URL that does not end in `/mcp`. Throws on one that is no URL.
  */
-function withoutCwd(url) {
-  const [base, ...rest] = url.split('?');
-  const query = rest.join('?').split('&').filter((part) => part && part !== 'end' && !part.startsWith('cwd=')).join('&');
-  return query ? `${base}?${query}` : base;
+function uploadUrl(registered) {
+  const url = new URL(registered);
+  if (!url.pathname.endsWith('/mcp')) return null;
+  url.pathname = `${url.pathname.slice(0, -'/mcp'.length)}/ingest`;
+  url.searchParams.delete('cwd');
+  url.searchParams.delete('end');
+  return url;
 }
 
 /**
@@ -204,7 +210,8 @@ async function main() {
   }
   if (!body.length) return;
 
-  const url = `${gateway.ingestUrl}?session=${encodeURIComponent(sessionId)}`;
+  const url = new URL(gateway.ingestUrl);
+  url.searchParams.set('session', sessionId);
   const version = hookVersion();
   try {
     const res = await fetch(url, {
@@ -217,6 +224,9 @@ async function main() {
         'Content-Type': 'application/x-ndjson',
       },
       body,
+      // A redirect is a failure and is never followed: the transcript, the
+      // project and possibly the token would go wherever it points.
+      redirect: 'error',
       signal: AbortSignal.timeout(5000),
     });
 
@@ -230,7 +240,9 @@ async function main() {
     // Gateway down, token rotated, bridge unreachable — all the same from here.
     // There is no retry: the host is the only place that can recover, and it
     // cannot recover a transcript it never received. Still worth one line.
-    note(`jarilo-capture: could not reach ${gateway.ingestUrl} (${err?.name ?? 'error'})`);
+    // Without the query: a kept parameter is the registration's own business.
+    const { origin, pathname } = gateway.ingestUrl;
+    note(`jarilo-capture: could not reach ${origin}${pathname} (${err?.name ?? 'error'})`);
   }
 }
 

@@ -63,7 +63,9 @@ export function classifyBindAddress(
   const family = isIP(address);
   if (family && LOOPBACK.check(address, family === 6 ? 'ipv6' : 'ipv4')) return 'loopback';
   for (const [name, entries] of Object.entries(interfaces)) {
-    if (/^(docker|br-)/.test(name) && entries?.some((entry) => entry.address.toLowerCase() === address)) {
+    // `br-` and twelve hex digits is what Docker names a bridge of its own;
+    // `br-lan` and the like are somebody's network.
+    if (/^(?:docker|br-[0-9a-f]{12}$)/.test(name) && entries?.some((entry) => entry.address.toLowerCase() === address)) {
       return 'bridge';
     }
   }

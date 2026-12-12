@@ -148,6 +148,8 @@ const REMEDIES = {
     + 'container — {operator} needs to start it there.',
   registration: 'This session\'s jarilo MCP registration is incomplete; it needs re-registering '
     + 'with `claude mcp add` (or the container installer re-run).',
+  'gateway response too large': 'The gateway answered with more than 2 MB, which this hook does not read; '
+    + 'the registration may point at something that is not the Jarilo gateway.',
 };
 
 /** Everything not covered above, including `gateway HTTP <n>`. */
@@ -376,7 +378,7 @@ function markerFor(sessionId) {
   // Same character class the gateway's sanitizeSessionId() enforces. The id is
   // about to become a path component, and `../` in a session id must not be able
   // to point this at an arbitrary file. Claude Code session ids are UUIDs.
-  if (!/^[A-Za-z0-9-]{8,64}$/.test(sessionId)) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/.test(sessionId)) {
     note(`jarilo-inject: refusing to use session id as a filename: ${JSON.stringify(sessionId).slice(0, 80)}`);
     return null;
   }
@@ -868,6 +870,23 @@ function firstText(content) {
   return part ? part.text : '';
 }
 
+/** The most of a gateway's response that is read. */
+const MAX_RESPONSE_BYTES = 2_000_000;
+
+/** A response's body as text. One past the limit is dropped where it is, and is a failure. */
+async function readResponse(res) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of res.body ?? []) {
+    size += chunk.length;
+    if (size > MAX_RESPONSE_BYTES) {
+      throw fail('gateway response too large', `the gateway's response passed ${MAX_RESPONSE_BYTES} bytes`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 /**
  * Container sessions reach memory through the gateway, because the container has
  * no route to Qdrant and no copy of the repo.
@@ -911,6 +930,9 @@ async function fetchGateway(payload, query) {
           arguments: { currentTask: query, format: 'bundle', ...(project ? { project } : {}) },
         },
       }),
+      // A redirect is a failure and is never followed: the prompt, the project
+      // and possibly the token would go wherever it points.
+      redirect: 'error',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
   } catch (err) {
@@ -928,7 +950,7 @@ async function fetchGateway(payload, query) {
     throw fail(`gateway HTTP ${res.status}`, `gateway answered HTTP ${res.status}`);
   }
 
-  const parsed = parseRpcResponse(res.headers.get('content-type') ?? '', await res.text());
+  const parsed = parseRpcResponse(res.headers.get('content-type') ?? '', await readResponse(res));
   if (parsed?.error) throw fail('store error', `gateway returned an error: ${parsed.error?.message ?? 'unknown'}`);
 
   const result = parsed?.result;
@@ -1091,6 +1113,9 @@ function resetPatternState(markerPath) {
   }
 }
 
+/** The most patterns a snapshot from a gateway keeps: the first ones, in creation order. */
+const GATEWAY_MAX_PATTERNS = 200;
+
 /**
  * Keep the snapshot the fetch brought back, if it brought one.
  *
@@ -1098,17 +1123,24 @@ function resetPatternState(markerPath) {
  * on every later prompt, and a gateway answering something else in the third
  * part should switch detection off, not feed garbage to the matcher.
  */
-function writePatternsSnapshot(markerPath, patterns) {
+function writePatternsSnapshot(markerPath, patterns, mode) {
   if (typeof patterns !== 'string') {
     note('jarilo-inject: no patterns snapshot in this bundle (gateway or dist predates v0.4); '
       + 'pattern detection is off this session half');
     return false;
   }
+  let list;
   try {
-    if (!Array.isArray(JSON.parse(patterns))) throw new Error('not an array');
+    list = JSON.parse(patterns);
+    if (!Array.isArray(list)) throw new Error('not an array');
   } catch {
     note('jarilo-inject: the patterns snapshot is not a JSON array; pattern detection is off this session half');
     return false;
+  }
+  // What a gateway sends is read back on every prompt, so its size is bounded.
+  if (mode === 'gateway' && list.length > GATEWAY_MAX_PATTERNS) {
+    note(`jarilo-inject: the gateway sent ${list.length} patterns; the first ${GATEWAY_MAX_PATTERNS} are kept`);
+    return writePrivate(`${markerPath}.patterns`, JSON.stringify(list.slice(0, GATEWAY_MAX_PATTERNS)));
   }
   return writePrivate(`${markerPath}.patterns`, patterns);
 }
@@ -1260,20 +1292,25 @@ function clipPoints(text, max) {
  * per cue measured ~0.2 ms each, which at 144 cues is the whole tier-1 budget.
  * When the pass times out, the cue it was on is marked and the pass resumes
  * after it, so one pathological cue costs at most REGEX_TIMEOUT_MS on a prompt
- * and never takes the other cues down with it. Nothing is recorded in .fired
+ * and never takes the other cues down with it. The pass as a whole has
+ * REGEX_TOTAL_MS: many such cues would otherwise each take their share, so
+ * once that is spent the cues not yet tried are left untried. Nothing is recorded in .fired
  * for a timeout: that file means "signalled", and memory_intuition reads it.
  *
  * Phrase cues never go through the sandbox: an escaped literal joined by `\s+`
  * cannot backtrack, and skipping it keeps them at microseconds.
  */
 const REGEX_TIMEOUT_MS = 50;
+/** And all of one prompt's regex cues together. */
+const REGEX_TOTAL_MS = 150;
 
 let regexSandbox = null;
 let regexPass = null;
 
 /**
  * Test every regex in `res` against `text`, in one bounded pass per timeout.
- * @returns an array parallel to `res` of true | false | 'timeout'.
+ * @returns an array parallel to `res` of true | false | 'timeout', or undefined
+ *   for a cue the total budget left no time for.
  */
 function runRegexCues(res, text) {
   const out = new Array(res.length).fill(undefined);
@@ -1282,10 +1319,16 @@ function runRegexCues(res, text) {
   regexPass ??= new Script('for (let i = start; i < res.length; i++) out[i] = res[i].test(text) === true;');
   Object.assign(regexSandbox, { res, text, out });
   let start = 0;
+  const began = performance.now();
   while (start < res.length) {
+    const left = Math.floor(REGEX_TOTAL_MS - (performance.now() - began));
+    if (left < 1) {
+      note(`jarilo-inject: the regex cues took ${REGEX_TOTAL_MS} ms; ${res.length - start} not tried on this prompt`);
+      break;
+    }
     regexSandbox.start = start;
     try {
-      regexPass.runInContext(regexSandbox, { timeout: REGEX_TIMEOUT_MS });
+      regexPass.runInContext(regexSandbox, { timeout: Math.min(REGEX_TIMEOUT_MS, left) });
       break;
     } catch {
       let k = start;
@@ -1704,7 +1747,7 @@ async function main() {
   // The tripwire snapshot, beside the marker. After the two early returns
   // above on purpose: a blank result stays silent, and a legacy gateway has
   // already said on stderr that it predates the bundle.
-  const snapshotWritten = writePatternsSnapshot(markerPath, bundle?.patterns);
+  const snapshotWritten = writePatternsSnapshot(markerPath, bundle?.patterns, mode);
 
   // Was `contextRead` true for the file this injection is about to replace? The
   // whole file half of this design rests on the model choosing to read it, so

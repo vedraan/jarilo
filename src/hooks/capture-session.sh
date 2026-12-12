@@ -45,6 +45,14 @@ log_hook() {
   printf '%s hook %s\n' "$(date -Iseconds 2>/dev/null || echo unknown)" "$1" >>"$PIPELINE_LOG" 2>/dev/null || true
 }
 
+# The inject hook's session-id class. The id becomes a file name below and an
+# argument on the extractor's command line, so no separator, no dot and no
+# leading `-`. In the C locale, where a range is ASCII and nothing else.
+valid_session_id() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9-]{7,63}$ ]]
+}
+
 # Release this session's injection marker, so memory can come back.
 #
 # inject-context.mjs claims a session once and does not release it on its own —
@@ -83,6 +91,14 @@ EOF
 
 # Without a session id there is nothing to key the queue entry on.
 [ -n "$SESSION_ID" ] || { log_hook "skipped: no session_id"; exit 0; }
+
+# Before any path is composed from it. The line holds no part of the id: it is
+# whatever the payload said it was.
+valid_session_id "$SESSION_ID" || {
+  mkdir -p "$JARILO_DIR" 2>/dev/null
+  log_hook "skipped: invalid session id"
+  exit 0
+}
 
 # Before the transcript check, not after: a session with no transcript still had
 # its memory injected, and still needs that released.
