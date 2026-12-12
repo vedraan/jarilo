@@ -49,6 +49,7 @@ src/
     intuition.ts         — Intuition signals (relative baseline, familiarity, patterns)
     goals.ts             — Goal identity + in-place update (shared by memory_goal and the pipeline)
     patterns.ts          — Pattern tripwires: validation, compileCue, in-place updates, fire stats (v0.4)
+    team.ts              — The team space: shareMemory / unshareMemory, recordShown / shownTo
   pipeline/
     extract.ts           — Capture pipeline CLI: slice → extract → arbitrate → consolidate
     transcript.ts        — Claude Code JSONL slicing (drops tool output, thinking, plumbing; marks outside content)
@@ -57,15 +58,18 @@ src/
     backup.ts            — Backups: runBackup / maybeBackup / restoreDrill (npm run backup, npm run restore:drill)
     doctor.ts            — npm run doctor: read-only health checks, each with the command that fixes it
     purge.ts             — npm run purge: list / delete what one session left (memoriesOfSession, purgeSession)
+    users.ts             — npm run user: add / rotate / revoke / list per-user tokens
+    team.ts              — npm run team: list the team space, who was shown a record, withdraw one
   cache/redis.ts         — Redis cache + associative link graph (REDIS_PREFIX namespaced)
   logger.ts              — File-based logger with source tags (~/.jarilo/jarilo.log)
   is-main.ts             — isMain(import.meta.url): run or imported, by resolved path (never a substring of argv[1])
-  owner.ts               — currentOwner() / runAsOwner(): who a memory operation runs as
+  owner.ts               — currentOwner() / runAsOwner() / configuredOwner() / callerIsAdmin(), TEAM_OWNER
+  identity.ts            — authenticate(token): the operator, or a user in $JARILO_HOME/users.json (hashes only)
   types/memory.ts        — All interfaces, constants, and type contracts
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge (1072 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1159 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -94,6 +98,8 @@ src/
 | `memory_intuition` | Check intuition signals: confidence, familiarity, patterns |
 | `memory_goal` | Create/update goals (active/completed/abandoned) — surfaced at every session start. Pass `goalId` to update in place |
 | `memory_pattern` | Pattern tripwires: create / update / mute / unmute / list. Edits take effect at the next injection |
+| `memory_share` | Publish a copy of one of the caller's own facts to the team space (never an episode, goal or pattern) |
+| `memory_unshare` | Withdraw a team record: its publisher, or an admin |
 
 ## Architecture Notes
 - All data stays local — embeddings via Ollama (port 11435; CPU by default, `docker-compose.gpu.yml` adds a GPU), storage via Qdrant + Redis in Docker
@@ -525,6 +531,46 @@ src/
   that restates a page AFTER the user typed again is not marked; goals and patterns written through
   their tools carry no origin, and `memory_consolidate`'s answer names no ids, so its memories keep
   the session id the model supplied. See IMPROVEMENTS.md
+- Team mode (step 3). Identity: `src/identity.ts` answers "who is calling" from a bearer token.
+  The operator's `JARILO_GATEWAY_TOKEN` is `configuredOwner()` and an admin; a per-user token is
+  looked up by SHA-256 in `$JARILO_HOME/users.json` (hashes only, 0600, re-read when mtime or size
+  changes, so a running gateway sees `npm run user` at once). SHA-256 and not a slow hash: the
+  tokens are 192 random bits. Every candidate is compared with `timingSafeEqual` whether or not an
+  earlier one matched. A users file that cannot be read lets no USER in and still lets the
+  operator in. A user id may not begin with `@` and may not equal the configured owner.
+  `authenticate()` is the seam for a company sign-in
+- The gateway runs the whole request inside `runAsOwner(identity.owner, …, { admin })` — `serve()`
+  is everything after the token check — and sets `JARILO_REQUIRE_OWNER_CONTEXT=1` on ITSELF the
+  first time any user is on record, never back off. `/ingest` writes `owner` on the queue entry.
+  `runOne` wraps `processSession` in the entry's owner (absent → `configuredOwner()`, which is
+  every entry the host's own hook writes), drops an entry naming an invalid owner instead of
+  retrying it for ever, and the sweep's promote+prune run once per owner from `db.listOwners()`
+  (a facet on the `owner` index; ADMINISTRATION, like `rawQdrant()`), skipping `@team`. The
+  extractor inherits strict mode from the gateway's environment
+- The team space is the reserved owner `TEAM_OWNER` (`@team`). Reads take `{ shared }` at the data
+  layer (`db.query`, `db.retrieve`; `ownedFilter(filter, shared)`), set through
+  `SearchFilters.includeShared` ONLY where memory is shown: `gatherContext` and `memory_search`.
+  Arbitration neighbours, `findNearDuplicate`, promote, prune, counts and every write by id stay
+  owner-only — `ownedIds` never passes `shared` — so nothing merges into, replaces, expires or
+  edits a team record in passing. `searchByEmbedding` drops a team copy whose `publishedFrom` is
+  in the same result set: the publisher has the original
+- `src/memory/team.ts` holds the only two writers. `shareMemory` copies one of the caller's ACTIVE
+  facts into `@team` (inside `runAsOwner(TEAM_OWNER)`) with `publishedBy` / `publishedFrom` /
+  `publishedAt`, never the `snippet`, keeping `origin`; refuses episodes, goals, patterns and
+  superseded memories; answers `already` when the source's `sharedAs` still resolves and `exists`
+  when the team space has a near-duplicate. `unshareMemory` needs the publisher or an admin;
+  whether the caller is one travels with the owner scope (`callerIsAdmin()`: outside any scope,
+  in a non-strict process, the caller is the operator). The mark is `(team: <who>) ` from
+  `originMark()`, ahead of `(external) `; `TEAM_LEGEND` once per rendering
+- `recordShown()` appends who/when/where/ids — never content — to `$JARILO_HOME/shown.log` each
+  time team records are shown (injection or search); `npm run team -- shown <id>` reads it. A
+  reader's own memories are not logged. `npm run purge -- --owner <id>` scopes the purge commands,
+  and in strict mode purge refuses to run without it
+- `retrieval.ts` builds linked memories by hand, not through `pointToMemory`: a field added to
+  `Memory` that matters when a memory is SHOWN has to be added there too. `origin` was missing, so
+  a memory reached through a link arrived without its `(external)` mark until step 3
+- A worktree created by name starts from `origin/main`, which is BEHIND local `main` between
+  pushes. Create executor worktrees from local `main` and have the executor enter them by path
 - The capture hook skips a session whose transcript FILE does not exist (`skipped: no transcript
   file` in pipeline.log) instead of queueing it. A path with no file is a session opened and closed
   without a prompt, or run without session persistence. All 28 `transcript-missing` failures on
@@ -554,7 +600,7 @@ src/
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1072 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1159 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)

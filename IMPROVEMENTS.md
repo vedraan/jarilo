@@ -22,15 +22,23 @@ about what it might need.
    origin rows below (shell-fetched content, the loose ends). Existing records are deliberately NOT
    migrated: a missing origin means trusted, and nothing can say after the fact where an old
    memory came from.
-4. **Team mode proper** — pluggable authentication (single token, per-user tokens, signed claims),
-   publish/unpublish between scopes, an injection log, admin operations, isolation tests. Sole-user
-   mode stays "team mode with one owner": the stdio and local paths do not change.
+4. **Team mode proper** — done in code and tests: per-user tokens behind an `authenticate()`
+   seam, every request and every extraction run as its caller, strict mode once anyone is on
+   record, a team space that is published to on purpose (`memory_share` / `memory_unshare`), a
+   record of who was shown what, operator commands, and a two-person end-to-end test through the
+   real gateway. Not done: it has never been run by an actual team, and the rows below marked
+   "team" are what a first deployment will want. Sole-user mode is "team mode with one owner":
+   the stdio and local paths did not change.
 5. Then the rest of the table, roughly in the order listed.
 
 ## Open
 
 | Priority | Item | Notes | Effort |
 |---|---|---|---|
+| P1 | Team: a teammate's own machine has no installer | `install-sandbox-capture.sh` sets up a CONTAINER through `docker exec`. A person joining a team needs the same three things on their laptop — the capture hook, the inject hook in gateway mode, the MCP registration with their token — and today has to do them by hand. A local variant of that installer, driven by a gateway URL and a token | Small |
+| P2 | Team: tools called from a laptop are filed under no project | The project a tool call belongs to comes from the `X-Jarilo-Project` header, fixed when the gateway is registered. That suits a container, which is one project; on a laptop with many, `memory_save` and `memory_search` run as project `unknown` unless the model passes `project`. The hooks do not have the problem (they use the session's directory). Either a project-scoped registration per repository, or the directive telling the model to pass `project` | Small |
+| P2 | Team: sign-in through a company identity provider | Tokens are issued by `npm run user` and never expire. `authenticate()` in `src/identity.ts` is the seam for verifying signed tokens instead (issuer, key set, which claim is the owner id); nothing behind it is built | Medium |
+| P3 | Team: loose ends | (a) A published record cannot be corrected, only withdrawn and published again. (b) `memory_timeline` and `memory_episodes` do not read the team space. (c) `shown.log` grows without bound. (d) The 8K cap is per owner, so a store's size is people × 8K with nothing above it. (e) `npm run user -- revoke` leaves that person's records; `npm run purge -- --owner` removes sessions, nothing removes an owner wholesale. (f) Queue, ingest and state files are keyed by session id alone — one namespace for all owners. The ids are unguessable, so this is hygiene, not a hole | Small |
 | P2 | Turns are counted by transcript entry, not by message | The triviality threshold (`MIN_MESSAGES`) counts transcript LINES, and the CLI writes one assistant message as several entries more often than not noticed: 28% of 1,260 assistant messages measured span two or more entries (text and each tool call separately). So a single question-and-answer exchange occasionally counts as four "messages" and is extracted instead of waiting for more — which is also why the end-to-end check "one exchange alone is skipped" fails about one run in eight. Count assistant turns by `message.id`, user turns by line | Small |
 | P3 | Version labels disagree | `package.json` and the MCP server both report 0.1.0 while the docs name releases up to v0.4.1. Pick one scheme before tagging a release | Small |
 | P3 | Origin loose ends | (a) `memory_goal` and `memory_pattern` writes carry no origin: a model talked into creating a goal or a tripwire is not caught by the pipeline's attribution, only by the goal list and the pattern list being visible. (b) `memory_consolidate` answers with counts, not ids, so its memories are stamped `tool` but never attributed to their real session or demoted. (c) An arbitration DELETE, or a supersede, records WHEN a memory stopped being believed and not WHICH session did it, so `npm run purge` cannot undo an invalidation — an `invalidatedBy` beside `invalidatedAt` would close that | Small |

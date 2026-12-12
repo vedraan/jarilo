@@ -4,9 +4,10 @@ A self-maintaining semantic memory layer for Claude Code. Stores, searches, and 
 
 Everything runs locally: Qdrant for vectors, Redis for session cache + link graph, Ollama for embeddings (CPU by default, GPU optional). Named after the Slavic god of spring and renewal — memory that renews itself each cycle.
 
-**Status.** Single-user, in daily use with Claude Code on Linux (including WSL2). Every record
-already carries an owner and a two-owner isolation suite passes, but multi-user access through
-the gateway is not built yet. What is open is listed in [IMPROVEMENTS.md](IMPROVEMENTS.md).
+**Status.** In daily single-user use with Claude Code on Linux (including WSL2). Team mode —
+several people on one gateway, each with private memory and a shared team space — is built and
+tested end to end, and has not yet been run by a real team. What is open is listed in
+[IMPROVEMENTS.md](IMPROVEMENTS.md).
 
 **Requirements.** Docker with Compose, Node.js (developed and tested on v23; v20 or newer should
 work), `jq`, and the Claude Code CLI.
@@ -57,7 +58,9 @@ Auto-allow the tools in **~/.claude/settings.json**:
       "mcp__jarilo__memory_reflect",
       "mcp__jarilo__memory_intuition",
       "mcp__jarilo__memory_goal",
-      "mcp__jarilo__memory_pattern"
+      "mcp__jarilo__memory_pattern",
+      "mcp__jarilo__memory_share",
+      "mcp__jarilo__memory_unshare"
     ]
   }
 }
@@ -540,6 +543,8 @@ stale build or an old gateway left detection off.
 | `memory_intuition` | Check intuition signals: confidence, familiarity, patterns, and pattern tripwires that fired, by name |
 | `memory_goal` | Create or update a goal. Pass `goalId` to update it in place |
 | `memory_pattern` | Create, update, mute, unmute or list pattern tripwires. See "Pattern tripwires" |
+| `memory_share` | Publish one of your own facts to the team space. See "Team mode" |
+| `memory_unshare` | Withdraw a record from the team space: its publisher, or an admin |
 
 ## Capture pipeline
 
@@ -872,6 +877,92 @@ extractor, the queue entry survives and the next `--sweep` retries it.
 | `QDRANT_COLLECTION` | `jarilo_memories` | Set explicitly to opt into isolation mode |
 | `REDIS_PREFIX` | `jarilo` | Set explicitly to opt into isolation mode |
 
+## Team mode
+
+Several people can use one Jarilo. Each has their own memory — nobody is shown anybody
+else's — and there is one shared **team space** that everyone can read and that holds only
+what someone chose to publish.
+
+It is the same gateway the sandbox containers use, with one difference: a token says *who* is
+calling. A gateway with no users on record is exactly the single-user gateway described above.
+
+### Add people
+
+On the host that runs the gateway:
+
+```bash
+npm run user -- add ann            # prints ann's token, once
+npm run user -- add bob --admin    # an admin can withdraw what others published
+npm run user -- list
+npm run user -- rotate ann         # a new token; the old one stops working
+npm run user -- revoke ann         # the token stops working; ann's memories stay
+```
+
+Tokens are stored as SHA-256 hashes in `~/.jarilo/users.json` (mode 0600): a copy of that file
+lets nobody in. A user id is letters, digits and `. _ @ -`; it may not begin with `@`, and it
+may not be the operator's own owner id.
+
+The operator's token (`JARILO_GATEWAY_TOKEN`) keeps working. It is the owner the installation
+is configured as — a team of one — with admin rights. A running gateway picks up a change to
+the users file without a restart.
+
+Each person registers the gateway the way a container does, with their own token in the
+`Authorization` header (see [Register it in each container](#register-it-in-each-container)).
+
+### What each person sees
+
+- **Their own memory**, as in single-user use: facts, episodes, goals, patterns. Every request,
+  every uploaded transcript and every extraction runs as its caller, and the store filters by
+  owner inside the query.
+- **The team space**, wherever memory is *shown* — the injected context and `memory_search` —
+  with each record marked `(team: name)` and one line saying what the mark means.
+
+From the moment a user is on record the gateway runs in strict mode: an operation outside
+somebody's scope is an error rather than a fall-back to the operator, and a record with no
+owner is shown to no one.
+
+### Publishing and withdrawing
+
+Nothing reaches the team space on its own.
+
+| Tool | What it does |
+|------|--------------|
+| `memory_share` | Publishes a copy of one of the caller's own facts, marked with their name. Their memory stays private. Publishing the same memory twice does nothing; publishing what the team space already says adds nothing and names who said it |
+| `memory_unshare` | Withdraws a record. Only its publisher or an admin may |
+
+Episodes, goals and patterns are refused: they are one person's narrative, commitments and
+tripwires. The conversation excerpt a memory may carry is not copied. A memory that came from
+outside content keeps its `(external)` mark when published.
+
+The rest of the system treats the team space as readable at most. Extraction and arbitration
+never see it, so a session cannot merge into, replace or delete a team record. Duplicate
+detection ignores it, so saving privately what the team also knows is allowed. It is never
+promoted or pruned: a record stays until it is withdrawn.
+
+### For the operator
+
+```bash
+npm run team                    # what is in the team space, and who published it
+npm run team -- shown <id>      # who has been shown one record, and when
+npm run team -- withdraw <id>   # take one down
+
+npm run purge -- --owner ann --session <id>     # purge works per person here
+```
+
+Every showing of a team record is appended to `~/.jarilo/shown.log` — who, when, where
+(injection or search) and the ids, never content — so that when a record is withdrawn you can
+tell who had already been told it.
+
+### What to know before relying on it
+
+- Transcripts are extracted **on the gateway host**, under its own Claude login. Whoever
+  operates that host can read an uploaded transcript until it is pruned.
+- Signing in through a company identity provider is not built. `authenticate()` in
+  `src/identity.ts` is the one place it would go.
+- There is no installer yet for a teammate's own machine: `install-sandbox-capture.sh` sets
+  up a container. See IMPROVEMENTS.md.
+- One team per gateway.
+
 ## Project structure
 
 ```
@@ -893,6 +984,7 @@ src/
     intuition.ts         — Intuition signals (relative baseline, familiarity, patterns)
     goals.ts             — Goal identity + in-place update
     patterns.ts          — Pattern tripwires: validation, cue compilation, in-place updates, fire stats
+    team.ts              — The team space: publish, withdraw, who was shown what
   pipeline/
     extract.ts           — Capture pipeline CLI: slice → extract → arbitrate → consolidate
     transcript.ts        — Claude Code JSONL slicing; marks what came from outside the conversation
@@ -901,15 +993,18 @@ src/
     backup.ts            — Backups: snapshot off the server, Redis dump, manifest, retention, restore drill
     doctor.ts            — `npm run doctor`: what is wrong with this installation, and what to run
     purge.ts             — `npm run purge`: list and remove what one session left in memory
+    users.ts             — `npm run user`: issue, rotate and revoke per-user tokens
+    team.ts              — `npm run team`: the team space, for the operator
   cache/redis.ts         — Redis cache + associative link graph
   logger.ts              — File-based logger with source tags (~/.jarilo/jarilo.log)
   is-main.ts             — Was this module run as a script, or imported?
   owner.ts               — Who a memory operation runs as (process-wide, or per request)
+  identity.ts            — Who a bearer token belongs to: the operator, or a user on record
   types/memory.ts        — All interfaces, constants, and type contracts
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge (1072 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1159 tests)
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
@@ -952,7 +1047,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1072 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1159 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)
