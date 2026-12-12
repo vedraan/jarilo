@@ -473,8 +473,10 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       if (!supersedes?.length) {
         // Goals are left out: this call stores no goal, and a notice offering a
         // goal's id as something to supersede is how a goal got retired.
+        // And state records: this call writes a lasting fact, and the two kinds
+        // are never duplicates of each other.
         const duplicate = await findNearDuplicate(embedding, undefined, {
-          excludeTags: GOAL_TAGS, visibleTo: sessionProjectOf(defaultProject) ?? null,
+          excludeTags: GOAL_TAGS, state: false, visibleTo: sessionProjectOf(defaultProject) ?? null,
         });
         if (duplicate) {
           // Byte-identical content carries no new information — nothing to record

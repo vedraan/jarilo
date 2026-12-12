@@ -174,6 +174,16 @@ export async function ensureCollection(): Promise<void> {
 // ─── Near-Duplicate Detection ───────────────────────────────────────
 
 /**
+ * Is a write of this stored as state? Only what says so, and never outside
+ * content, a goal or a pattern, which have lifecycles of their own. Asked by
+ * storeMemory, and by consolidation, which has to know the kind before it writes.
+ */
+export function isStateKind(input: { state?: boolean; origin?: MemoryOrigin; tags: string[] }): boolean {
+  return input.state === true && input.origin !== 'external'
+    && !isGoalTagged(input.tags) && !isPatternTagged(input.tags);
+}
+
+/**
  * Check if a memory with similar content already exists.
  * Uses the pre-computed embedding to find the nearest neighbor in Qdrant,
  * then checks if the cosine similarity exceeds the threshold.
@@ -187,6 +197,9 @@ export async function ensureCollection(): Promise<void> {
  *                  scopes the comparison to goals, which is what goal creation
  *                  needs: a new goal should be matched against other goals, not
  *                  against whatever unrelated fact happens to be nearest.
+ *                  `state` keeps the two kinds apart: how things stand and a
+ *                  lasting fact are never duplicates of each other. An external
+ *                  record has no kind, so `state: false` still finds it.
  * @param sampled - Ids already written to the calibration log for this
  *                  embedding. A caller that looks more than once for one memory
  *                  passes the same set each time, so that a pair is logged once.
@@ -199,6 +212,10 @@ export async function findNearDuplicate(
     tags?: string[];
     excludeTags?: readonly string[];
     excludeOrigin?: MemoryOrigin;
+    /** Only records of this origin. */
+    onlyOrigin?: MemoryOrigin;
+    /** true: only state records. false: none, unless external. Undefined: both. */
+    state?: boolean;
     visibleTo?: string | null;
     /** Only records a session of this project may change. See SearchFilters.domainOf. */
     domainOf?: string | null;
@@ -235,6 +252,15 @@ export async function findNearDuplicate(
   // See consolidateSession: what the session said is not a duplicate of what a
   // page said.
   if (filters?.excludeOrigin) mustNot.push({ key: 'origin', match: { value: filters.excludeOrigin } });
+  // For a caller looking for one origin, however near a record of another is.
+  if (filters?.onlyOrigin) must.push({ key: 'origin', match: { value: filters.onlyOrigin } });
+  // Kind. A lasting record has no `state` field at all, so it is excluded by
+  // what it lacks and not matched by a value.
+  const isState = { key: 'state', match: { value: true } };
+  if (filters?.state === true) must.push(isState);
+  if (filters?.state === false) {
+    mustNot.push({ must: [isState], must_not: [{ key: 'origin', match: { value: 'external' } }] });
+  }
   // For a caller that will CHANGE the match: the nearest record of the domain,
   // not the nearest record and then a question about it.
   if (filters?.domainOf !== undefined) {
@@ -383,10 +409,8 @@ export async function storeMemory(input: {
   }
 
   // How things stand right now is short-tier whatever the caller asked for, so
-  // that it fades in days. Outside content is never state, and neither is a
-  // goal or a pattern, which have lifecycles of their own.
-  const state = input.state === true && input.origin !== 'external'
-    && !isGoalTagged(input.tags) && !isPatternTagged(input.tags);
+  // that it fades in days. See isStateKind for what is never state.
+  const state = isStateKind(input);
   if (state) input = { ...input, tier: 'short' };
 
   const embedding = input.embedding ?? await embed(input.content, 'document');

@@ -554,6 +554,8 @@ export async function arbitrate(
 
   // Step 3: apply.
   const now = new Date().toISOString();
+  // State candidates called "already stored" that are stored all the same.
+  let restatedStates = 0;
   // What each candidate would be stored as if it is stored as NEW. Step 4 looks
   // for these very objects in `memories`: an update is a different object.
   const stored = new Map<number, ExtractedMemory>();
@@ -617,6 +619,16 @@ export async function arbitrate(
     }
 
     if (action === 'NOOP') {
+      // How things stand, said again, is stored again: dropped here, the older
+      // record would fade though it is still true. Consolidation replaces the
+      // state neighbour with it. Against a lasting neighbour alone the NOOP
+      // stands — a short-lived copy beside it would add nothing.
+      if (state && candidate.neighbors.some((n) => n.state && n.score >= DUPLICATE_SIMILARITY)) {
+        memories.push(base);
+        counts.add++;
+        restatedStates++;
+        continue;
+      }
       counts.noop++;
       continue;
     }
@@ -683,6 +695,7 @@ export async function arbitrate(
     memories.push(base);
     counts.add++;
   }
+  if (restatedStates) log.debug('state facts called already stored, stored to replace the older', { count: restatedStates });
 
   // Step 4: "is this already stored?" — for a fact in the session's own words
   // that is about to be stored as new and reads almost exactly like an EXTERNAL

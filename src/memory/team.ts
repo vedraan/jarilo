@@ -201,7 +201,7 @@ export async function copiesOfPurged(
  *   already published; `exists` if the team space already says the same thing
  *   (nothing is added, and the existing record's id and publisher come back).
  * @throws TeamError when the memory is not the caller's, is superseded, or is
- *   an episode, a goal or a pattern.
+ *   an episode, a goal, a pattern or a state fact.
  */
 export async function shareMemory(
   id: string,
@@ -216,6 +216,10 @@ export async function shareMemory(
   if (Number(p.confidence ?? 0) <= 0) throw new TeamError('that memory has been superseded; share the one that replaced it');
   if (p.kind === 'episode') throw new TeamError('an episode is the story of your session and stays yours; share a fact instead');
   if (isGoalTagged(tags) || isPatternTagged(tags)) throw new TeamError('goals and patterns are yours alone and are never shared');
+  // How things stand stops being true by itself, and nothing prunes the team space.
+  if (p.state === true) {
+    throw new TeamError('that memory says how things stand right now and the team space is never pruned, so save what should be shared as a lasting fact and share that');
+  }
   // A record of a private project is kept to that project's own sessions, and
   // the team space is every session there is. A released one may go: releasing
   // it was the decision that it can be seen anywhere.

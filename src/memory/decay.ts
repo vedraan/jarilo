@@ -9,6 +9,8 @@
 //
 // The first term decays exponentially — unused memories fade.
 // The second term reinforces — frequently accessed memories resist decay.
+// A state fact has the first term only: how things stood stops being true
+// however often it was asked about.
 
 import { type Memory, DECAY_RATES } from '../types/memory.js';
 
@@ -39,7 +41,9 @@ export function calculateImportance(memory: Memory, now: Date = new Date()): num
 
   // Reinforcement: each access adds diminishing returns (logarithmic).
   // 5 accesses ≈ +0.09, 10 ≈ +0.12, 50 ≈ +0.20
-  const reinforcement = Math.log1p(memory.accessCount) * 0.05;
+  // None for a state fact: from two accesses the term alone is above the prune
+  // threshold, and such a record would never fade.
+  const reinforcement = memory.state ? 0 : Math.log1p(memory.accessCount) * 0.05;
 
   return Math.min(1.0, Math.max(0, decayed + reinforcement));
 }

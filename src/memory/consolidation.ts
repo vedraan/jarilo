@@ -14,10 +14,10 @@
 // This is also called automatically on every memory_load via inject.ts,
 // which runs the same promote→prune sequence (without the store phase).
 
-import { storeMemory, storeEpisode, promoteMemories, pruneMemories, findNearDuplicate, touchMemory, LOG_CONTENT_LIMIT } from './store.js';
+import { storeMemory, storeEpisode, promoteMemories, pruneMemories, findNearDuplicate, isStateKind, LOG_CONTENT_LIMIT } from './store.js';
 import { embed } from './embeddings.js';
 import { storeLink, pruneWeakLinks } from '../cache/redis.js';
-import { hiddenProjectTags } from '../scope.js';
+import { domainConditions, hiddenProjectTags } from '../scope.js';
 import { GOAL_TAGS, isGoalTagged, type Memory, type MemoryOrigin, type MemoryTier, type SessionSentiment } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { AUTO_LINK_SIMILARITY } from '../types/memory.js';
@@ -85,7 +85,9 @@ export interface ConsolidationInput {
  *
  * For each memory:
  *   1. Embed the content (one embedding call)
- *   2. Check for near-duplicates using that embedding (cosine > 0.87 = skip)
+ *   2. Check for near-duplicates using that embedding (cosine > 0.87 = skip).
+ *      State and lasting facts are never duplicates of each other, and a state
+ *      fact that reads like a stored state record replaces it
  *   3. Store if unique (reuses the same embedding — no double-embed)
  *
  * If a session summary is provided, an episode is created linking all stored facts.
@@ -144,26 +146,27 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // goal-tagged, which memory_consolidate permits, keeps deduping against
       // goals so that it cannot mint a twin.
       //
-      // First against everything that is not outside content. An external fact
-      // is compared with everything: one that repeats anything already stored
-      // is dropped.
+      // First against everything that is not outside content, and of that only
+      // the lasting records: how things stood fades in days, and must not be the
+      // reason a lasting fact is never written. An external fact is compared
+      // with everything: one that repeats anything already stored is dropped.
+      //
+      // A state fact is not dropped at all. Lasting records are not its kind,
+      // and a state record it reads like is replaced further down.
       const goalScope = isGoalTagged(mem.tags) ? {} : { excludeTags: GOAL_TAGS };
       const scope = input.visibleTo !== undefined ? { visibleTo: input.visibleTo } : {};
-      const duplicate = await findNearDuplicate(
-        embedding,
-        undefined,
-        { ...goalScope, ...scope, ...(mem.origin === 'external' ? {} : { excludeOrigin: 'external' as const }) },
-        sampled,
-      );
-      if (duplicate) {
-        log.debug('skipping near-duplicate', { content: mem.content.slice(0, LOG_CONTENT_LIMIT), score: duplicate.score });
-        // Saying again how things stand keeps the stored statement of it alive:
-        // its decay clock starts over, and nothing else about it changes. Only
-        // state restating state — a record that is not state is left alone.
-        if (mem.state === true && mem.origin !== 'external' && duplicate.memory.state) {
-          await touchMemory(duplicate.memory.id, { countAccess: false });
+      const state = isStateKind(mem);
+      if (!state) {
+        const duplicate = await findNearDuplicate(
+          embedding,
+          undefined,
+          { ...goalScope, ...scope, ...(mem.origin === 'external' ? {} : { excludeOrigin: 'external' as const, state: false }) },
+          sampled,
+        );
+        if (duplicate) {
+          log.debug('skipping near-duplicate', { content: mem.content.slice(0, LOG_CONTENT_LIMIT), score: duplicate.score });
+          continue;
         }
-        continue;
       }
 
       // Then: a memory from the session's own words that reads like an EXTERNAL
@@ -177,19 +180,50 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // external memory has always meant. Trust is raised on purpose — by
       // memory_save with `supersedes` — never as a side effect.
       //
+      // This look is blind to kind, and asks the store for external records
+      // only: a nearer record of the session's own words must not hide one.
+      //
       // Only a record of the session's own domain is replaced. One it may be
       // shown but not change is left exactly as it is, and the memory is stored
-      // beside it, still external.
+      // beside it, still external. With nothing declared private the two looks
+      // are one query, and it is made once.
       if (mem.origin !== 'external') {
-        const domain = input.visibleTo !== undefined ? { domainOf: input.visibleTo } : {};
-        const mine = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope, ...domain }, sampled);
-        if (mine?.memory.origin === 'external') {
+        const reads = { ...goalScope, ...scope, onlyOrigin: 'external' as const };
+        const domain = input.visibleTo !== undefined ? domainConditions(input.visibleTo) : undefined;
+        const narrower = !!domain && (domain.must.length > 0 || domain.mustNot.length > 0);
+        const mine = await findNearDuplicate(
+          embedding,
+          undefined,
+          { ...reads, ...(narrower ? { domainOf: input.visibleTo } : {}) },
+          sampled,
+        );
+        const outside = !mine && narrower ? await findNearDuplicate(embedding, undefined, reads, sampled) : null;
+        if (mine) {
           supersedes = [mine.memory.id];
           origin = 'external';
           replaced = mine.memory;
-        } else if (input.visibleTo !== undefined) {
-          const outside = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope }, sampled);
-          if (outside?.memory.origin === 'external') origin = 'external';
+        } else if (outside) {
+          origin = 'external';
+        } else if (state) {
+          // Last, the newer state replaces the older, whether or not the wording
+          // changed: it was said today. Only when no external record matched —
+          // what ends up external may not retire a trusted record — and only a
+          // record of the session's own domain.
+          const older = await findNearDuplicate(
+            embedding,
+            undefined,
+            {
+              ...goalScope,
+              state: true,
+              excludeOrigin: 'external' as const,
+              ...(input.visibleTo !== undefined ? { domainOf: input.visibleTo } : {}),
+            },
+            sampled,
+          );
+          if (older) {
+            supersedes = [older.memory.id];
+            replaced = older.memory;
+          }
         }
       }
     }
@@ -198,6 +232,8 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     // record carried besides its text is kept: its tags, its excerpt, its tone,
     // and the higher of the two importances. Often that record is a memory the
     // session itself saved a moment ago, and this is extraction echoing it.
+    // An older STATE is the exception for excerpt and tone: they are about how
+    // things stood, not about what is being written.
     const memory = await storeMemory({
       content: mem.content,
       tier: mem.tier,
@@ -210,8 +246,8 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       origin,
       // storeMemory drops it from what ended up external, a goal or a pattern.
       state: mem.state,
-      ...(replaced?.snippet ? { snippet: replaced.snippet } : {}),
-      ...(replaced?.sentiment ? { sentiment: replaced.sentiment } : {}),
+      ...(replaced?.snippet && !replaced.state ? { snippet: replaced.snippet } : {}),
+      ...(replaced?.sentiment && !replaced.state ? { sentiment: replaced.sentiment } : {}),
       embedding, // pass through to avoid re-embedding
     });
     storedMemoryIds.push(memory.id);

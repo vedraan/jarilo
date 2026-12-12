@@ -231,29 +231,6 @@ export default async function (kit: TestKit): Promise<void> {
       async () => [{ index: 0, action: 'DELETE', targetId: over.id }]));
     assert(ended.counts.delete === 1 && !await believed(over.id), 'and may DELETE one');
 
-    // ── restating ──
-    const RESTATED = 'The ruddy turnstone upgrade is waiting for approval.';
-    const restated = await mk(RESTATED, { state: true });
-    await set(restated.id, { createdAt: daysAgo(5), lastAccessed: daysAgo(5) });
-    const asStored = await payload(restated.id);
-    const count = (await all()).length;
-    const plainAgain = await as(() => consolidateSession({ sessionId: 's-stfsame', memories: [fact(RESTATED)] }));
-    assert(plainAgain.stored === 0 && (await payload(restated.id)).lastAccessed === asStored.lastAccessed,
-      'a fact that is not state, dropped against a state record, refreshes nothing');
-    const again = await as(() => consolidateSession({ sessionId: 's-stfsame', memories: [fact(RESTATED, { state: true })] }));
-    const after = await payload(restated.id);
-    const changed = Object.keys({ ...asStored, ...after }).filter((k) => JSON.stringify(asStored[k]) !== JSON.stringify(after[k]));
-    assert(again.stored === 0 && again.stateStored === 0 && (await all()).length === count
-      && changed.join() === 'lastAccessed' && Date.now() - Date.parse(String(after.lastAccessed)) < 60_000,
-      `a restated state fact adds no record and refreshes only the stored one's lastAccessed (${changed.join()})`);
-
-    const PERMANENT = 'The bar-tailed godwit service listens on port 7000.';
-    const permanent = await mk(PERMANENT);
-    await set(permanent.id, { lastAccessed: daysAgo(5) });
-    const stamp = (await payload(permanent.id)).lastAccessed;
-    await as(() => consolidateSession({ sessionId: 's-stfsame', memories: [fact(PERMANENT, { state: true })] }));
-    assert((await payload(permanent.id)).lastAccessed === stamp, 'a state fact dropped against a record that is not state refreshes nothing');
-
     // ── the run line ──
     const home = process.env.JARILO_HOME!;
     const fake = join(kit.fixtureDir, 'stf-model.mjs');
