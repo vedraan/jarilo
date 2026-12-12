@@ -6053,22 +6053,39 @@ async function testOriginPipeline() {
 
   const fact = (content: string, external?: boolean) =>
     ({ content, tier: 'mid' as const, tags: ['project:origintest'], importance: 0.6, ...(external === undefined ? {} : { external }) });
+  const arbitrationPrompts: string[] = [];
   const { memories, counts } = await arbitrate([
     fact('The quasar exporter batch size is 800 rows.', true),
     fact('The quasar exporter no longer batches rows at all.', true),
     fact('The vendor page says quasar exports are limited to 20 requests per minute.', true),
     fact('Quasar exports are limited to 30 requests per minute.'),
     fact('The quasar exporter is owned by the data team.'),
-  ], async () => [
-    { index: 0, action: 'UPDATE' as const, targetId: trustedTarget.id, content: 'The quasar exporter batch size is 800 rows.' },
-    { index: 1, action: 'DELETE' as const, targetId: trustedTarget.id },
-    { index: 2, action: 'UPDATE' as const, targetId: outsideTarget.id, content: 'The vendor page says quasar exports are limited to 20 requests per minute.' },
-    { index: 3, action: 'UPDATE' as const, targetId: outsideTarget.id, content: 'Quasar exports are limited to 30 requests per minute.' },
-    { index: 4, action: 'ADD' as const },
-  ]);
+  ], async (prompt: string) => {
+    arbitrationPrompts.push(prompt);
+    // The call that reads the outside facts. It also answers for a candidate it was never shown.
+    if (prompt.includes('no longer batches rows')) {
+      return [
+        { index: 0, action: 'UPDATE' as const, targetId: trustedTarget.id, content: 'The quasar exporter batch size is 800 rows.' },
+        { index: 1, action: 'DELETE' as const, targetId: trustedTarget.id },
+        { index: 2, action: 'UPDATE' as const, targetId: outsideTarget.id, content: 'The vendor page says quasar exports are limited to 20 requests per minute.' },
+        { index: 4, action: 'NOOP' as const },
+      ];
+    }
+    // The call for the session's own facts. It names an external memory it was never shown, and an outside candidate.
+    return [
+      { index: 0, action: 'NOOP' as const },
+      { index: 3, action: 'UPDATE' as const, targetId: outsideTarget.id, content: 'Quasar exports are limited to 30 requests per minute.' },
+      { index: 4, action: 'ADD' as const },
+    ];
+  });
 
-  assert(counts.add === 3 && counts.update === 2 && counts.delete === 0,
-    `two verdicts refused and stored as ADDs (add ${counts.add}, update ${counts.update}, delete ${counts.delete})`);
+  assert(counts.add === 4 && counts.update === 1 && counts.delete === 0 && counts.noop === 0,
+    `three verdicts refused and stored as ADDs, and none taken from the wrong call (add ${counts.add}, update ${counts.update}, delete ${counts.delete}, noop ${counts.noop})`);
+  assert(arbitrationPrompts.length === 2
+    && !arbitrationPrompts[0].includes('800 rows') && !arbitrationPrompts[0].includes('no longer batches')
+    && !arbitrationPrompts[0].includes(outsideTarget.content) && arbitrationPrompts[0].includes('owned by the data team')
+    && arbitrationPrompts[1].includes('800 rows') && !arbitrationPrompts[1].includes('owned by the data team'),
+    "the session's own facts are arbitrated in a call that holds no outside text — no outside fact, no external memory — and the outside facts in a second one");
   const rewrite = memories.find((m) => m.content === 'The quasar exporter batch size is 800 rows.');
   assert(!!rewrite && !rewrite.supersedes && rewrite.origin === 'external',
     'an external fact may not UPDATE a trusted memory: it is stored beside it, marked external');
@@ -6080,8 +6097,8 @@ async function testOriginPipeline() {
   assert(corrected?.supersedes?.includes(outsideTarget.id) === true && corrected.origin === 'external',
     'an external fact may UPDATE an external memory');
   const restated = memories.find((m) => m.content.includes('30 requests'));
-  assert(restated?.supersedes?.includes(outsideTarget.id) === true && restated.origin === 'external',
-    `an update ONTO an external memory stays external, whoever wrote it (got ${restated?.origin})`);
+  assert(!!restated && !restated.supersedes && restated.origin === 'session',
+    `a session fact is not shown external memories, so it cannot be merged into one: it is stored as the session's own, beside it (got ${restated?.origin})`);
   const added = memories.find((m) => m.content.includes('owned by the data team'));
   assert(added?.origin === 'session' && !added.supersedes, 'everything else is stored as session');
 }

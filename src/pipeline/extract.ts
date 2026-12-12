@@ -409,7 +409,9 @@ export async function arbitrate(
       index: i,
       fact,
       embedding,
-      neighbors: neighbors.map((n) => ({
+      // A candidate in the session's own words is never SHOWN outside content,
+      // and a memory it was not shown is not a valid target. See step 2.
+      neighbors: neighbors.filter((n) => fact.external === true || n.memory.origin !== 'external').map((n) => ({
         id: n.memory.id,
         content: n.memory.content,
         createdAt: n.memory.createdAt,
@@ -420,19 +422,35 @@ export async function arbitrate(
     });
   }
 
-  // Step 2: one batched call for all candidates — cheaper than N calls, and it
-  // lets the model see the whole batch so it does not ADD two candidates that
-  // should have merged into one memory.
-  const prompt = buildArbitrationPrompt({
-    today: new Date().toISOString().split('T')[0],
-    candidates: withNeighbors.map((c) => ({
-      index: c.index,
-      content: c.fact.content,
-      neighbors: c.neighbors,
-    })),
-  });
-
-  const verdicts = await runArbitration(prompt);
+  // Step 2: one batched call per KIND of candidate. Batched, because it is
+  // cheaper than N calls and lets the model see candidates that should merge
+  // into one memory. Per kind, because of what a verdict can do.
+  //
+  // The call that decides for the session's own facts writes TRUSTED memories:
+  // an UPDATE stores the content the model returns. So that call must contain
+  // no outside text at all — no fact drawn from outside content, and no
+  // external memory as a neighbour (filtered in step 1). Extraction is already
+  // split this way; one shared arbitration call was where a page's words and a
+  // trusted write still met in the same prompt. The second call reads the
+  // outside facts, and nothing it returns can be trusted or can touch a trusted
+  // memory — the rules below see to that.
+  //
+  // A verdict counts only for a candidate that was IN the call that returned
+  // it: the outside call must not be able to answer for a trusted candidate.
+  const today = new Date().toISOString().split('T')[0];
+  const verdicts: ArbitrationVerdict[] = [];
+  for (const group of [
+    withNeighbors.filter((c) => c.fact.external !== true),
+    withNeighbors.filter((c) => c.fact.external === true),
+  ]) {
+    if (!group.length) continue;
+    const answered = await runArbitration(buildArbitrationPrompt({
+      today,
+      candidates: group.map((c) => ({ index: c.index, content: c.fact.content, neighbors: c.neighbors })),
+    }));
+    const asked = new Set(group.map((c) => c.index));
+    verdicts.push(...answered.filter((v) => asked.has(v.index)));
+  }
   const byIndex = new Map(verdicts.map((v) => [v.index, v]));
 
   // Step 3: apply.
@@ -515,7 +533,9 @@ export async function arbitrate(
       // An update onto outside content stays outside content, whoever wrote the
       // update: otherwise the assistant restating an external memory in a later
       // session would launder it into a trusted one. Trust is raised on purpose
-      // (memory_save with supersedes), never as a side effect.
+      // (memory_save with supersedes), never as a side effect. Since the calls
+      // were split, a candidate in the session's own words is not shown external
+      // memories and cannot name one here; the rule stays as the last line.
       memories.push({
         ...base,
         content: verdict.content,
