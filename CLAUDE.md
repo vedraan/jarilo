@@ -71,7 +71,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1275 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1303 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -91,7 +91,7 @@ src/
 | Tool | Purpose |
 |---|---|
 | `memory_load` | Load relevant memories for a task. The inject hook's code path — call it directly only mid-session, or as a manual fallback |
-| `memory_save` | Store a memory with tier, tags, importance, sentiment, temporal ref, snippet. Pass `supersedes: [id]` to correct/replace an existing memory |
+| `memory_save` | Store a memory with tier, tags, importance, sentiment, temporal ref, snippet. Pass `supersedes: [id]` to correct/replace an existing memory. A `goal:*` tag is left off, here and by `memory_consolidate`: a goal is set with `memory_goal` |
 | `memory_search` | Semantic search with optional multi-hop link-following |
 | `memory_consolidate` | End-of-session: store memories, create episode (mood/surprises), promote, prune |
 | `memory_episodes` | Search session episodes (narrative summaries) |
@@ -497,30 +497,35 @@ src/
   external. An UPDATE onto an external memory stays external whoever wrote the update: the assistant
   restating an external memory in a clean position would otherwise launder it. Trust is raised
   deliberately (`memory_save` with `supersedes`), never as a side effect. Arbitration is TWO
-  calls, like extraction. The session's own candidates are decided in a call that holds no
-  outside text — no outside fact, and external memories are filtered out of the neighbours they
-  are shown — because an UPDATE there stores the MODEL'S content as a trusted memory; one shared
-  prompt was where a page's words and a trusted write still met. The outside candidates go in a
-  second call, and a verdict counts only for a candidate that was in the call that returned it
-  (each call numbers its candidates from 0, as the prompt's example does, and answers are mapped
-  back by position — numbering across both calls made the second start at 3 or 7, and a model
-  that renumbered lost every verdict). A failure of the outside call is caught: its candidates
-  get no verdict and are stored as new. The cost: a session fact can no longer merge into or
-  retire an external memory THROUGH THE MODEL. `consolidateSession` decides that one case in
-  code, in two steps. A non-external memory is first checked against everything that is not
-  external (`findNearDuplicate` with `excludeOrigin: 'external'`; a hit drops it, as always).
-  If it then reads like an EXTERNAL memory (>= 0.87) it REPLACES that memory and is stored
-  external — what an update onto an external memory has meant since origins existed. Code
-  cannot tell the user correcting a page from the assistant repeating it, and both other
-  answers were tried the same night: dropping it lost the correction ("30 a minute" against a
-  page's "20" scores 0.998), and storing it as trusted let a restatement launder the page. An
-  external fact that repeats anything already stored is still dropped. Do not change this
-  rule without a way to know which SPEAKER a fact came from. The replacement inherits the
-  replaced record's tags, snippet, sentiment and the higher importance — nobody merged the two —
-  but NOT its tier: a `long` save demoted after a web read, which extraction then echoes,
-  becomes a `mid` external record, and each later restatement replaces it again (the superseded
-  ones decay and are pruned). That cost is known; the refinement is designed in IMPROVEMENTS.md
-  ("Arbitrate a session fact against the external memory it reads like"), not built
+  calls, like extraction, and sometimes a third. The session's own candidates are decided in a
+  call that holds no outside text — no outside fact, and external memories are filtered out of the
+  neighbours they are shown — because an UPDATE there stores the MODEL'S content as a trusted
+  memory; one shared prompt was where a page's words and a trusted write still met. The outside
+  candidates go in a second call, and a verdict counts only for a candidate that was in the call
+  that returned it (each call numbers its candidates from 0, as the prompt's example does, and
+  answers are mapped back by position — numbering across both calls made the second start at 3 or
+  7, and a model that renumbered lost every verdict). A failure of the outside call is caught: its
+  candidates get no verdict and are stored as new. The cost: a session fact can no longer merge
+  into or retire an external memory THROUGH THE MODEL. Hence the third call: a session fact about to
+  be stored as new that reads like an external memory (>= 0.87, `RESTATEMENT_SIMILARITY`) is
+  first asked "is this already stored?", in a call holding only such candidates and the external
+  memories they resemble. Only NOOP is honoured: the stored memory stays and the candidate is
+  dropped. Any other answer, none, or a failed call changes nothing. The call cannot raise trust
+  and writes no text; what it can do wrong is keep an external memory that a correction should
+  have replaced. It exists because the commonest such fact is extraction echoing a memory the
+  session itself saved after a web read, and replacing the save with its echo cost it the tier it
+  was saved with. What goes on after that, `consolidateSession` decides in code, in two steps. A
+  non-external memory is first checked against everything that is not external
+  (`findNearDuplicate` with `excludeOrigin: 'external'`; a hit drops it, as always). If it then
+  reads like an EXTERNAL memory (>= 0.87) it REPLACES that memory and is stored external — what an
+  update onto an external memory has meant since origins existed. Code cannot tell the user
+  correcting a page from the assistant repeating it, and both other answers were tried the same
+  night: dropping it lost the correction ("30 a minute" against a page's "20" scores 0.998), and
+  storing it as trusted let a restatement launder the page. An external fact that repeats
+  anything already stored is still dropped. Do not change this rule without a way to know which
+  SPEAKER a fact came from. The replacement inherits the replaced record's tags, snippet,
+  sentiment and the higher importance — nobody merged the two — but NOT its tier: what replaces a
+  `long` external record is a `mid` one
 - `storeMemory` caps an external memory at the mid tier, `promoteMemories` lets one climb short → mid
   and never to long, and `getPinnedMemories` excludes it. Behaviour keys on `origin === 'external'`
   ONLY: `session`, `tool` and a missing origin (everything stored before origins) are all trusted
@@ -698,13 +703,15 @@ src/
   private by its `project:<name>` tag, also when it carries another project's tag as well; an
   episode by its `project` FIELD (a tag would make episodes match project-scoped searches).
   `hiddenFrom(sessionProject, record)` is the one predicate; `null` is a session with no project
-- What is SHOWN asks, what maintains the store never does. `SearchFilters.visibleTo` puts the rule
-  INSIDE the query (`searchByEmbedding`, `searchEpisodes`) so hidden records do not use up the
-  top-K; `getPinnedMemories` and `getRecentEpisodes` filter BEFORE they take their top few;
+- What is SHOWN asks, and so does what merges; what only maintains the store never does.
+  `SearchFilters.visibleTo` puts the rule INSIDE the query (`searchByEmbedding`, `searchEpisodes`)
+  so hidden records do not use up the top-K; `getPinnedMemories` and `getRecentEpisodes` filter
+  BEFORE they take their top few;
   `gatherContext` filters the four buckets once more for what arrives through links, which are
   fetched by id. The read tools pass the session's own project (`sessionProjectOf`), never one
-  named in the call. Arbitration, dedup, promotion, pruning, purge and backup leave `visibleTo`
-  undefined and see everything
+  named in the call. Promotion, pruning, purge and backup leave `visibleTo` undefined and see
+  everything; arbitration and the pipeline's duplicate check compare a session's facts with what
+  that session may be shown
 - Episodes are returned by the ordinary memory search too. The first version of the filter keyed
   on tags only, and a private project's session narrative arrived in another project as a
   "relevant memory" — the dry run caught it. So the query excludes by the `project` field as well,
@@ -718,13 +725,40 @@ src/
   wrote it; `storeEpisode` records `project`. Existing episodes were given theirs from the
   pipeline log, where it could be read
 - Two things cross on purpose. A private project's stalled goal is replaced, at gather time, by
-  `concealGoal()`: same id and dates, the text "A goal in a private project", the label `private`
-  — so every renderer downstream has nothing to leak. And one record can be RELEASED: the tag
+  `concealGoal()`: the same dates and no id, the text "A goal in a private project", the label
+  `private` — so every renderer downstream has nothing to leak. And one record can be RELEASED: the tag
   `scope:everywhere`, set only by `npm run scope -- release <id>` (`src/ops/scope.ts`).
   `storeMemory` strips `scope:*` from every write and the pipeline lists the family as
   reserved, so no save, extraction or inherited tag can release anything; an update to a released
   record is private again. `shareMemory` refuses an unreleased private record. The doctor's
   `private projects` check prints a count, never the names
+- What may be shown follows the SESSION's project — its directory, or the `X-Jarilo-Project`
+  header (`sessionProjectOf`, and `sessionProject` in `gatherContext` / `BundleOptions`) — never
+  a name in a call. `memory_load`'s `project` still chooses what the context is built around.
+  Before, any session could ask for a private project's whole context by name
+- Hiding the text is not enough, because an id is a handle on the record. The line that stands for
+  a concealed goal carries none, `memory_goal` by id refuses (`mergeableHere`), `memory_save`'s
+  duplicate search is scoped (`findNearDuplicate(..., { visibleTo })`), since its notice quotes
+  the match and offers to replace it, and its `supersedes` passes by what `hiddenHere` finds. The
+  first version hid the text and left each of these open
+- Merging is narrower than showing (`sameDomain()` in `src/scope.ts`): a session merges only into
+  what it may be shown, and a private project's session only into that project's own records, in
+  these places — folding a restated goal (`createOrUpdateGoal`'s `sessionProject`), `memory_goal`
+  by id, the goals offered to the extraction prompt (also the allowlist for `goalUpdates`) and
+  arbitration's neighbours (`arbitrate`'s third parameter). The duplicate check in
+  `consolidateSession` asks `visibleTo`, what may be shown. So a goal restated in another project
+  becomes a new goal there, and `example-private`'s session cannot record progress on a goal of
+  `example-open`. Before, a private project's goal was listed, text and all, in another project's
+  extraction prompt, and a restated goal could be folded into it
+- A directory inside a private project is that project (`privateProjectAt()`), compared without
+  regard to case, under the declared name: in `projectNameFromPath` (the stdio server and the
+  inject hook's local mode) and in `processSession`, which re-derives the project from the queue
+  entry's `cwd`. A session one level down, or in a checkout differing only in case, was another,
+  public project, and what it wrote was shown everywhere. The match is by name against every
+  directory in the path. A gateway caller's project stays what its header says: a container has
+  no declaration to consult
+- A goal updated in place loses its release (`updateGoal` drops `scope:*`): text rewritten after
+  the operator released the record is not what they released
 - A memory QUOTED anywhere is one line, with its mark. `quoteOf(m, max)` in types/memory.ts is
   for a memory's text inside a line ABOUT it — `memory_reflect` (contradictions, orphans,
   consolidation topics), the near-duplicate notice of `memory_save` (which offers to REPLACE the
@@ -761,7 +795,7 @@ src/
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1275 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1303 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
