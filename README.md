@@ -906,8 +906,26 @@ The operator's token (`JARILO_GATEWAY_TOKEN`) keeps working. It is the owner the
 is configured as — a team of one — with admin rights. A running gateway picks up a change to
 the users file without a restart.
 
-Each person registers the gateway the way a container does, with their own token in the
-`Authorization` header (see [Register it in each container](#register-it-in-each-container)).
+### Join a team
+
+On each person's own machine. It needs a checkout of this repository — for two hook files —
+and node. No stores, no build.
+
+```bash
+git clone https://github.com/vedraan/jarilo.git && cd jarilo
+
+# with the gateway URL and the token the operator gave you
+claude mcp add --transport http --scope user jarilo <gateway-url>/mcp \
+  --header "Authorization: Bearer <your token>"
+
+npm run install:client -- <your-name>     # the name is optional
+```
+
+`install:client` registers the hook that uploads a finished session and the one that injects
+memory at the first prompt, and writes the directive block. It never sees the token: both
+hooks read it from that registration each time they run. A session's project is the name of
+the directory it runs in. It refuses on a machine that has the host integration, where it
+would capture every session twice.
 
 ### What each person sees
 
@@ -959,8 +977,9 @@ tell who had already been told it.
   operates that host can read an uploaded transcript until it is pruned.
 - Signing in through a company identity provider is not built. `authenticate()` in
   `src/identity.ts` is the one place it would go.
-- There is no installer yet for a teammate's own machine: `install-sandbox-capture.sh` sets
-  up a container. See IMPROVEMENTS.md.
+- Memory tools called from a teammate's machine are filed under project `unknown` unless the
+  call names a `project`: the project of a tool call comes from a header fixed at
+  registration. The hooks do not have this limit. See IMPROVEMENTS.md.
 - One team per gateway.
 
 ## Project structure
@@ -1004,7 +1023,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1159 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1182 tests)
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
@@ -1016,6 +1035,7 @@ src/
     jarilo-directive.md  — Canonical behavioral block for both CLAUDE.md files
     install-sandbox-capture.sh — One-time per-container install of all of it
     install-host.sh      — The same for the host: hook entries, directive, operator name
+    install-client.sh    — The same for a machine that uses somebody else's gateway (npm run install:client)
     install-merge.cjs    — The settings/CLAUDE.md merge both installers run
 ```
 
@@ -1047,7 +1067,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1159 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1182 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)

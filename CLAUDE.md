@@ -69,7 +69,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1159 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1182 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -81,6 +81,7 @@ src/
     jarilo-directive.md  — Canonical behavioral block, written into both CLAUDE.md files
     install-sandbox-capture.sh — One-time per-container install of the whole integration
     install-host.sh      — The same for the host (npm run install:host): hook entries, directive, operator name
+    install-client.sh    — The same for a machine that only talks to a gateway (npm run install:client)
     install-merge.cjs    — The settings.json / CLAUDE.md merge that BOTH installers run
 ```
 
@@ -571,6 +572,19 @@ src/
   a memory reached through a link arrived without its `(external)` mark until step 3
 - A worktree created by name starts from `origin/main`, which is BEHIND local `main` between
   pushes. Create executor worktrees from local `main` and have the executor enter them by path
+- Three installers, one merge. `install-client.sh` (`npm run install:client`) is for a machine
+  that only talks to a gateway: the container-side capture hook and the inject hook in gateway
+  mode, run from the checkout, plus the directive. It checks that the `claude mcp add` registration
+  exists WITHOUT reading the token out of it (both hooks read it at run time), and refuses where
+  `capture-session.sh` is registered — the host integration — because both capture hooks would
+  then fire. A test runs the entries it wrote against a stub gateway; that test spawns the hooks
+  ASYNCHRONOUSLY, because the stub lives in the test process and `spawnSync` would stop it answering
+- Payload indexes come from ONE list, `PAYLOAD_INDEXES` in types/memory.ts: a new collection is
+  created with all of them, `ensureCollection` gives an existing one whichever it lacks, and the
+  doctor checks the same list. `createPayloadIndex` is called with `wait: true` — without it the
+  call returns before the index exists, so the caller reports done while a search still runs
+  unindexed and the next process creates the index a second time. `confidence` is on the list:
+  every search filters on it
 - The capture hook skips a session whose transcript FILE does not exist (`skipped: no transcript
   file` in pipeline.log) instead of queueing it. A path with no file is a session opened and closed
   without a prompt, or run without session persistence. All 28 `transcript-missing` failures on
@@ -600,7 +614,7 @@ src/
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1159 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1182 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
