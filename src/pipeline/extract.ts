@@ -43,7 +43,7 @@ import { isMain } from '../is-main.js';
 import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { followPublished } from '../memory/team.js';
 import { strictWhenShared } from '../identity.js';
-import { isProjectName, privateProjects } from '../scope.js';
+import { isProjectName, privateProjects, sameDomain } from '../scope.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
 import {
@@ -381,6 +381,7 @@ export interface ArbitrationCounts {
 export async function arbitrate(
   candidates: Array<ExtractionOutput['facts'][number] & { external?: boolean }>,
   runArbitration: (prompt: string) => Promise<ArbitrationVerdict[]>,
+  sessionProject?: string | null,
 ): Promise<{ memories: ExtractedMemory[]; counts: ArbitrationCounts }> {
   const counts: ArbitrationCounts = { add: 0, update: 0, delete: 0, noop: 0 };
   const privateTags = privateProjects().map((name) => `project:${name}`);
@@ -412,10 +413,19 @@ export async function arbitrate(
     // goal is stored beside it once, since it cannot NOOP against it; repeats then
     // match that stored fact. consolidateSession's dedup skips goals to match, or
     // the fact would be dropped there instead.
-    const neighbors = await searchByEmbedding(embedding, ARBITRATION_NEIGHBORS, 0.0, {
+    //
+    // And private projects. A neighbour is something a model may be told to
+    // UPDATE, with its text in front of it, so the neighbours of a session's
+    // facts are records of that session's own domain: nothing of a private
+    // project it is not in, and — from a private project's session — nothing
+    // but that project's own. `sessionProject` undefined is a caller that is
+    // not a session, and it compares with everything.
+    const found = await searchByEmbedding(embedding, ARBITRATION_NEIGHBORS, 0.0, {
       excludeKind: 'episode',
       excludeTags: [...PATTERN_TAGS, ...GOAL_TAGS],
+      ...(sessionProject !== undefined ? { visibleTo: sessionProject } : {}),
     });
+    const neighbors = sessionProject !== undefined ? found.filter((n) => sameDomain(sessionProject, n.memory)) : found;
     withNeighbors.push({
       index: i,
       fact,
@@ -927,7 +937,12 @@ export async function processSession(
     // Not a goal-tagged memory the pipeline has marked external. Its text was
     // written after an outside read; this prompt is the one that must hold no
     // outside text, and goalUpdates must not be able to move it.
-    const goals = (await getMemoriesByTag('goal:active')).filter((g) => g.origin !== 'external');
+    // Nor a goal outside this session's domain: a private project's goal is not
+    // listed, text and all, in another project's extraction prompt, and a
+    // private project's session cannot write its progress onto a public goal.
+    // The list below is also the allowlist for goalUpdates.
+    const here = isProjectName(entry.project) ? entry.project : null;
+    const goals = (await getMemoriesByTag('goal:active')).filter((g) => g.origin !== 'external' && sameDomain(here, g));
     activeGoals = goals.map((g) => ({
       id: g.id,
       content: g.content,
@@ -1000,7 +1015,7 @@ export async function processSession(
     log.warn('facts derived from pattern signals dropped', { dropped: extractedFacts.length - facts.length });
   }
   const external: ProcessResult['external'] = outsideFailed ? 'failed' : facts.filter((f) => f.external).length;
-  const arbitrated = await arbitrate(facts, deps.runArbitration);
+  const arbitrated = await arbitrate(facts, deps.runArbitration, isProjectName(entry.project) ? entry.project : null);
   const { counts } = arbitrated;
   const memories = stampProject(stripReservedTags(arbitrated.memories), entry.project);
 
@@ -1037,6 +1052,7 @@ export async function processSession(
     surprises: episode?.surprises,
     patternOutcomes: patternOutcomes.length ? patternOutcomes : undefined,
     project: isProjectName(entry.project) ? entry.project : undefined,
+    visibleTo: isProjectName(entry.project) ? entry.project : null,
   });
 
   writeState(entry.sessionId, slice.lastLine);

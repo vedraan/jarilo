@@ -102,3 +102,22 @@ export function hiddenFrom(
   if (record.project !== undefined && hidden.includes(`project:${record.project}`)) return true;
   return (record.tags ?? []).some((tag) => hidden.includes(tag));
 }
+
+/**
+ * May a session in `sessionProject` MERGE INTO this record — fold a goal into
+ * it, update it in place, record progress on it, hand it to a model as
+ * something to update?
+ *
+ * Narrower than "may be shown". The record must be one the session may be shown;
+ * and if the session's own project is private, the record must be that
+ * project's. Text written in a private project's session must not come to rest
+ * in a record every other session is shown.
+ */
+export function sameDomain(
+  sessionProject: string | null | undefined,
+  record: { tags?: readonly string[]; project?: string },
+): boolean {
+  if (hiddenFrom(sessionProject, record)) return false;
+  if (!sessionProject || !privateProjects().includes(sessionProject)) return true;
+  return (record.tags ?? []).includes(`project:${sessionProject}`) || record.project === sessionProject;
+}

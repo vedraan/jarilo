@@ -61,6 +61,13 @@ export interface ConsolidationInput {
   patternOutcomes?: Array<{ name: string; engaged: boolean }>;
   /** The project of the session. Recorded on the episode; see Episode.project. */
   project?: string;
+  /**
+   * The project of the session, for private projects: `null` when it has none.
+   * The duplicate check compares with what that session may be shown, so a
+   * fact stated in one project is not dropped because a private project's
+   * record already says it. Undefined compares with everything.
+   */
+  visibleTo?: string | null;
 }
 
 /**
@@ -120,10 +127,11 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // is compared with everything: one that repeats anything already stored
       // is dropped.
       const goalScope = isGoalTagged(mem.tags) ? {} : { excludeTags: GOAL_TAGS };
+      const scope = input.visibleTo !== undefined ? { visibleTo: input.visibleTo } : {};
       const duplicate = await findNearDuplicate(
         embedding,
         undefined,
-        { ...goalScope, ...(mem.origin === 'external' ? {} : { excludeOrigin: 'external' as const }) },
+        { ...goalScope, ...scope, ...(mem.origin === 'external' ? {} : { excludeOrigin: 'external' as const }) },
       );
       if (duplicate) {
         log.debug('skipping near-duplicate', { content: mem.content.slice(0, LOG_CONTENT_LIMIT), score: duplicate.score });
@@ -141,7 +149,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // external memory has always meant. Trust is raised on purpose — by
       // memory_save with `supersedes` — never as a side effect.
       if (mem.origin !== 'external') {
-        const outside = await findNearDuplicate(embedding, undefined, goalScope);
+        const outside = await findNearDuplicate(embedding, undefined, { ...goalScope, ...scope });
         if (outside?.memory.origin === 'external') {
           supersedes = [outside.memory.id];
           origin = 'external';

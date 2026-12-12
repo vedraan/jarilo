@@ -18,6 +18,7 @@ import type { Memory } from '../types/memory.js';
 import { isPatternTagged } from '../types/memory.js';
 import { embed } from './embeddings.js';
 import { storeMemory, findNearDuplicate, LOG_CONTENT_LIMIT } from './store.js';
+import { sameDomain } from '../scope.js';
 import { recacheMemory } from '../cache/redis.js';
 import { createLogger } from '../logger.js';
 import { db } from './db.js';
@@ -197,6 +198,12 @@ export async function createOrUpdateGoal(input: {
   status: GoalStatus;
   progress?: string;
   tags: string[];
+  /**
+   * The project of the session that states the goal; `null` when it has none.
+   * A goal is folded only into one of the same domain — see sameDomain().
+   * Undefined compares with every goal, as before.
+   */
+  sessionProject?: string | null;
 }): Promise<GoalRecord> {
   const now = new Date().toISOString();
   const content = composeContent(input.description, input.progress);
@@ -205,7 +212,15 @@ export async function createOrUpdateGoal(input: {
   // Match against goals of any status: restating a completed goal should
   // reopen that record, not create a parallel active twin.
   for (const status of ['active', 'completed', 'abandoned'] as const) {
-    const match = await findNearDuplicate(embedding, 0.87, { tags: [`goal:${status}`] });
+    const match = await findNearDuplicate(embedding, 0.87, {
+      tags: [`goal:${status}`],
+      ...(input.sessionProject !== undefined ? { visibleTo: input.sessionProject } : {}),
+    });
+    // Folding writes this session's words into that record and answers with
+    // what the record says. Only inside one domain: not into a private
+    // project's goal from elsewhere, and not into a public goal from a private
+    // project's session. Otherwise it is a new goal.
+    if (match && input.sessionProject !== undefined && !sameDomain(input.sessionProject, match.memory)) continue;
     if (match) {
       log.info('goal create folded into existing goal', {
         goalId: match.memory.id,

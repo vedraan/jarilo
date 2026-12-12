@@ -44,7 +44,7 @@ import { consolidateSession, type ExtractedMemory } from '../memory/consolidatio
 import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/team.js';
 import { callerIsAdmin } from '../owner.js';
 import { db } from '../memory/db.js';
-import { hiddenFrom, isProjectName, privateProjects } from '../scope.js';
+import { hiddenFrom, isProjectName, privateProjects, sameDomain } from '../scope.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
@@ -200,6 +200,22 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     }
     const p = (point?.payload ?? {}) as Record<string, unknown>;
     return hiddenFrom(sessionProjectOf(defaultProject) ?? null, {
+      tags: Array.isArray(p.tags) ? (p.tags as string[]) : [],
+      project: typeof p.project === 'string' ? p.project : undefined,
+    });
+  };
+
+  /** May the calling session write INTO this record? See sameDomain(). An id the store cannot look up is left to the caller. */
+  const mergeableHere = async (id: string): Promise<boolean> => {
+    let point: { payload?: Record<string, unknown> | null } | undefined;
+    try {
+      [point] = await db.retrieve({ ids: [id], with_payload: true, with_vector: false });
+    } catch {
+      return true;
+    }
+    if (!point) return true;
+    const p = (point.payload ?? {}) as Record<string, unknown>;
+    return sameDomain(sessionProjectOf(defaultProject) ?? null, {
       tags: Array.isArray(p.tags) ? (p.tags as string[]) : [],
       project: typeof p.project === 'string' ? p.project : undefined,
     });
@@ -639,6 +655,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
           ...m, tags: keepInPrivateProject(m.tags.filter((t) => !t.startsWith('goal:')), defaultProject), origin: 'tool' as const,
         })) as ExtractedMemory[],
         project: sessionProjectOf(defaultProject),
+        visibleTo: sessionProjectOf(defaultProject) ?? null,
         sessionSummary,
         keyDecisions,
         newFacts,
@@ -833,9 +850,13 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         // A goal of a private project is changed from that project's sessions.
         // Elsewhere it is a line with no text and no id; an id that reached this
         // call anyway does not open it.
-        if (await hiddenHere(goalId)) {
+        if (!(await mergeableHere(goalId))) {
           return {
-            content: [{ type: 'text' as const, text: 'That goal belongs to a private project. Open a session in that project to change it.' }],
+            content: [{
+              type: 'text' as const,
+              text: 'That goal is outside this session\'s project: it belongs to a private project, or this session does and '
+                + 'the goal does not. Open a session in the goal\'s own project to change it.',
+            }],
             isError: true,
           };
         }
@@ -863,6 +884,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         status,
         progress,
         tags: ensureProjectTag([`goal:${status}`], project, defaultProject),
+        sessionProject: sessionProjectOf(defaultProject) ?? null,
       });
 
       await claimGoal(result.id);

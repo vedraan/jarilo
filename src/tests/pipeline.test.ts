@@ -8103,6 +8103,107 @@ async function testPrivateProjectHandles() {
   }
 }
 
+// ── Private projects: merges stay inside one domain ─────────────────
+
+async function testPrivateProjectDomain() {
+  console.log('\n[scope] Private projects: goals, pipeline goal updates, arbitration and deduplication stay inside one domain');
+
+  const { runAsOwner } = await import('../owner.js');
+  const { consolidateSession } = await import('../memory/consolidation.js');
+  const { projectNameFromPath } = await import('../mcp/server-core.js');
+  const scope = await import('../scope.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const savedDeclared = process.env.JARILO_PRIVATE_PROJECTS;
+  const here = projectNameFromPath(process.cwd());
+  const human = (content: string) => ({ type: 'user', origin: { kind: 'human' }, message: { role: 'user', content } });
+  const says = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  const mk = (content: string, tags: string[]) => as('prd-ann', () => storeMemory({ content, tier: 'mid', tags, sessionId: 's-prdtest', importance: 0.7 }));
+  const tool = (name: string, args: Record<string, unknown>) => as('prd-ann', () => callTool(name, args));
+  const payloadOf = async (id: string) =>
+    ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
+  mkdirSync(join(process.env.JARILO_HOME!, 'state'), { recursive: true });
+  const extractionPromptFor = async (project: string, goalUpdates: Array<{ goalId: string; progress: string; status: 'active' }> = []) => {
+    const prompts: string[] = [];
+    await as('prd-ann', () => processSession({
+      sessionId: `prd-${project}-${Date.now()}`,
+      transcriptPath: writeFixture(`prd-${project}.jsonl`, [human('How is the dotterel work going?'), says('Slowly.'), human('What is next?'), says('The survey.')]),
+      cwd: '/tmp/prdtest', project, enqueuedAt: new Date().toISOString(),
+    }, {
+      runExtraction: async (prompt: string) => { prompts.push(prompt); return { facts: [], episode: null, goalUpdates }; },
+      runArbitration: async () => [],
+    }));
+    return prompts[0] ?? '';
+  };
+
+  try {
+    process.env.JARILO_PRIVATE_PROJECTS = 'example-private';
+    assert(scope.sameDomain('example-open', { tags: ['project:example-open'] }) && scope.sameDomain('example-open', { tags: [] })
+      && !scope.sameDomain('example-open', { tags: ['project:example-private'] })
+      && scope.sameDomain('example-private', { tags: ['project:example-private'] })
+      && !scope.sameDomain('example-private', { tags: ['project:example-open'] }) && !scope.sameDomain('example-private', { tags: [] }),
+      "a session merges only into what it may be shown, and a private project's session only into that project's own records");
+
+    const hiddenGoal = await mk('Finish the dotterel survey by May.', ['goal:active', 'project:example-private']);
+    const openGoal = await mk('Publish the dotterel atlas this year.', ['goal:active', 'project:example-open']);
+
+    // ── a goal restated elsewhere is a new goal ──
+    const restated = await tool('memory_goal', { description: 'Finish the dotterel survey by May!', status: 'active' });
+    assert(!restated.isError && !restated.text.includes(hiddenGoal.id) && (await payloadOf(hiddenGoal.id))?.content === 'Finish the dotterel survey by May.'
+      && restated.text.startsWith('Goal active:'),
+      `a goal stated in another project is not folded into a private project's goal that reads the same (${restated.text.slice(0, 30)})`);
+
+    // ── the extraction prompt, and what goalUpdates may touch ──
+    const elsewhere = await extractionPromptFor('example-open', [{ goalId: hiddenGoal.id, progress: 'written from another project', status: 'active' }]);
+    assert(elsewhere.includes('Publish the dotterel atlas') && !elsewhere.includes('Finish the dotterel survey by May.')
+      && !String((await payloadOf(hiddenGoal.id))?.content).includes('written from another project'),
+      "another project's extraction is not shown a private project's goal, and cannot record progress on it");
+    const inside = await extractionPromptFor('example-private', [{ goalId: openGoal.id, progress: 'written from the private project', status: 'active' }]);
+    assert(inside.includes('Finish the dotterel survey by May.') && !inside.includes('Publish the dotterel atlas')
+      && !String((await payloadOf(openGoal.id))?.content).includes('written from the private project'),
+      "a private project's extraction is offered that project's goals only, and cannot write its progress onto a public goal");
+
+    // ── arbitration: the neighbours a model is shown ──
+    await mk('The dotterel count was forty on the north ridge.', ['project:example-private']);
+    await mk('The dotterel count was thirty on the south ridge.', ['project:example-open']);
+    const shownTo = async (project: string) => {
+      let prompt = '';
+      await as('prd-ann', () => arbitrate(
+        [{ content: 'The dotterel count was fifty on the east ridge.', tier: 'mid' as const, tags: [], importance: 0.6 }],
+        async (p: string) => { prompt = p; return []; },
+        project,
+      ));
+      return prompt;
+    };
+    const fromOpen = await shownTo('example-open');
+    const fromPrivate = await shownTo('example-private');
+    assert(fromOpen.includes('south ridge') && !fromOpen.includes('north ridge') && fromPrivate.includes('north ridge') && !fromPrivate.includes('south ridge'),
+      "arbitration shows a session's facts the records of its own domain, and no others");
+
+    // ── deduplication ──
+    await mk('The dotterel nest map is kept in the red folder.', ['project:example-private']);
+    const stated = await as('prd-ann', () => consolidateSession({
+      sessionId: 'prd-dedup', visibleTo: 'example-open',
+      memories: [{ content: 'The dotterel nest map is kept in the red folder!', tier: 'mid', tags: ['project:example-open'], importance: 0.6, origin: 'session' }],
+    }));
+    assert(stated.stored === 1, `a fact stated in one project is not dropped because a private project's record already says it (stored ${stated.stored})`);
+
+    // ── from inside a private project ──
+    process.env.JARILO_PRIVATE_PROJECTS = `example-private,${here}`;
+    const inPrivate = await tool('memory_goal', { description: 'Publish the dotterel atlas this year.', status: 'active' });
+    const byId = await tool('memory_goal', { goalId: openGoal.id, description: 'Overwritten from a private session.', status: 'active' });
+    assert(!inPrivate.isError && !inPrivate.text.includes(openGoal.id) && byId.isError
+      && (await payloadOf(openGoal.id))?.content === 'Publish the dotterel atlas this year.',
+      "a goal stated in a private project's session is not folded into a public goal, and that session cannot change one by id");
+  } finally {
+    if (savedDeclared === undefined) delete process.env.JARILO_PRIVATE_PROJECTS;
+    else process.env.JARILO_PRIVATE_PROJECTS = savedDeclared;
+    const left = await qdrant.scroll(TEST_COLLECTION, {
+      filter: { must: [{ key: 'owner', match: { value: 'prd-ann' } }] }, limit: 200, with_payload: false, with_vector: false,
+    });
+    if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
+  }
+}
+
 // ── One version ─────────────────────────────────────────────────────
 
 async function testVersion() {
@@ -8397,6 +8498,7 @@ async function main() {
     await testPrivateProjectTools();
     await testPrivateProjectOperator();
     await testPrivateProjectHandles();
+    await testPrivateProjectDomain();
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,
