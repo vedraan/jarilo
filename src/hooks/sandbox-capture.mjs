@@ -24,7 +24,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
@@ -59,14 +59,46 @@ function readGatewayConfig() {
   try {
     const config = JSON.parse(readFileSync(join(homedir(), '.claude.json'), 'utf8'));
     const entry = config?.mcpServers?.jarilo;
-    const mcpUrl = entry?.url;
+    const mcpUrl = typeof entry?.url === 'string' ? withoutCwd(entry.url) : undefined;
     const authorization = entry?.headers?.Authorization;
     if (typeof mcpUrl !== 'string' || typeof authorization !== 'string') return null;
     if (!mcpUrl.endsWith('/mcp')) return null;
-    return { ingestUrl: `${mcpUrl.slice(0, -'/mcp'.length)}/ingest`, authorization };
+    const project = registeredProject(entry.headers);
+    return { ingestUrl: `${mcpUrl.slice(0, -'/mcp'.length)}/ingest`, authorization, project };
   } catch {
     return null;
   }
+}
+
+/**
+ * The project the registration names, or ''. Header names are case-insensitive,
+ * and the registration keeps what was typed. A value the gateway would ignore —
+ * a variable only Claude Code expands, say — names none here either, so it is
+ * never sent as it is written.
+ */
+function registeredProject(headers) {
+  const value = Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === 'x-jarilo-project')?.[1];
+  return typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value) ? value : '';
+}
+
+/**
+ * The registration's URL without its `cwd` parameter. Registered as
+ * `?cwd=${PWD}` it holds that text, which only Claude Code expands; this hook
+ * says its directory in a header.
+ */
+function withoutCwd(url) {
+  const [base, ...rest] = url.split('?');
+  const query = rest.join('?').split('&').filter((part) => part && !part.startsWith('cwd=')).join('&');
+  return query ? `${base}?${query}` : base;
+}
+
+/**
+ * The session's directory as a value for X-Jarilo-Cwd, or '' when it cannot be
+ * one. Its UTF-8 bytes: fetch refuses a header with a character above 255.
+ */
+function cwdHeader(cwd) {
+  if (!cwd || /\p{Cc}/u.test(cwd) || cwd.includes('${')) return '';
+  return Buffer.from(cwd, 'utf8').toString('latin1');
 }
 
 /**
@@ -133,12 +165,13 @@ async function main() {
   const gateway = readGatewayConfig();
   if (!gateway) return;
 
-  // The installer bakes JARILO_PROJECT into the hook command, so the project a
-  // container reports matches the one its MCP registration sends in
-  // X-Jarilo-Project. The cwd basename is a fallback for a hand-edited setup.
-  const project = process.env.JARILO_PROJECT
-    || (typeof input?.cwd === 'string' && input.cwd ? basename(input.cwd) : '');
-  if (!project) return;
+  // The inject hook's order: the registration's X-Jarilo-Project, which the tool
+  // calls are filed under, then JARILO_PROJECT (the container installer bakes it
+  // into the hook command). With neither, no name is made up here: the gateway
+  // derives one from the directory, as it does for tool calls.
+  const project = gateway.project || process.env.JARILO_PROJECT || '';
+  const cwd = gateway.project ? '' : cwdHeader(typeof input?.cwd === 'string' ? input.cwd : '');
+  if (!project && !cwd) return;
 
   let body;
   try {
@@ -154,7 +187,8 @@ async function main() {
       method: 'POST',
       headers: {
         Authorization: gateway.authorization,
-        'X-Jarilo-Project': project,
+        ...(project ? { 'X-Jarilo-Project': project } : {}),
+        ...(cwd ? { 'X-Jarilo-Cwd': cwd } : {}),
         'Content-Type': 'application/x-ndjson',
       },
       body,

@@ -65,6 +65,50 @@ export function sanitizeProject(v: unknown): string | null {
   return /^[A-Za-z0-9._-]{1,64}$/.test(v) ? declaredProjectName(v) : null;
 }
 
+/**
+ * A header value as text. Node reads header bytes as latin1. The hooks send a
+ * path as its UTF-8 bytes; Claude Code, expanding `${PWD}`, sends one byte per
+ * character (measured with 2.1.346, which does not connect at all when a
+ * character is above U+00FF). Bytes that are not UTF-8 are left as they were read.
+ */
+export function headerText(v: unknown): unknown {
+  if (typeof v !== 'string') return v;
+  const text = Buffer.from(v, 'latin1').toString('utf8');
+  return text.includes('�') ? v : text;
+}
+
+/**
+ * Accept a session's directory (X-Jarilo-Cwd) only if it is an absolute path,
+ * POSIX or with a drive letter, of at most 1024 characters, with no control
+ * character and no `${` — a variable nobody expanded. Anything else counts as
+ * no directory: it is never an error, and never repeated to the caller.
+ */
+export function sanitizeCwd(v: unknown): string | null {
+  if (typeof v !== 'string' || v.length > 1024) return null;
+  if (/\p{Cc}/u.test(v) || v.includes('${')) return null;
+  return /^(\/|[A-Za-z]:[\\/])/.test(v) ? v : null;
+}
+
+/**
+ * The directory from a request target's `cwd` query parameter, decoded and then
+ * checked like the header.
+ *
+ * Read from the target as it came, not through URLSearchParams. Claude Code
+ * writes `${PWD}` into a registered URL percent-encoding spaces and letters but
+ * not `&`, `+`, `#` or `%` (measured with 2.1.346). So `+` is a plus, and the
+ * value ends only at a parameter this gateway knows: `R&D` stays one path. A `#`
+ * cuts the path before it is sent, which nothing here can see.
+ */
+export function cwdFromTarget(target: string | undefined): string | null {
+  const raw = /[?&]cwd=(.*?)(?=&(?:cwd|session|project)=|$)/.exec(target ?? '')?.[1];
+  if (raw === undefined) return null;
+  try {
+    return sanitizeCwd(decodeURIComponent(raw));
+  } catch {
+    return null;
+  }
+}
+
 /** Append one audit line to the pipeline log. Never throws — this is bookkeeping. */
 function auditLine(line: string): void {
   try {
@@ -97,10 +141,11 @@ function ensurePrivateDir(dir: string): void {
  * earlier turn. Incrementality comes from the extractor's own state file
  * (`lastProcessedLine`), exactly as it does for host sessions.
  *
- * The queue entry is the shape extract.ts already consumes. `cwd` has no
- * meaning here — the session ran in a container — so it carries a
- * `gateway:<project>` marker for anyone reading the queue by hand; the
- * `project` field is what the pipeline actually uses.
+ * The queue entry is the shape extract.ts already consumes. Its `cwd` is the
+ * caller's directory only when the project was worked out from it: the pipeline
+ * reads a private project from `cwd` over `project`, so an upload that names its
+ * project carries a `gateway:<project>` marker instead, and is filed where its
+ * tool calls were.
  */
 export function ingestTranscript(
   sessionId: string,
@@ -110,6 +155,8 @@ export function ingestTranscript(
   owner?: string,
   /** No extractor will be started for this upload, so a sweep need not wait for one. */
   deferred?: boolean,
+  /** The directory `project` was derived from, when the upload named none. */
+  cwd?: string,
 ): { transcriptPath: string } {
   const home = jariloHome();
   const ingestDir = join(home, 'ingest');
@@ -140,7 +187,7 @@ export function ingestTranscript(
   const entry = {
     sessionId,
     transcriptPath,
-    cwd: `gateway:${project}`,
+    cwd: cwd ?? `gateway:${project}`,
     project,
     enqueuedAt: new Date().toISOString(),
     ...(owner ? { owner } : {}),

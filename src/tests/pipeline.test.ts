@@ -7500,8 +7500,10 @@ async function testClientInstaller() {
     // ── the entries it wrote actually work ──
     const injected = await runHook(home, commandsFor(home, 'UserPromptSubmit')[0],
       { session_id: 'client-inject-0001', prompt: 'what do we know about widgets', cwd: '/home/someone/widgets' });
-    assert(injected.status === 0 && injected.stdout.includes('STUB COMPACT') && JSON.stringify(gateway.requests).includes('"widgets"'),
-      `the installed inject entry asks the gateway, as the project of the directory it runs in (exit ${injected.status})`);
+    const asked = gateway.headers.at(-1);
+    assert(injected.status === 0 && injected.stdout.includes('STUB COMPACT')
+      && asked?.['x-jarilo-cwd'] === '/home/someone/widgets' && asked['x-jarilo-project'] === undefined,
+      `the installed inject entry asks the gateway, saying which directory it runs in (exit ${injected.status})`);
     const transcript = writeFixture('client-session.jsonl', [
       { type: 'user', message: { role: 'user', content: 'one' } },
       { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'two' }] } },
@@ -7509,7 +7511,7 @@ async function testClientInstaller() {
     const requestsBefore = gateway.headers.length;
     const uploaded = await runHook(home, commandsFor(home, 'SessionEnd')[0],
       { session_id: 'client-capture-0001', transcript_path: transcript, cwd: '/home/someone/widgets', hook_event_name: 'SessionEnd' });
-    const upload = gateway.headers.slice(requestsBefore).find((h) => h['x-jarilo-project'] === 'widgets');
+    const upload = gateway.headers.slice(requestsBefore).find((h) => h['x-jarilo-cwd'] === '/home/someone/widgets');
     assert(uploaded.status === 0 && upload?.authorization === 'Bearer jrl_token-of-this-person',
       `the installed capture entry uploads the transcript with the registered token (exit ${uploaded.status})`);
 

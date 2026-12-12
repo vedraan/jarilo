@@ -49,9 +49,12 @@ import { openSync, closeSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { buildServer } from './server-core.js';
+import { buildServer, projectFromCwd } from './server-core.js';
 import {
+  cwdFromTarget,
+  headerText,
   ingestTranscript,
+  sanitizeCwd,
   sanitizeProject,
   sanitizeSessionId,
   MAX_MCP_BODY_BYTES,
@@ -245,6 +248,15 @@ function spawnExtractor(sessionId: string): void {
 }
 
 /**
+ * The directory the caller says its session runs in: the X-Jarilo-Cwd header,
+ * else the URL's `cwd` parameter. It is a path on somebody's machine: never
+ * logged, never answered.
+ */
+function sessionCwd(req: import('node:http').IncomingMessage): string | undefined {
+  return sanitizeCwd(headerText(req.headers['x-jarilo-cwd'])) ?? cwdFromTarget(req.url) ?? undefined;
+}
+
+/**
  * POST /ingest?session=<id> — a container uploading its session transcript.
  *
  * Auth has already been checked by the caller: /ingest gets no exemption, since
@@ -262,9 +274,21 @@ async function handleIngest(
   }
 
   // The header is the container's own identity, set once at registration. The
-  // query param exists for curl and for a hook that cannot set headers.
-  const project = sanitizeProject(req.headers['x-jarilo-project'])
-    ?? sanitizeProject(url.searchParams.get('project'));
+  // query param exists for curl and for a hook that cannot set headers. An
+  // upload that names neither is filed by its directory, as its tool calls are.
+  let project: string | undefined;
+  let cwd: string | undefined;
+  try {
+    const named = sanitizeProject(req.headers['x-jarilo-project'])
+      ?? sanitizeProject(url.searchParams.get('project'));
+    cwd = named ? undefined : sessionCwd(req);
+    project = named ?? (cwd ? projectFromCwd(cwd) : undefined);
+  } catch (err) {
+    // The private projects cannot be read: the host's fault, and its path stays here.
+    log.error('could not work out the project of an upload', { error: err instanceof Error ? err.message : String(err) });
+    plainError(res, 500, 'Could not work out the project; see the gateway log');
+    return;
+  }
   if (!project) {
     plainError(res, 400, 'Missing or invalid project (X-Jarilo-Project header or `project` query param)');
     return;
@@ -316,7 +340,7 @@ async function handleIngest(
   // container to stop retrying something that is not its fault, and the raw
   // errno text hands it the host's absolute filesystem layout.
   try {
-    ingestTranscript(sessionId, project, body, currentOwner(), deferred);
+    ingestTranscript(sessionId, project, body, currentOwner(), deferred, cwd);
   } catch (err) {
     log.error('could not land ingested transcript', {
       sessionId,
@@ -392,11 +416,13 @@ async function serve(
     return;
   }
 
-  // Which project this container is. Node lowercases incoming header names.
-  // An absent or malformed header is not an error — it just leaves the
-  // gateway at its old behavior, where only an explicit `project` param on
-  // the tool call attributes the write.
-  const defaultProject = sanitizeProject(req.headers['x-jarilo-project']) ?? undefined;
+  // Which project this caller's session is: the one its header names, else the
+  // one its directory is. Node lowercases incoming header names. Absent or
+  // malformed headers are not an error — they leave the gateway where only an
+  // explicit `project` param on the tool call attributes the write.
+  const cwd = sessionCwd(req);
+  const defaultProject = sanitizeProject(req.headers['x-jarilo-project'])
+    ?? (cwd ? projectFromCwd(cwd) : undefined);
 
   // A fresh server and transport per request: stateless mode, so nothing is
   // shared between concurrent callers.
@@ -485,7 +511,8 @@ async function main(): Promise<void> {
     if (!identity) {
       log.warn('rejected unauthenticated request', {
         method: req.method,
-        url: req.url,
+        // Without the query: it can hold the caller's directory.
+        url: req.url?.split('?')[0],
         remote: req.socket.remoteAddress,
       });
       res.writeHead(401, { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer' });

@@ -48,6 +48,7 @@ import { declaredProjectName, declaredProjectTags, isProjectName, privateProject
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { GOAL_TAGS, TEAM_LEGEND, oneLine, originMark, quoteOf, shownContent, shownTags, stateMark } from '../types/memory.js';
 import { createLogger } from '../logger.js';
+import { sanitizeProject } from './gateway-ingest.js';
 import { basename } from 'node:path';
 
 const log = createLogger('mcp');
@@ -103,13 +104,27 @@ export function projectNameFromPath(cwd: string): string {
   return basename(cwd);
 }
 
+/**
+ * The project of a gateway caller's session that runs in `cwd`: what
+ * projectNameFromPath() answers for a directory on the host, held to what a
+ * header value may be. A name that could not be one is no project.
+ *
+ * `cwd` has passed sanitizeCwd(). The caller may run another system than the
+ * gateway, so a Windows path is given the separators this one splits on.
+ */
+export function projectFromCwd(cwd: string): string | undefined {
+  const path = /^[A-Za-z]:/.test(cwd) ? cwd.replaceAll('\\', '/') : cwd;
+  return sanitizeProject(projectNameFromPath(path)) ?? undefined;
+}
+
 function detectProject(defaultProject?: string): string {
   // In gateway mode the CWD is the host's jarilo repo, which has nothing to do
   // with whichever sandbox container is calling — tagging its memories
   // "project:jarilo" would be actively wrong. The container supplies its own
-  // identity via the X-Jarilo-Project header, which http-server.ts turns into
-  // `defaultProject`. Without one, 'unknown' makes ensureProjectTag add nothing
-  // and the caller's explicit `project` param is the only source.
+  // identity via the X-Jarilo-Project header, or says which directory it runs in
+  // (X-Jarilo-Cwd); http-server.ts turns either into `defaultProject`. Without
+  // one, 'unknown' makes ensureProjectTag add nothing and the caller's explicit
+  // `project` param is the only source.
   if (IS_GATEWAY) return defaultProject ?? 'unknown';
 
   // Non-gateway (stdio) behavior is deliberately unchanged: a per-project
@@ -125,7 +140,8 @@ function detectProject(defaultProject?: string): string {
  *
  *   1. an explicit `project` param on the tool call — the model knows something
  *      the transport does not, e.g. recording a fact about another project
- *   2. `defaultProject`, from the gateway's X-Jarilo-Project header
+ *   2. `defaultProject`: the gateway's X-Jarilo-Project header, or else the
+ *      name worked out from its X-Jarilo-Cwd header (projectFromCwd)
  *   3. per mode: CWD for stdio, 'unknown' for the gateway
  *
  * Exported for testing.
@@ -192,10 +208,10 @@ export interface BuildServerOptions {
   /**
    * Project name to attribute this server's writes to when nothing else says.
    *
-   * Set by the gateway from the caller's X-Jarilo-Project header, so each
-   * sandbox container tags its memories with its own project without the model
-   * having to remember a `project` param on every call. Never set on the stdio
-   * path, which derives the project from its CWD.
+   * Set by the gateway from the caller's X-Jarilo-Project header, or derived
+   * from its X-Jarilo-Cwd header, so each caller tags its memories with its own
+   * project without the model having to remember a `project` param on every
+   * call. Never set on the stdio path, which derives the project from its CWD.
    */
   defaultProject?: string;
 }

@@ -759,7 +759,38 @@ function readGatewayConfig() {
   if (typeof url !== 'string' || typeof authorization !== 'string') {
     throw fail('registration', 'mcpServers.jarilo is registered without a url or an Authorization header');
   }
-  return { url, authorization, project: entry?.headers?.['X-Jarilo-Project'] };
+  return { url: withoutCwd(url), authorization, project: registeredProject(entry.headers) };
+}
+
+/**
+ * The project the registration names, or ''. Header names are case-insensitive,
+ * and the registration keeps what was typed. A value the gateway would ignore —
+ * a variable only Claude Code expands, say — names none here either, so it is
+ * never sent as it is written.
+ */
+function registeredProject(headers) {
+  const value = Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === 'x-jarilo-project')?.[1];
+  return typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value) ? value : '';
+}
+
+/**
+ * The registration's URL without its `cwd` parameter. Registered as
+ * `?cwd=${PWD}` it holds that text, which only Claude Code expands; this hook
+ * says its directory in a header.
+ */
+function withoutCwd(url) {
+  const [base, ...rest] = url.split('?');
+  const query = rest.join('?').split('&').filter((part) => part && !part.startsWith('cwd=')).join('&');
+  return query ? `${base}?${query}` : base;
+}
+
+/**
+ * The session's directory as a value for X-Jarilo-Cwd, or '' when it cannot be
+ * one. Its UTF-8 bytes: fetch refuses a header with a character above 255.
+ */
+function cwdHeader(cwd) {
+  if (!cwd || /\p{Cc}/u.test(cwd) || cwd.includes('${')) return '';
+  return Buffer.from(cwd, 'utf8').toString('latin1');
 }
 
 /**
@@ -818,11 +849,12 @@ async function fetchGateway(payload, query) {
   if (!gateway) return '';
 
   // Precedence mirrors resolveProject() on the server: the registration's header
-  // is what every other write from this container is attributed to, the baked-in
-  // env var is the installer's own answer, and the cwd basename is the fallback
-  // for a hand-edited setup.
-  const cwd = typeof payload?.cwd === 'string' && payload.cwd ? payload.cwd : '';
-  const project = gateway.project || process.env.JARILO_PROJECT || (cwd ? basename(cwd) : '');
+  // is what every other write from this container is attributed to, and the
+  // baked-in env var is the installer's own answer. With neither, no name is made
+  // up here: the gateway derives one from the directory, as it does for the tool
+  // calls of a registration that sends X-Jarilo-Cwd.
+  const project = gateway.project || process.env.JARILO_PROJECT || '';
+  const cwd = gateway.project ? '' : cwdHeader(typeof payload?.cwd === 'string' ? payload.cwd : '');
 
   let res;
   try {
@@ -834,6 +866,7 @@ async function fetchGateway(payload, query) {
         // Both framings; parseRpcResponse handles whichever comes back.
         Accept: 'application/json, text/event-stream',
         ...(project ? { 'X-Jarilo-Project': project } : {}),
+        ...(cwd ? { 'X-Jarilo-Cwd': cwd } : {}),
       },
       body: JSON.stringify({
         jsonrpc: '2.0',

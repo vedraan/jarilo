@@ -24,7 +24,11 @@
 #
 # Safe to re-run. The merge is install-merge.cjs, the file the other two
 # installers use. The project a session belongs to is the name of the directory
-# it runs in, unless the registration carries an X-Jarilo-Project header.
+# it runs in, unless the registration carries an X-Jarilo-Project header. The
+# hooks send that directory; for the tool calls to be filed by it too, register
+# the URL as '<gateway-url>/mcp?cwd=${PWD}' (single quotes: Claude Code expands
+# it, not the shell) or add --header 'X-Jarilo-Cwd: ${PWD}'. The installer says
+# so, with what each form cannot carry.
 #
 # It refuses on a machine that has the HOST integration: that machine runs
 # Jarilo itself, and these hooks on top would capture every session twice.
@@ -79,8 +83,9 @@ if [ -f "$CLAUDE_DIR/settings.json" ] && grep -q 'capture-session.sh' "$CLAUDE_D
 fi
 
 # The registration must be there — checked without printing or keeping the token.
-# Single-quoted, so the script below must not contain a single quote.
-if ! node --input-type=commonjs -e '
+# Single-quoted, so the script below must not contain a single quote. All it
+# prints is one word, when the registration names no project and no directory.
+if ! REGISTRATION="$(node --input-type=commonjs -e '
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { homedir } = require("node:os");
@@ -88,13 +93,21 @@ try {
   const config = JSON.parse(readFileSync(join(homedir(), ".claude.json"), "utf8"));
   const entry = config && config.mcpServers && config.mcpServers.jarilo;
   const auth = entry && entry.headers && entry.headers.Authorization;
-  const ok = entry && typeof entry.url === "string" && entry.url.endsWith("/mcp")
+  const parts = entry && typeof entry.url === "string" ? entry.url.split("?") : [""];
+  const params = parts.slice(1).join("?").split("&").filter(Boolean);
+  const rest = params.filter((p) => !p.startsWith("cwd="));
+  const ok = entry && parts[0].endsWith("/mcp") && rest.length === 0
     && typeof auth === "string" && auth.startsWith("Bearer ") && auth.length > 7;
-  process.exit(ok ? 0 : 1);
+  if (ok) {
+    const names = Object.keys(entry.headers).map((name) => name.toLowerCase());
+    const says = names.includes("x-jarilo-project") || names.includes("x-jarilo-cwd") || params.length > 0;
+    if (!says) process.stdout.write("no-project");
+  }
+  process.exitCode = ok ? 0 : 1;
 } catch (err) {
-  process.exit(1);
+  process.exitCode = 1;
 }
-'; then
+')"; then
   cat >&2 <<'EOF'
 the Jarilo gateway is not registered with Claude Code on this machine yet. Register it first:
 
@@ -104,6 +117,10 @@ the Jarilo gateway is not registered with Claude Code on this machine yet. Regis
 then run this again. Nothing was changed.
 EOF
   exit 1
+fi
+
+if [ "$REGISTRATION" = "no-project" ]; then
+  echo "note: the registration names no project and no directory, so tool calls are filed under 'unknown'. Register it again with the URL '<gateway-url>/mcp?cwd=\${PWD}' (a # in a directory name cuts the path there, a % can spoil it), or else add --header 'X-Jarilo-Cwd: \${PWD}' (Claude Code cannot connect from a directory with letters such as č, Cyrillic or Chinese)."
 fi
 
 # A checkout under the home directory is written as $HOME/…, expanded by the
