@@ -227,6 +227,12 @@ export function checkPipeline(jariloHome: string, now: number): Finding {
   } catch {
     // No queue directory: nothing is waiting.
   }
+  let setAside = 0;
+  try {
+    setAside = readdirSync(join(jariloHome, 'queue', 'failed')).filter((name) => name.endsWith('.json')).length;
+  } catch {
+    // No failed directory: nothing was ever set aside.
+  }
   let stored = 0;
   let failed = 0;
   let lastInjection = '';
@@ -246,6 +252,11 @@ export function checkPipeline(jariloHome: string, now: number): Finding {
   }
   const summary = `last 24 h: ${stored} sessions stored, ${failed} failed; ${waiting} waiting for more than 30 min`
     + (lastInjection ? `; last injection ${lastInjection}` : '');
+  if (setAside > 0) {
+    // --requeue sweeps too, so it is the remedy for anything waiting as well.
+    return warn(check, `${summary}; ${setAside} set aside in queue/failed after repeated failures`,
+      `node ${repoRoot()}/dist/pipeline/extract.js --requeue   (after fixing what the error lines in ${join(jariloHome, 'pipeline.log')} name)`);
+  }
   if (waiting > 0 || failed > stored) {
     return warn(check, summary,
       `node ${repoRoot()}/dist/pipeline/extract.js --sweep   (details: ${join(jariloHome, 'pipeline.log')})`);

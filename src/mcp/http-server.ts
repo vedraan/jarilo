@@ -309,12 +309,14 @@ async function handleIngest(
     return;
   }
 
+  const deferred = inWindow(extractorsStarted, owner).length >= INGEST_LIMIT;
+
   // Past this point a failure is the HOST's, not the caller's: a full disk, a
   // read-only $JARILO_HOME, a broken permission. Answering 400 would tell a
   // container to stop retrying something that is not its fault, and the raw
   // errno text hands it the host's absolute filesystem layout.
   try {
-    ingestTranscript(sessionId, project, body, currentOwner());
+    ingestTranscript(sessionId, project, body, currentOwner(), deferred);
   } catch (err) {
     log.error('could not land ingested transcript', {
       sessionId,
@@ -330,7 +332,6 @@ async function handleIngest(
   // own: the entry waits for the next sweep, which every extractor runs first.
   // Refusing the upload instead lost the session — the hook that sends it does
   // not retry, and every container of one operator shares one owner.
-  const deferred = inWindow(extractorsStarted, owner).length >= INGEST_LIMIT;
   if (deferred) {
     log.warn('extractor not started: too many started for one owner; queued for the next sweep', { sessionId, owner });
   } else {

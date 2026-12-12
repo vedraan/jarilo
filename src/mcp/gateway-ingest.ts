@@ -106,6 +106,8 @@ export function ingestTranscript(
   body: string,
   /** Whose session this is. The pipeline extracts the entry inside that owner's scope. */
   owner?: string,
+  /** No extractor will be started for this upload, so a sweep need not wait for one. */
+  deferred?: boolean,
 ): { transcriptPath: string } {
   const home = jariloHome();
   const ingestDir = join(home, 'ingest');
@@ -140,6 +142,7 @@ export function ingestTranscript(
     project,
     enqueuedAt: new Date().toISOString(),
     ...(owner ? { owner } : {}),
+    ...(deferred ? { deferred: true } : {}),
   };
   writeFileSync(join(queueDir, `${sessionId}.json`), JSON.stringify(entry), { mode: 0o600 });
 

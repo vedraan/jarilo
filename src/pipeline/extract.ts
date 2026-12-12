@@ -28,7 +28,7 @@
 
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, chmodSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, chmodSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { ensureCollection, searchByEmbedding, getMemoriesByTag, promoteMemories, pruneMemories } from '../memory/store.js';
@@ -114,6 +114,12 @@ export interface QueueEntry {
    * this installation is configured as.
    */
   owner?: string;
+  /** Set by the gateway on an upload it started no extractor for: a sweep takes it at once. */
+  deferred?: boolean;
+  /** Runs of this entry that failed. A new capture of the session starts the count again. */
+  attempts?: number;
+  /** When the last failed run ended. */
+  lastAttemptAt?: string;
 }
 
 interface SessionState {
@@ -1093,15 +1099,290 @@ export async function processSession(
   };
 }
 
-/** Run one queue entry and report it, deleting the entry only on success. */
-async function runOne(entry: QueueEntry, label: string): Promise<boolean> {
+// ─── Working off the queue: claims, retries, changed entries ────────
+
+/** A claim this old is not live, whatever its pid says. */
+const CLAIM_LIVE_MS = 60 * 60 * 1000;
+
+/** How long a claim with nothing readable in it counts as one being written. */
+const CLAIM_WRITE_GRACE_MS = 60 * 1000;
+
+/** Failed runs after which an entry is set aside. */
+const MAX_ATTEMPTS = 5;
+
+/** Runs of one entry, in one invocation, while it keeps changing under them. */
+const MAX_ROUNDS = 3;
+
+/** Where entries that failed every attempt are kept. Only `--requeue` reads it. */
+const FAILED_DIR = join(QUEUE_DIR, 'failed');
+
+function claimPath(sessionId: string): string {
+  return join(QUEUE_DIR, `${sessionId}.claim`);
+}
+
+function claimText(): string {
+  return JSON.stringify({ pid: process.pid, at: new Date().toISOString() });
+}
+
+/** Live: its pid is a running process on this machine AND it is under an hour old. */
+function claimIsLive(path: string): boolean {
+  let claim: { pid?: unknown; at?: unknown };
+  try {
+    const text = readFileSync(path, 'utf8');
+    try {
+      claim = (JSON.parse(text) ?? {}) as typeof claim;
+    } catch {
+      // `wx` creates the file before the bytes land in it, and a rewrite in
+      // place empties it first. Reading it just then must not look like death.
+      return Date.now() - statSync(path).mtimeMs < CLAIM_WRITE_GRACE_MS;
+    }
+  } catch {
+    return false;
+  }
+  const { pid, at } = claim;
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+  if (!(Date.now() - Date.parse(String(at)) < CLAIM_LIVE_MS)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM: the process is there, and belongs to somebody else.
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** Create a file that must not exist yet. False when it does. */
+function createExclusive(path: string, text: string): boolean {
+  try {
+    writeFileSync(path, text, { flag: 'wx', mode: 0o600 });
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw err;
+  }
+}
+
+/**
+ * Run `fn` holding the right to rewrite or remove somebody else's claim. False,
+ * without running it, when another process holds that right.
+ */
+function underTakeover(claim: string, fn: () => boolean): boolean {
+  const lock = `${claim}.takeover`;
+  if (!createExclusive(lock, claimText())) return false;
+  try {
+    return fn();
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+/** Claim an entry for this process. False when another run holds it. */
+function takeClaim(sessionId: string): boolean {
+  const path = claimPath(sessionId);
+  if (createExclusive(path, claimText())) return true;
+  if (claimIsLive(path)) return false;
+  // Not unlink-and-create: the loser of that race deletes the winner's fresh
+  // claim. The right to take over is claimed first, and the claim looked at
+  // again under it.
+  return underTakeover(path, () => {
+    if (claimIsLive(path)) return false;
+    // Released in the meantime: whoever creates it first has it.
+    if (!existsSync(path)) return createExclusive(path, claimText());
+    writeFileSync(path, claimText());
+    return true;
+  });
+}
+
+function holdsClaim(sessionId: string): boolean {
+  try {
+    return (JSON.parse(readFileSync(claimPath(sessionId), 'utf8')) as { pid?: unknown }).pid === process.pid;
+  } catch {
+    return false;
+  }
+}
+
+/** Remove this process's claim — never one that has since been taken over. */
+function releaseClaim(sessionId: string): void {
+  if (holdsClaim(sessionId)) rmSync(claimPath(sessionId), { force: true });
+}
+
+/** What killed runs leave: a claim on no entry, or a takeover right never given back. */
+function pruneDeadClaims(): void {
+  let names: string[];
+  try {
+    names = readdirSync(QUEUE_DIR);
+  } catch {
+    return;
+  }
+
+  for (const name of names) {
+    const path = join(QUEUE_DIR, name);
+    try {
+      if (name.endsWith('.claim.takeover')) {
+        // Held for an instant. One this old would block the takeover for ever.
+        if (Date.now() - statSync(path).mtimeMs > CLAIM_LIVE_MS) rmSync(path, { force: true });
+      } else if (name.endsWith('.claim')) {
+        const entry = queuePath(name.slice(0, -'.claim'.length));
+        const dead = () => !existsSync(entry) && !claimIsLive(path);
+        if (!dead()) continue;
+        underTakeover(path, () => {
+          if (!dead()) return false;
+          rmSync(path, { force: true });
+          return true;
+        });
+      }
+    } catch {
+      // Vanished underneath us. Housekeeping, not our problem.
+    }
+  }
+}
+
+function queueBytes(sessionId: string): Buffer | null {
+  try {
+    return readFileSync(queuePath(sessionId));
+  } catch {
+    return null;
+  }
+}
+
+/** The entry in these bytes, or null when they are not one (half written). */
+function parseEntry(bytes: Buffer): QueueEntry | null {
+  try {
+    return JSON.parse(bytes.toString('utf8')) as QueueEntry;
+  } catch {
+    return null;
+  }
+}
+
+/** Is the queue file still, byte for byte, the one a run started from? */
+function entryUnchanged(sessionId: string, bytes: Buffer): boolean {
+  return queueBytes(sessionId)?.equals(bytes) ?? false;
+}
+
+/** Write a queue file whole: a sweep that reads half an entry deletes it. */
+function writeWhole(path: string, text: string): void {
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, text, { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+/** May a sweep take this entry now? */
+function dueForSweep(entry: QueueEntry): boolean {
+  // A failed entry waits out the retry delay, deferred or not.
+  if (entry.lastAttemptAt) return !(Date.now() - Date.parse(entry.lastAttemptAt) < SWEEP_AGE_MS);
+  // Deferred: the gateway started no extractor for it, so none is on the way.
+  if (entry.deferred) return true;
+  // Its own extractor may still be starting.
+  return !(Date.now() - Date.parse(entry.enqueuedAt) < SWEEP_AGE_MS);
+}
+
+/** Count a failed run in the entry, or set the entry aside after the last one. */
+function recordFailure(sessionId: string, entry: QueueEntry, label: string, message: string): void {
+  const attempts = (entry.attempts ?? 0) + 1;
+  const text = JSON.stringify({ ...entry, attempts, lastAttemptAt: new Date().toISOString() });
+  if (attempts < MAX_ATTEMPTS) {
+    writeWhole(queuePath(sessionId), text);
+    return;
+  }
+
+  mkdirSync(FAILED_DIR, { recursive: true });
+  chmodSync(FAILED_DIR, 0o700);
+  writeWhole(join(FAILED_DIR, `${sessionId}.json`), text);
+  rmSync(queuePath(sessionId), { force: true });
+  logLine(
+    `${label} session=${sessionId} status=abandoned attempts=${attempts} ` +
+    `error=${message.slice(0, 300).replace(/\s+/g, ' ')} project=${entry.project}`,
+  );
+}
+
+/** `--requeue`: every entry set aside goes back into the queue, its count cleared. */
+function requeueFailed(): { moved: number; left: number } {
+  let names: string[];
+  try {
+    names = readdirSync(FAILED_DIR).filter((n) => n.endsWith('.json'));
+  } catch {
+    return { moved: 0, left: 0 };
+  }
+
+  let moved = 0;
+  for (const name of names) {
+    const from = join(FAILED_DIR, name);
+    const to = join(QUEUE_DIR, name);
+    const tmp = `${to}.${process.pid}.tmp`;
+    try {
+      const { attempts, lastAttemptAt, ...entry } = JSON.parse(readFileSync(from, 'utf8')) as QueueEntry;
+      writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600 });
+      // A link, not a rename: where a newer capture of the session is already
+      // queued it fails, instead of replacing that with the older entry.
+      linkSync(tmp, to);
+      rmSync(from, { force: true });
+      moved++;
+    } catch (err) {
+      log.warn('entry left in queue/failed', { name, error: err instanceof Error ? err.message : err });
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+  }
+  return { moved, left: names.length - moved };
+}
+
+/** 'skipped' is not a failure: somebody else has the entry, or it is gone. */
+type RunOutcome = 'done' | 'failed' | 'skipped';
+
+/**
+ * Claim a queue entry and work it off. An entry that is rewritten while it runs
+ * is run again at once, under the same claim.
+ */
+async function runOne(sessionId: string, label: 'run' | 'sweep'): Promise<RunOutcome> {
+  if (!takeClaim(sessionId)) {
+    logLine(`${label} session=${sessionId} status=skipped reason=claimed project=${readQueueEntry(sessionId)?.project ?? 'unknown'}`);
+    return 'skipped';
+  }
+
+  try {
+    let outcome: RunOutcome = 'skipped';
+    for (let round = 1; round <= MAX_ROUNDS; round++) {
+      // Read under the claim: what the caller saw may have been finished, or
+      // failed, by another run since.
+      const bytes = queueBytes(sessionId);
+      const entry = bytes ? parseEntry(bytes) : null;
+      if (!bytes || !entry) break;
+      if (round === 1) {
+        if (label === 'sweep' && !dueForSweep(entry)) break;
+      } else {
+        // Rounds together can outlast a claim's hour, so each one renews it.
+        if (!holdsClaim(sessionId)) break;
+        writeFileSync(claimPath(sessionId), claimText());
+        log.info('queue entry changed during its run, processing it again', { sessionId, round });
+      }
+
+      outcome = await runEntry(sessionId, entry, bytes, label);
+      // A failure waits for the retry delay; a deleted entry is finished.
+      if (outcome === 'failed' || !existsSync(queuePath(sessionId))) break;
+    }
+    return outcome;
+  } finally {
+    releaseClaim(sessionId);
+  }
+}
+
+/**
+ * Run one queue entry and report it. The entry is deleted only on success, and
+ * only while it is still the one the run started from.
+ */
+async function runEntry(
+  sessionId: string,
+  entry: QueueEntry,
+  bytes: Buffer,
+  label: string,
+): Promise<'done' | 'failed'> {
   // An entry naming an owner that cannot be one will never succeed, and must
   // not be retried at every sweep for ever.
   if (entry.owner !== undefined && !isValidOwner(entry.owner)) {
-    log.error('queue entry names an invalid owner, dropping it', { sessionId: entry.sessionId });
-    logLine(`${label} session=${entry.sessionId} status=failed error=invalid-owner project=${entry.project}`);
-    rmSync(queuePath(entry.sessionId), { force: true });
-    return false;
+    log.error('queue entry names an invalid owner, dropping it', { sessionId });
+    logLine(`${label} session=${sessionId} status=failed error=invalid-owner project=${entry.project}`);
+    rmSync(queuePath(sessionId), { force: true });
+    return 'failed';
   }
 
   try {
@@ -1121,18 +1402,28 @@ async function runOne(entry: QueueEntry, label: string): Promise<boolean> {
       `episode=${result.episodeId ?? 'none'} project=${entry.project}${entry.owner ? ` owner=${entry.owner}` : ''}`,
     );
 
-    rmSync(queuePath(entry.sessionId), { force: true });
-    return true;
+    // Rewritten since (SessionEnd after a PreCompact run): that one is not done.
+    if (entryUnchanged(sessionId, bytes)) rmSync(queuePath(sessionId), { force: true });
+    return 'done';
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    log.error('session processing failed', { sessionId: entry.sessionId, error: message });
-    // The queue entry is deliberately left in place — --sweep retries it.
+    log.error('session processing failed', { sessionId, error: message });
     logLine(`${label} session=${entry.sessionId} status=failed error=${message.slice(0, 300)} project=${entry.project}`);
-    return false;
+    // The entry stays for --sweep to retry. A rewritten one is left as it is:
+    // the failure belonged to the entry it replaced.
+    if (entryUnchanged(sessionId, bytes)) {
+      try {
+        recordFailure(sessionId, entry, label, message);
+      } catch (writeErr) {
+        // The entry stays as it was. The rest of the sweep must still run.
+        log.warn('could not record the failed attempt', { sessionId, error: writeErr instanceof Error ? writeErr.message : writeErr });
+      }
+    }
+    return 'failed';
   }
 }
 
-/** Process queue entries older than SWEEP_AGE_MS. Crash recovery. */
+/** Process the queue entries that are due. Crash recovery, retries, deferred uploads. */
 async function sweep(skipSessionId?: string): Promise<void> {
   let names: string[];
   try {
@@ -1141,25 +1432,27 @@ async function sweep(skipSessionId?: string): Promise<void> {
     return;
   }
 
-  const now = Date.now();
   for (const name of names) {
     const sessionId = name.replace(/\.json$/, '');
     if (sessionId === skipSessionId) continue;
 
     const entry = readQueueEntry(sessionId);
     if (!entry) {
+      // Finished by another extractor since the listing: nothing to remove.
+      if (!existsSync(join(QUEUE_DIR, name))) continue;
       log.warn('removing unparseable queue entry', { name });
       rmSync(join(QUEUE_DIR, name), { force: true });
       continue;
     }
 
-    const age = now - new Date(entry.enqueuedAt).getTime();
-    if (age < SWEEP_AGE_MS) continue;
+    if (!dueForSweep(entry)) continue;
 
+    const age = Date.now() - new Date(entry.enqueuedAt).getTime();
     log.info('sweeping stale queue entry', { sessionId, ageMinutes: Math.round(age / 60000) });
-    await runOne(entry, 'sweep');
+    await runOne(sessionId, 'sweep');
   }
 
+  pruneDeadClaims();
   pruneOldState();
   pruneOldIngests();
   pruneOldInjectMarkers();
@@ -1334,7 +1627,14 @@ async function main(): Promise<number> {
   const args = process.argv.slice(2);
   const sessionIdx = args.indexOf('--session');
   const sessionId = sessionIdx !== -1 ? args[sessionIdx + 1] : undefined;
-  const sweepOnly = args.includes('--sweep');
+  const requeue = args.includes('--requeue');
+  const sweepOnly = args.includes('--sweep') || requeue;
+
+  if (requeue) {
+    const { moved, left } = requeueFailed();
+    console.log(`requeued ${moved} ${moved === 1 ? 'entry' : 'entries'} from queue/failed` +
+      (left ? `; ${left} left there (already queued again, or unreadable)` : ''));
+  }
 
   // Always sweep first: a previous run may have died before finishing, and the
   // only thing that retries it is the next invocation.
@@ -1343,7 +1643,7 @@ async function main(): Promise<number> {
   if (sweepOnly) return 0;
 
   if (!sessionId) {
-    console.error('usage: extract.js --session <id> | --sweep');
+    console.error('usage: extract.js --session <id> | --sweep | --requeue');
     return 2;
   }
 
@@ -1360,8 +1660,7 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  const ok = await runOne(entry, 'run');
-  return ok ? 0 : 1;
+  return (await runOne(sessionId, 'run')) === 'failed' ? 1 : 0;
 }
 
 // Only run when invoked as a script — importing this module (tests) must not
