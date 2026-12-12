@@ -14,6 +14,7 @@ import { embed, EMBED_VERSION } from './embeddings.js';
 import { calculateImportance, shouldPrune, shouldPromote, nextTier } from './decay.js';
 import { cacheMemory, recacheMemory, storeLink, getEmbedVersion, setEmbedVersion } from '../cache/redis.js';
 import { createLogger } from '../logger.js';
+import { RELEASED_TAG, SCOPE_TAG_PREFIX, hiddenProjectTags } from '../scope.js';
 import { db, rawQdrant, COLLECTION } from './db.js';
 
 const log = createLogger('store');
@@ -312,6 +313,15 @@ export async function storeMemory(input: {
   if (typeof input.extraPayload?.patternName !== 'string' && input.tags.some((t) => t.startsWith('pattern:'))) {
     log.warn('reserved pattern:* tags stripped from a non-pattern memory');
     input = { ...input, tags: input.tags.filter((t) => !t.startsWith('pattern:')) };
+  }
+
+  // `scope:*` is reserved as well. The one tag of that family releases a record
+  // of a private project to every session, and that is the operator's to
+  // decide, record by record: not a model's memory_save tags, not an extracted
+  // fact, and not an update inheriting the tags of what it replaces.
+  if (input.tags.some((t) => t.startsWith(SCOPE_TAG_PREFIX))) {
+    log.warn('reserved scope:* tags stripped');
+    input = { ...input, tags: input.tags.filter((t) => !t.startsWith(SCOPE_TAG_PREFIX)) };
   }
 
   // A pattern is never superseded. Its id is visible through memory_search and
@@ -842,6 +852,19 @@ export async function searchByEmbedding(
   }
   for (const tag of filters?.excludeTags ?? []) {
     mustNot.push({ key: 'tags', match: { value: tag } });
+  }
+
+  // Private projects: what a session in `visibleTo` may not be shown. Inside the
+  // query rather than after it, so that hidden records do not use up the top-K
+  // and leave a session in another project with nothing.
+  if (filters?.visibleTo !== undefined) {
+    const hidden = hiddenProjectTags(filters.visibleTo);
+    if (hidden.length) {
+      mustNot.push({
+        must: [{ key: 'tags', match: { any: hidden } }],
+        must_not: [{ key: 'tags', match: { value: RELEASED_TAG } }],
+      });
+    }
   }
 
   const results = await db.query({

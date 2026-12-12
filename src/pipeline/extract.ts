@@ -589,7 +589,9 @@ export async function arbitrate(
  * pipeline's door is guarded here and both families sit in this one list, which
  * is where the next family belongs. goalUpdates does not pass through here.
  */
-const RESERVED_FACT_TAG_PREFIXES = ['goal:', 'pattern:'];
+// `scope:` since private projects: the tag that releases a private record to
+// every session is the operator's to set. storeMemory strips it as the last line.
+const RESERVED_FACT_TAG_PREFIXES = ['goal:', 'pattern:', 'scope:'];
 
 const isReservedFactTag = (tag: unknown): boolean =>
   typeof tag === 'string' && RESERVED_FACT_TAG_PREFIXES.some((prefix) => tag.startsWith(prefix));

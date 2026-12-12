@@ -420,6 +420,15 @@ export interface SearchFilters {
    * not the caller's to merge into, replace or expire.
    */
   includeShared?: boolean;
+
+  /**
+   * The project of the session these results are SHOWN to; `null` for a session
+   * whose project is not known. Records of a private project other than that
+   * one are left out unless released — see src/scope.ts. Undefined, the
+   * default, applies no such rule: arbitration, duplicate detection, promotion
+   * and pruning must see everything the owner has.
+   */
+  visibleTo?: string | null;
 }
 
 // ─── Pattern tripwires (v0.4) ───────────────────────────────────────

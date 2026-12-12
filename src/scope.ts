@@ -1,0 +1,96 @@
+// ─── Private projects ───────────────────────────────────────────────
+// Memory is retrieved across projects on purpose: what was learned in one is
+// often what another needs. A PRIVATE project is the exception. Its records
+// are shown in its own sessions and nowhere else.
+//
+//   who decides   the operator: JARILO_PRIVATE_PROJECTS, or `privateProjects`
+//                 in $JARILO_HOME/config.json. Never a model.
+//   which records any record carrying `project:<name>` for a private project
+//                 — also when it carries another project's tag too, which is
+//                 how a private line used to reach an unrelated session — and
+//                 any episode whose `project` is one
+//   the way out   one tag, `scope:everywhere`, on a single record. The
+//                 operator's command sets it; no save, no extraction and no
+//                 update can.
+//
+// This module only answers questions. What is SHOWN asks them: injection and
+// the read tools. What maintains the store — arbitration, duplicate detection,
+// promotion, pruning, purge, backup — never does, and sees everything.
+
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+/** On a record of a private project: shown everywhere all the same. */
+export const RELEASED_TAG = 'scope:everywhere';
+
+/** Tags of this family are reserved. See storeMemory and the pipeline's reserved list. */
+export const SCOPE_TAG_PREFIX = 'scope:';
+
+/** What a project name is wherever it is a tag fragment (sanitizeProject in gateway-ingest.ts). */
+const PROJECT_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * The projects the operator declared private: JARILO_PRIVATE_PROJECTS
+ * (comma-separated; empty means none) → `privateProjects` in
+ * $JARILO_HOME/config.json → none.
+ *
+ * Read every time it is asked, so an edit to config.json holds from the next
+ * session on with nothing to restart. A declared value that is not a list of
+ * project names is an ERROR, and so is a config.json that exists and cannot be
+ * read: answering "nothing is private" instead would show exactly what the
+ * operator meant to keep in.
+ */
+export function privateProjects(): string[] {
+  const env = process.env.JARILO_PRIVATE_PROJECTS;
+  let declared: unknown;
+  let from = 'JARILO_PRIVATE_PROJECTS';
+
+  if (env !== undefined) {
+    declared = env.split(',').map((name) => name.trim()).filter(Boolean);
+  } else {
+    from = 'config.json';
+    try {
+      const home = process.env.JARILO_HOME || join(homedir(), '.jarilo');
+      const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8')) as { privateProjects?: unknown } | null;
+      declared = config?.privateProjects;
+    } catch (err) {
+      // No config file is the normal case. One that is there but unreadable is not.
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error(`cannot read the private projects from config.json: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  if (declared === undefined) return [];
+  if (!Array.isArray(declared) || !declared.every((name) => typeof name === 'string' && PROJECT_PATTERN.test(name))) {
+    throw new Error(`invalid private projects from ${from}: expected a list of project names (letters, digits and . _ -, at most 64 characters each)`);
+  }
+  return [...new Set(declared as string[])];
+}
+
+/**
+ * The project tags a session in `sessionProject` must not be shown: those of
+ * every private project but its own. `null` or undefined is a session whose
+ * project is not known, and it is shown none of them.
+ */
+export function hiddenProjectTags(sessionProject: string | null | undefined): string[] {
+  return privateProjects().filter((name) => name !== sessionProject).map((name) => `project:${name}`);
+}
+
+/**
+ * Is this record out of bounds for a session in `sessionProject`?
+ *
+ * `tags` is what a memory has; `project` is what an episode has. Pass `hidden`
+ * when asking about many records, so the configuration is read once.
+ */
+export function hiddenFrom(
+  sessionProject: string | null | undefined,
+  record: { tags?: readonly string[]; project?: string },
+  hidden: readonly string[] = hiddenProjectTags(sessionProject),
+): boolean {
+  if (!hidden.length) return false;
+  if (record.tags?.includes(RELEASED_TAG)) return false;
+  if (record.project !== undefined && hidden.includes(`project:${record.project}`)) return true;
+  return (record.tags ?? []).some((tag) => hidden.includes(tag));
+}

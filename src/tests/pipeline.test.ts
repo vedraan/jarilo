@@ -7523,6 +7523,91 @@ async function testPayloadIndexes() {
   assert(Array.isArray(found), 'searches still run against the re-indexed collection');
 }
 
+// ── Private projects ────────────────────────────────────────────────
+
+async function testPrivateProjects() {
+  console.log("\n[scope] Private projects: declared by the operator, left out of other projects' sessions unless released");
+
+  const { runAsOwner } = await import('../owner.js');
+  const scope = await import('../scope.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const savedDeclared = process.env.JARILO_PRIVATE_PROJECTS;
+  const savedHome = process.env.JARILO_HOME;
+  const restore = (name: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  };
+  const configHome = mkdtempSync(join(tmpdir(), 'jarilo-scope-'));
+  const created: string[] = [];
+  const errorOf = (fn: () => unknown): string => {
+    try { fn(); return ''; } catch (err) { return err instanceof Error ? err.message : String(err); }
+  };
+
+  try {
+    // ── who decides: the operator, in the environment or in config.json ──
+    process.env.JARILO_PRIVATE_PROJECTS = 'example-private, example-vault';
+    assert(scope.privateProjects().join() === 'example-private,example-vault'
+      && scope.hiddenProjectTags('example-vault').join() === 'project:example-private'
+      && scope.hiddenProjectTags(null).length === 2,
+      'private projects are declared by the operator, and a session is not kept from its own');
+    process.env.JARILO_PRIVATE_PROJECTS = 'not a project name!';
+    const refused = errorOf(() => scope.privateProjects());
+    delete process.env.JARILO_PRIVATE_PROJECTS;
+    process.env.JARILO_HOME = configHome;
+    const withoutFile = scope.privateProjects().length;
+    writeFileSync(join(configHome, 'config.json'), JSON.stringify({ privateProjects: ['example-private'] }));
+    const fromFile = scope.privateProjects().join();
+    writeFileSync(join(configHome, 'config.json'), '{ not json');
+    const unreadable = errorOf(() => scope.privateProjects());
+    restore('JARILO_HOME', savedHome);
+    assert(refused.includes('invalid private projects') && withoutFile === 0 && fromFile === 'example-private'
+      && unreadable.includes('cannot read the private projects'),
+      `a value that is not a list of project names, or a config file that cannot be read, is an error — never "nothing is private" (from the file: ${fromFile})`);
+
+    // ── which records ──
+    process.env.JARILO_PRIVATE_PROJECTS = 'example-private';
+    const mine = { tags: ['project:example-private', 'topic'] };
+    assert(scope.hiddenFrom('example-open', mine) && scope.hiddenFrom(null, mine) && !scope.hiddenFrom('example-private', mine)
+      && scope.hiddenFrom('example-open', { tags: ['project:example-private', 'project:example-open'] })
+      && !scope.hiddenFrom('example-open', { tags: ['project:example-private', scope.RELEASED_TAG] })
+      && scope.hiddenFrom('example-open', { tags: [], project: 'example-private' })
+      && !scope.hiddenFrom('example-open', { tags: ['project:example-open'] }) && !scope.hiddenFrom('example-open', {}),
+      "a record is private by its project tag — or, for an episode, its project — even when it carries another project's tag too, and not once it is released");
+
+    // ── search, where memory is shown ──
+    const store = async (content: string, tags: string[]) => {
+      const memory = await as('prv-ann', () => storeMemory({ content, tier: 'mid', tags, sessionId: 's-scopetest', importance: 0.7 }));
+      created.push(memory.id);
+      return memory;
+    };
+    const tagsOf = async (id: string) =>
+      (((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.tags as string[] | undefined) ?? [];
+    const open = await store('The lapwing ledger is reconciled on Mondays.', ['project:example-open']);
+    const hidden = await store('The lapwing ledger has a private annex.', ['project:example-private']);
+    const released = await store('The lapwing ledger uses double entry.', ['project:example-private', scope.RELEASED_TAG]);
+    assert((await tagsOf(released.id)).join() === 'project:example-private',
+      `no save can release a record: the reserved tag is stripped on the way in (stored tags: ${(await tagsOf(released.id)).join()})`);
+    await qdrant.setPayload(TEST_COLLECTION, { points: [released.id], payload: { tags: ['project:example-private', scope.RELEASED_TAG] }, wait: true });
+
+    const query = await embed('the lapwing ledger', 'query');
+    const ours = [open.id, hidden.id, released.id];
+    const seenBy = async (visibleTo: string | null | undefined) =>
+      (await as('prv-ann', () => searchByEmbedding(query, 10, 0, visibleTo === undefined ? undefined : { visibleTo })))
+        .map((r) => r.memory.id).filter((id) => ours.includes(id)).sort().join();
+    const all = [...ours].sort().join();
+    const outside = [open.id, released.id].sort().join();
+    assert((await seenBy('example-open')) === outside && (await seenBy(null)) === outside,
+      "a session in another project, or in none, is not shown a private project's records — except a released one");
+    assert((await seenBy('example-private')) === all && (await seenBy(undefined)) === all,
+      "the project's own sessions see all of it, and so does everything that is not a session: arbitration, deduplication, pruning");
+  } finally {
+    restore('JARILO_PRIVATE_PROJECTS', savedDeclared);
+    restore('JARILO_HOME', savedHome);
+    if (created.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: created });
+    rmSync(configHome, { recursive: true, force: true });
+  }
+}
+
 // ── One version ─────────────────────────────────────────────────────
 
 async function testVersion() {
@@ -7809,6 +7894,7 @@ async function main() {
     await testPurge();
     await testWholeStoreReads();
     await testVersion();
+    await testPrivateProjects();
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,
