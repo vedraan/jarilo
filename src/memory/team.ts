@@ -1,0 +1,126 @@
+// ─── The team space ─────────────────────────────────────────────────
+// Records that everyone who uses this store can read, owned by the reserved
+// owner "@team". Two operations, and no others, put anything there or take it
+// away:
+//
+//   shareMemory    — publish a COPY of one of the caller's own facts
+//   unshareMemory  — withdraw a published record: its publisher, or an admin
+//
+// Everything else treats the team space as readable at most (see `shared` in
+// db.ts): no pipeline run, no duplicate check and no maintenance pass reaches
+// it. Episodes, goals and patterns are never published — they are one person's
+// narrative, commitments and tripwires, not knowledge.
+
+import { db } from './db.js';
+import { findNearDuplicate, storeMemory } from './store.js';
+import { currentOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
+import { isGoalTagged, isPatternTagged, type MemoryOrigin, type MemoryTier } from '../types/memory.js';
+import { createLogger } from '../logger.js';
+
+const log = createLogger('team');
+
+/** A refusal the caller should be told about, as opposed to a failure. */
+export class TeamError extends Error {}
+
+type Payload = Record<string, unknown>;
+
+const payloadOf = (point: { payload?: Payload | null } | undefined): Payload => point?.payload ?? {};
+
+const strings = (value: unknown): string[] =>
+  (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []);
+
+/** A record of the team space by id, or nothing. */
+async function teamRecord(id: string) {
+  return (await runAsOwner(TEAM_OWNER, () => db.retrieve({ ids: [id], with_payload: true })))[0];
+}
+
+/**
+ * Publish a copy of one of the caller's own facts.
+ *
+ * The copy carries who published it and which memory it came from; the
+ * caller's memory stays private and gains only a pointer to the copy. The
+ * conversation excerpt a memory may carry (`snippet`) is NOT copied: it is raw
+ * session text, and the caller is sharing a fact, not their transcript.
+ *
+ * @returns `published` with the new record's id; `already` if this memory is
+ *   already published; `exists` if the team space already says the same thing
+ *   (nothing is added, and the existing record's id and publisher come back).
+ * @throws TeamError when the memory is not the caller's, is superseded, or is
+ *   an episode, a goal or a pattern.
+ */
+export async function shareMemory(
+  id: string,
+): Promise<{ id: string; status: 'published' | 'already' | 'exists'; publishedBy: string }> {
+  const publisher = currentOwner();
+  if (publisher === TEAM_OWNER) throw new TeamError('the team space does not publish to itself');
+
+  const [source] = await db.retrieve({ ids: [id], with_payload: true, with_vector: true });
+  if (!source) throw new TeamError(`no memory of yours has the id ${id}`);
+  const p = payloadOf(source);
+  const tags = strings(p.tags);
+  if (Number(p.confidence ?? 0) <= 0) throw new TeamError('that memory has been superseded; share the one that replaced it');
+  if (p.kind === 'episode') throw new TeamError('an episode is the story of your session and stays yours; share a fact instead');
+  if (isGoalTagged(tags) || isPatternTagged(tags)) throw new TeamError('goals and patterns are yours alone and are never shared');
+
+  if (typeof p.sharedAs === 'string') {
+    const existing = await teamRecord(p.sharedAs);
+    if (existing) return { id: String(existing.id), status: 'already', publishedBy: publisher };
+  }
+
+  const vector = source.vector as number[];
+  const twin = await runAsOwner(TEAM_OWNER, () => findNearDuplicate(vector));
+  if (twin) return { id: twin.memory.id, status: 'exists', publishedBy: twin.memory.publishedBy ?? 'someone' };
+
+  const copy = await runAsOwner(TEAM_OWNER, () => storeMemory({
+    content: String(p.content ?? ''),
+    tier: (p.tier as MemoryTier | undefined) ?? 'mid',
+    tags,
+    sessionId: String(p.sessionId ?? ''),
+    importance: typeof p.importance === 'number' ? p.importance : undefined,
+    embedding: vector,
+    origin: (p.origin as MemoryOrigin | null | undefined) ?? undefined,
+    temporalRef: typeof p.temporalRef === 'string' ? p.temporalRef : undefined,
+    extraPayload: { publishedBy: publisher, publishedFrom: String(source.id), publishedAt: new Date().toISOString() },
+  }));
+  await db.setPayload({ points: [source.id], payload: { sharedAs: copy.id }, wait: true });
+
+  log.info('memory published to the team space', { id: copy.id, from: String(source.id), publishedBy: publisher });
+  return { id: copy.id, status: 'published', publishedBy: publisher };
+}
+
+/**
+ * Withdraw a record from the team space.
+ *
+ * @param id - The team record's id, or the id of the caller's own memory it
+ *   was published from.
+ * @throws TeamError when nothing answers to the id, or the caller is neither
+ *   the publisher nor an admin.
+ */
+export async function unshareMemory(id: string, caller: { admin: boolean }): Promise<{ id: string; publishedBy: string }> {
+  const me = currentOwner();
+
+  let record = await teamRecord(id);
+  if (!record) {
+    const [mine] = await db.retrieve({ ids: [id], with_payload: true });
+    const sharedAs = payloadOf(mine).sharedAs;
+    if (typeof sharedAs === 'string') record = await teamRecord(sharedAs);
+  }
+  if (!record) throw new TeamError(`nothing in the team space answers to the id ${id}`);
+
+  const p = payloadOf(record);
+  const publishedBy = typeof p.publishedBy === 'string' ? p.publishedBy : '';
+  if (publishedBy !== me && !caller.admin) {
+    throw new TeamError(`${publishedBy || 'someone else'} published that; only they or an admin can withdraw it`);
+  }
+
+  const teamId = record.id;
+  await runAsOwner(TEAM_OWNER, () => db.delete({ points: [teamId], wait: true }));
+  // The publisher's own memory stops saying it is shared. For an admin
+  // withdrawing someone else's record this changes nothing: that id is not theirs.
+  if (typeof p.publishedFrom === 'string') {
+    await db.setPayload({ points: [p.publishedFrom], payload: { sharedAs: null }, wait: true });
+  }
+
+  log.info('memory withdrawn from the team space', { id: String(teamId), publishedBy, by: me });
+  return { id: String(teamId), publishedBy };
+}

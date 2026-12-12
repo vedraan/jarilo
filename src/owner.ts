@@ -36,7 +36,7 @@ export function isValidOwner(owner: unknown): owner is string {
   return typeof owner === 'string' && OWNER_PATTERN.test(owner);
 }
 
-const scope = new AsyncLocalStorage<{ owner: string }>();
+const scope = new AsyncLocalStorage<{ owner: string; admin: boolean }>();
 
 let cached: { env: string | undefined; owner: string } | null = null;
 
@@ -102,10 +102,27 @@ export function currentOwner(): string {
   return processOwner();
 }
 
-/** Run `fn`, and everything it awaits, as `owner`. Scopes nest; the innermost wins. */
-export function runAsOwner<T>(owner: string, fn: () => T): T {
+/**
+ * Run `fn`, and everything it awaits, as `owner`. Scopes nest; the innermost wins.
+ *
+ * `admin` travels with the scope: the gateway sets it from the caller's
+ * identity, and it is false unless said otherwise.
+ */
+export function runAsOwner<T>(owner: string, fn: () => T, opts: { admin?: boolean } = {}): T {
   if (!isValidOwner(owner)) {
     throw new Error(`invalid owner id: ${JSON.stringify(owner).slice(0, 80)}`);
   }
-  return scope.run({ owner }, fn);
+  return scope.run({ owner, admin: opts.admin === true }, fn);
+}
+
+/**
+ * May the caller act on what other people published? Inside a scope it is
+ * whatever was established for that caller. Outside any scope the process is
+ * the operator's own — the stdio server, a command — and the operator is the
+ * admin. In strict mode there is no "outside", so the answer is no.
+ */
+export function callerIsAdmin(): boolean {
+  const scoped = scope.getStore();
+  if (scoped) return scoped.admin;
+  return process.env.JARILO_REQUIRE_OWNER_CONTEXT !== '1';
 }

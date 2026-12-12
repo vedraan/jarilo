@@ -328,7 +328,7 @@ async function main(): Promise<void> {
 
     // Everything the request does — the tools it calls, the transcript it
     // uploads — it does as its caller, and as nobody else.
-    await runAsOwner(identity.owner, () => serve(req, res));
+    await runAsOwner(identity.owner, () => serve(req, res), { admin: identity.admin });
   });
 
   httpServer.on('error', (err: NodeJS.ErrnoException) => {

@@ -6227,6 +6227,122 @@ async function testTeamSpaceReads() {
   }
 }
 
+// ── The team space: published on purpose ────────────────────────────
+
+async function testTeamSpacePublish() {
+  console.log('\n[team] The team space, write side: published on purpose, withdrawn by its publisher or an admin');
+
+  const { runAsOwner, callerIsAdmin } = await import('../owner.js');
+  const { shareMemory, unshareMemory, TeamError } = await import('../memory/team.js');
+  const { searchMemories } = await import('../memory/store.js');
+  const as = <T>(owner: string, fn: () => Promise<T>, admin = false): Promise<T> => runAsOwner(owner, fn, { admin });
+  const mk = (content: string, extra: Record<string, unknown> = {}) =>
+    storeMemory({ content, tier: 'mid', tags: ['project:teampub'], sessionId: 's-teampub', importance: 0.7, ...extra });
+  const payloadOf = async (id: string) =>
+    ((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
+  const refusal = async (fn: () => Promise<unknown>): Promise<string> => {
+    try {
+      await fn();
+      return '';
+    } catch (err) {
+      return err instanceof TeamError ? err.message : `unexpected: ${String(err)}`;
+    }
+  };
+  const created: string[] = [];
+  const keep = <T extends { id: string }>(record: T): T => {
+    created.push(record.id);
+    return record;
+  };
+
+  try {
+    // ── publishing ──
+    const fact = keep(await as('pub-ann', () => mk('The heron cache is flushed at midnight UTC.', { snippet: 'PRIVATE EXCERPT OF THE SESSION' })));
+    const first = keep(await as('pub-ann', () => shareMemory(fact.id)));
+    const copy = await payloadOf(first.id);
+    assert(first.status === 'published' && copy?.owner === '@team' && copy?.publishedBy === 'pub-ann' && copy?.publishedFrom === fact.id
+      && copy?.content === 'The heron cache is flushed at midnight UTC.',
+      `a published record is a copy in the team space, saying who published it and from what (status ${first.status}, owner ${String(copy?.owner)})`);
+    const source = await payloadOf(fact.id);
+    assert(!copy?.snippet && source?.owner === 'pub-ann' && source?.snippet === 'PRIVATE EXCERPT OF THE SESSION' && source?.sharedAs === first.id,
+      "the conversation excerpt is not copied, and the publisher's own memory stays hers, now pointing at the copy");
+
+    const again = await as('pub-ann', () => shareMemory(fact.id));
+    assert(again.status === 'already' && again.id === first.id, 'publishing the same memory twice publishes it once');
+    keep(await as('pub-bob', () => mk('The heron cache is flushed at midnight UTC.')));
+    const bobs = await as('pub-bob', () => shareMemory(created[created.length - 1]));
+    assert(bobs.status === 'exists' && bobs.id === first.id && bobs.publishedBy === 'pub-ann',
+      `someone else publishing the same thing adds nothing, and is told who already said it (status ${bobs.status})`);
+
+    const carolSees = await as('pub-carol', () => searchMemories('when is the heron cache flushed', 10, 0.1, { includeShared: true }));
+    assert(carolSees.some((hit) => hit.memory.id === first.id && hit.memory.publishedBy === 'pub-ann'),
+      'a third person finds it where memory is shown, marked with its publisher');
+
+    // ── what is never published ──
+    const episode = keep(await as('pub-ann', () => storeEpisode({
+      sessionId: 's-teampub-ep', summary: 'Ann worked on the heron cache.', keyDecisions: [], newFacts: [], memoryIds: [], sentiment: 'neutral',
+    })));
+    const goal = keep(await as('pub-ann', () => storeMemory({
+      content: 'Ship the heron cache dashboard.', tier: 'mid', tags: ['project:teampub', 'goal:active'], sessionId: 's-teampub', importance: 0.7,
+    })));
+    assert((await refusal(() => as('pub-ann', () => shareMemory(episode.id)))).includes('episode')
+      && (await refusal(() => as('pub-ann', () => shareMemory(goal.id)))).includes('goals and patterns'),
+      'an episode and a goal are refused: they are one person\'s, not knowledge');
+    const old = keep(await as('pub-ann', () => mk('The heron cache TTL is five minutes.')));
+    keep(await as('pub-ann', () => mk('The heron cache TTL is ten minutes.', { supersedes: [old.id] })));
+    assert((await refusal(() => as('pub-ann', () => shareMemory(old.id)))).includes('superseded')
+      && (await refusal(() => as('pub-bob', () => shareMemory(fact.id)))).includes('no memory of yours'),
+      "a superseded memory is refused, and so is somebody else's");
+
+    // ── withdrawing ──
+    assert((await refusal(() => as('pub-bob', () => unshareMemory(first.id, { admin: false })))).includes('only they or an admin')
+      && !!(await payloadOf(first.id)),
+      'someone who did not publish a record, and is not an admin, cannot withdraw it');
+    const byAdmin = await as('pub-bob', () => unshareMemory(first.id, { admin: true }));
+    assert(byAdmin.publishedBy === 'pub-ann' && !(await payloadOf(first.id)) && !!(await payloadOf(fact.id)),
+      "an admin can; the publisher's own memory is not touched");
+    const second = keep(await as('pub-ann', () => shareMemory(fact.id)));
+    assert(second.status === 'published' && second.id !== first.id, 'after a withdrawal the memory can be published again');
+    await as('pub-ann', () => unshareMemory(fact.id, { admin: false }));
+    assert(!(await payloadOf(second.id)) && !(await payloadOf(fact.id))?.sharedAs,
+      'the publisher can withdraw by the id of her own memory, which then no longer says it is shared');
+
+    // ── an external memory stays external in the team space ──
+    const outside = keep(await as('pub-ann', () => mk('A vendor page says the heron cache supports eviction callbacks.', { origin: 'external' })));
+    const outsideCopy = keep(await as('pub-ann', () => shareMemory(outside.id)));
+    assert((await payloadOf(outsideCopy.id))?.origin === 'external', 'what came from outside content keeps saying so when it is published');
+
+    // ── the tools ──
+    const viaTool = keep(await as('pub-ann', () => mk('The heron cache warms up from the last snapshot.')));
+    const published = await as('pub-ann', () => callTool('memory_share', { id: viaTool.id }));
+    const teamId = /^Published to the team space as ([0-9a-f-]{36})/.exec(published.text)?.[1] ?? '';
+    created.push(teamId);
+    assert(!published.isError && !!teamId && (await payloadOf(teamId))?.publishedBy === 'pub-ann',
+      `memory_share publishes and says where (${published.text.slice(0, 60)})`);
+    const refused = await as('pub-bob', () => callTool('memory_unshare', { id: teamId }));
+    assert(refused.isError && refused.text.includes('only they or an admin') && !!(await payloadOf(teamId)),
+      'memory_unshare refuses someone who is neither the publisher nor an admin');
+    const withdrawn = await as('pub-bob', () => callTool('memory_unshare', { id: teamId }), true);
+    assert(!withdrawn.isError && withdrawn.text.includes('Withdrawn from the team space') && !(await payloadOf(teamId)),
+      'and withdraws for an admin: whether the caller is one travels with the scope');
+    assert(callerIsAdmin() && !(await as('pub-bob', async () => callerIsAdmin())) && (await as('pub-bob', async () => callerIsAdmin(), true)),
+      'outside any scope the process is the operator, who is the admin; inside one it is what the scope says');
+
+    // ── in a store several people share ──
+    process.env.JARILO_REQUIRE_OWNER_CONTEXT = '1';
+    try {
+      const strictFact = keep(await as('pub-ann', () => mk('The heron cache metrics are exported every minute.')));
+      const strictCopy = keep(await as('pub-ann', () => shareMemory(strictFact.id)));
+      assert(strictCopy.status === 'published' && (await payloadOf(strictCopy.id))?.owner === '@team',
+        'publishing works the same in strict mode');
+    } finally {
+      delete process.env.JARILO_REQUIRE_OWNER_CONTEXT;
+    }
+  } finally {
+    const ids = created.filter(Boolean);
+    if (ids.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: ids });
+  }
+}
+
 // ── The pipeline runs each session as its owner ─────────────────────
 
 async function testPipelineOwners() {
@@ -6787,6 +6903,7 @@ async function main() {
     await testOriginRendering();
     await testToolWrites();
     await testTeamSpaceReads();
+    await testTeamSpacePublish();
     await testPipelineOwners();
     await testIdentities();
     await testPurge();

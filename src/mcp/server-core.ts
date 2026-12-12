@@ -19,6 +19,8 @@
 //   memory_link        — create an explicit typed link
 //   memory_goal        — create or update a goal in place
 //   memory_pattern     — create, update, mute, unmute or list pattern tripwires
+//   memory_share       — publish one of the caller's facts to the team space
+//   memory_unshare     — withdraw a record from the team space
 //
 // The `instructions` field is sent to Claude at connection time.
 
@@ -38,6 +40,8 @@ import { storeLink } from '../cache/redis.js';
 import { generateReflectionReport, formatReflectionReport } from '../memory/reflection.js';
 import { computeIntuitionSignals, formatIntuitionSignals } from '../memory/intuition.js';
 import { consolidateSession, type ExtractedMemory } from '../memory/consolidation.js';
+import { shareMemory, unshareMemory, TeamError } from '../memory/team.js';
+import { callerIsAdmin } from '../owner.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { originMark } from '../types/memory.js';
 import { createLogger } from '../logger.js';
@@ -838,6 +842,57 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         return text(`Pattern ${action}d: ${label(result)}. All its data is kept. Takes effect at the next injection.`);
       } catch (err) {
         if (err instanceof PatternValidationError) return refused(`memory_pattern: ${err.message}`);
+        throw err;
+      }
+    },
+  );
+
+  // ── memory_share / memory_unshare ──
+  // The team space is the one place a memory is visible to everyone who uses
+  // this store, and these two tools are the only way in and out of it.
+  server.tool(
+    'memory_share',
+    'Publish ONE of your own memories to the team space, where everyone who uses this store can read it. '
+      + 'A copy is published, marked with your name; your own memory stays private and unchanged. Facts only — '
+      + 'never an episode, a goal or a pattern. Call this only when the user asks for something to be shared with the team.',
+    { id: z.string().describe('Id of your memory to publish (from memory_save, memory_search or the injected context)') },
+    async ({ id }) => {
+      log.info('memory_share called', { id });
+      await ensureCollection();
+      try {
+        const result = await shareMemory(id);
+        const said = result.status === 'published'
+          ? `Published to the team space as ${result.id}. Everyone using this store can now read it; memory_unshare withdraws it.`
+          : result.status === 'already'
+            ? `Already published, as ${result.id}. Nothing changed.`
+            : `The team space already says this (record ${result.id}, published by ${result.publishedBy}). Nothing was added.`;
+        return { content: [{ type: 'text' as const, text: said }] };
+      } catch (err) {
+        if (err instanceof TeamError) {
+          return { content: [{ type: 'text' as const, text: `memory_share: ${err.message}` }], isError: true };
+        }
+        throw err;
+      }
+    },
+  );
+
+  server.tool(
+    'memory_unshare',
+    'Withdraw a record from the team space. Only the person who published it, or an admin, can. '
+      + "The publisher's own private memory is not touched.",
+    { id: z.string().describe('Id of the team record, or of your own memory it was published from') },
+    async ({ id }) => {
+      log.info('memory_unshare called', { id });
+      await ensureCollection();
+      try {
+        const result = await unshareMemory(id, { admin: callerIsAdmin() });
+        return {
+          content: [{ type: 'text' as const, text: `Withdrawn from the team space: ${result.id} (published by ${result.publishedBy}).` }],
+        };
+      } catch (err) {
+        if (err instanceof TeamError) {
+          return { content: [{ type: 'text' as const, text: `memory_unshare: ${err.message}` }], isError: true };
+        }
         throw err;
       }
     },
