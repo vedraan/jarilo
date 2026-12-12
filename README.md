@@ -624,6 +624,11 @@ and code cannot tell which. The fact replaces the external memory and stays
 marked external: it is not dropped, and it is not trusted. To make it yours,
 save it with `memory_save` and `supersedes`.
 
+The replacement keeps the old memory's tags and excerpt. Like every external
+memory it is held at the mid tier at most — so a memory the assistant saved as
+long-term right after reading a page stays long-term only until extraction
+echoes it. IMPROVEMENTS.md has the design that would lift that.
+
 An `external` memory
 
 - cannot `UPDATE` or `DELETE` a memory that is not external itself — the verdict
@@ -1075,7 +1080,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1242 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1244 tests)
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
@@ -1119,7 +1124,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 1242 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1244 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions against a scratch store (opt-in)

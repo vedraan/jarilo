@@ -69,7 +69,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (18 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1242 tests)
+    pipeline.test.ts     — Capture pipeline + write semantics, pattern tripwires, installers, backups, owners, the real gateway, doctor, origins, purge, team mode (1244 tests)
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (14 checks)
     migrate-embeddings.ts — One-time re-embed with task prefixes (embed_version marker)
     measure-inline-threshold.mjs — Re-derive Claude Code's inline additionalContext limit
@@ -513,7 +513,12 @@ src/
   answers were tried the same night: dropping it lost the correction ("30 a minute" against a
   page's "20" scores 0.998), and storing it as trusted let a restatement launder the page. An
   external fact that repeats anything already stored is still dropped. Do not change this
-  rule without a way to know which SPEAKER a fact came from
+  rule without a way to know which SPEAKER a fact came from. The replacement inherits the
+  replaced record's tags, snippet, sentiment and the higher importance — nobody merged the two —
+  but NOT its tier: a `long` save demoted after a web read, which extraction then echoes,
+  becomes a `mid` external record, and each later restatement replaces it again (the superseded
+  ones decay and are pruned). That cost is known; the refinement is designed in IMPROVEMENTS.md
+  ("Arbitrate a session fact against the external memory it reads like"), not built
 - `storeMemory` caps an external memory at the mid tier, `promoteMemories` lets one climb short → mid
   and never to long, and `getPinnedMemories` excludes it. Behaviour keys on `origin === 'external'`
   ONLY: `session`, `tool` and a missing origin (everything stored before origins) are all trusted
@@ -696,7 +701,9 @@ src/
   and reports success, so there was no way back. It carries no staleness marker, is left out of
   other projects' sessions (`otherGoals`), and `memory_goal` — by id, or by folding a restated
   goal into it — REMOVES its `origin` key (`claimGoal` in server-core.ts). Removed, not set to
-  `tool`: the session that saved it may be attributed again, and attribution touches only `tool`
+  `tool`: the session that saved it may be attributed again, and attribution touches only `tool`.
+  It does the same for a record that is STILL `tool`: claimed before its session is captured, it
+  would otherwise be demoted afterwards and the claim undone
 - Ownership, the second pass. `storeMemory` writes `superseded_by` links only for the ids
   `db.ownedIds` returns, each once, and both tools cap `supersedes` at 100: a link used to be
   written for every id NAMED, which was the hole `memory_link` had just had closed. `ownerClause`
@@ -714,7 +721,7 @@ src/
 
 ## Testing
 ```bash
-npm run test:pipeline  # 1242 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 1244 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
 npm run test:scaling   # 18 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 14 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)
