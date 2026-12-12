@@ -6,7 +6,8 @@
 import { getAllMemories, getActiveMemoryCount, searchMemories } from './store.js';
 import { getLinkedMemoryIds, getLinkCount } from '../cache/redis.js';
 import { calculateImportance } from './decay.js';
-import type { Memory, MemoryTier } from '../types/memory.js';
+import type { Memory, MemoryTier, SearchFilters } from '../types/memory.js';
+import { hiddenFrom, hiddenProjectTags } from '../scope.js';
 import { quoteOf, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 
@@ -52,10 +53,16 @@ export interface ReflectionReport {
  */
 export async function generateReflectionReport(
   scope: 'full' | 'recent' = 'recent',
+  visibleTo?: string | null,
 ): Promise<ReflectionReport> {
   log.info('generating reflection report', { scope });
 
-  const allMemories = await getAllMemories();
+  // Private projects: this report QUOTES memories. Asked for by a session, it
+  // is drawn from what that session may be shown — the memories it analyses and
+  // the neighbours it compares them with alike.
+  const hidden = visibleTo === undefined ? [] : hiddenProjectTags(visibleTo);
+  const scoped: SearchFilters | undefined = visibleTo === undefined ? undefined : { visibleTo };
+  const allMemories = (await getAllMemories()).filter((m) => !hiddenFrom(visibleTo, m, hidden));
   const now = new Date();
   const sevenDaysAgo = new Date(now.getTime() - 7 * 86400000);
 
@@ -70,10 +77,10 @@ export async function generateReflectionReport(
   );
 
   const [contradictions, staleClusters, orphans, consolidations, stats] = await Promise.all([
-    detectContradictions(active),
+    detectContradictions(active, scoped),
     findStaleClusters(allMemories.filter((m) => m.confidence > 0)),
     findOrphans(active, now),
-    suggestConsolidations(active),
+    suggestConsolidations(active, scoped),
     computeStats(allMemories),
   ]);
 
@@ -113,12 +120,13 @@ export async function generateReflectionReport(
  */
 async function detectContradictions(
   memories: Memory[],
+  filters?: SearchFilters,
 ): Promise<ReflectionReport['contradictions']> {
   const contradictions: ReflectionReport['contradictions'] = [];
   const highImportance = memories.filter((m) => calculateImportance(m) > 0.4);
 
   for (const mem of highImportance.slice(0, 20)) {
-    const results = await searchMemories(mem.content, 5, 0.1);
+    const results = await searchMemories(mem.content, 5, 0.1, filters);
     for (const r of results) {
       if (r.memory.id === mem.id) continue;
 
@@ -238,6 +246,7 @@ async function findOrphans(
  */
 async function suggestConsolidations(
   memories: Memory[],
+  filters?: SearchFilters,
 ): Promise<ReflectionReport['consolidationSuggestions']> {
   const suggestions: ReflectionReport['consolidationSuggestions'] = [];
   const checked = new Set<string>();
@@ -245,7 +254,7 @@ async function suggestConsolidations(
   for (const mem of memories.slice(0, 30)) {
     if (checked.has(mem.id)) continue;
 
-    const results = await searchMemories(mem.content, 5, 0.1);
+    const results = await searchMemories(mem.content, 5, 0.1, filters);
     const similar = results.filter(
       (r) => r.memory.id !== mem.id && r.score > 0.75 && !checked.has(r.memory.id),
     );

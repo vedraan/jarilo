@@ -7754,6 +7754,77 @@ async function testPrivateProjectInjection() {
   }
 }
 
+// ── Private projects: the read tools ────────────────────────────────
+
+async function testPrivateProjectTools() {
+  console.log("\n[scope] Private projects: the read tools answer for the session's project");
+
+  const { runAsOwner } = await import('../owner.js');
+  const { consolidateSession } = await import('../memory/consolidation.js');
+  const { projectNameFromPath } = await import('../mcp/server-core.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const savedDeclared = process.env.JARILO_PRIVATE_PROJECTS;
+  const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  const mk = (content: string, extra: Record<string, unknown>) => as('prt-ann', () => storeMemory({
+    content, tier: 'mid', sessionId: 's-prttest', importance: 0.7, tags: [], ...extra,
+  } as Parameters<typeof storeMemory>[0]));
+  const tool = (name: string, args: Record<string, unknown>) => as('prt-ann', () => callTool(name, args));
+
+  try {
+    process.env.JARILO_PRIVATE_PROJECTS = 'example-private';
+    await mk('The godwit ledger has a hidden second book.', {
+      tags: ['project:example-private'], temporalRef: '2032-06-05', extraPayload: { lastAccessed: tenDaysAgo },
+    });
+    await mk('The godwit ledger is balanced every week.', {
+      tags: ['project:example-open'], temporalRef: '2032-06-06', extraPayload: { lastAccessed: tenDaysAgo },
+    });
+    await as('prt-ann', () => consolidateSession({
+      sessionId: 'prt-private', memories: [], sessionSummary: 'Went through the godwit ledger second book alone.', project: 'example-private',
+    }));
+    await as('prt-ann', () => consolidateSession({
+      sessionId: 'prt-open', memories: [], sessionSummary: 'Balanced the godwit ledger for the week.', project: 'example-open',
+    }));
+
+    // Reflect first: it reports memories nothing has touched for a week, and a search touches what it returns.
+    const reflected = await tool('memory_reflect', { scope: 'full' });
+    assert(reflected.text.includes('balanced every week') && !reflected.text.includes('hidden second book'),
+      "memory_reflect quotes none of a private project's memories to a session elsewhere");
+
+    const searched = await tool('memory_search', { query: 'the godwit ledger' });
+    const followed = await tool('memory_search', { query: 'the godwit ledger', followLinks: true });
+    assert(searched.text.includes('balanced every week') && !searched.text.includes('hidden second book')
+      && followed.text.includes('balanced every week') && !followed.text.includes('hidden second book')
+      && !searched.text.includes('second book alone') && !followed.text.includes('second book alone'),
+      'memory_search does not return them, with or without following links — and not the episode either');
+
+    const episodes = await tool('memory_episodes', { query: 'going through the godwit ledger' });
+    assert(episodes.text.includes('Balanced the godwit ledger') && !episodes.text.includes('second book alone'),
+      'memory_episodes does not find a private project\'s session');
+
+    const timeline = await tool('memory_timeline', { startDate: '2032-06-01', endDate: '2032-06-30' });
+    assert(timeline.text.includes('balanced every week') && !timeline.text.includes('hidden second book'),
+      'memory_timeline leaves them out of the range');
+
+    const intuition = await tool('memory_intuition', { query: 'the godwit ledger' });
+    assert(!intuition.isError && !intuition.text.includes('second book'), 'memory_intuition answers, and says nothing of them');
+
+    // ── the project's own sessions ──
+    const here = projectNameFromPath(process.cwd());
+    process.env.JARILO_PRIVATE_PROJECTS = `example-private,${here}`;
+    await mk('The godwit ledger key is kept in the desk.', { tags: [`project:${here}`] });
+    const own = await tool('memory_search', { query: 'where is the godwit ledger key' });
+    assert(own.text.includes('kept in the desk') && !own.text.includes('hidden second book'),
+      "a session in a private project is shown its own records, and still not another private project's");
+  } finally {
+    if (savedDeclared === undefined) delete process.env.JARILO_PRIVATE_PROJECTS;
+    else process.env.JARILO_PRIVATE_PROJECTS = savedDeclared;
+    const left = await qdrant.scroll(TEST_COLLECTION, {
+      filter: { must: [{ key: 'owner', match: { value: 'prt-ann' } }] }, limit: 200, with_payload: false, with_vector: false,
+    });
+    if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
+  }
+}
+
 // ── One version ─────────────────────────────────────────────────────
 
 async function testVersion() {
@@ -8043,6 +8114,7 @@ async function main() {
     await testPrivateProjects();
     await testPrivateProjectWrites();
     await testPrivateProjectInjection();
+    await testPrivateProjectTools();
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,

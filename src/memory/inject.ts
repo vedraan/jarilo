@@ -696,6 +696,7 @@ export async function gatherContext(
   try {
     intuitionSignals = await computeIntuitionSignals(sessionQuery, {
       project,
+      visibleTo,
       maxFadingTopics: 3,
       includeRecurringPatterns: false,
     });

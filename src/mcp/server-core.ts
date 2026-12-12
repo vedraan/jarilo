@@ -44,7 +44,7 @@ import { consolidateSession, type ExtractedMemory } from '../memory/consolidatio
 import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/team.js';
 import { callerIsAdmin } from '../owner.js';
 import { db } from '../memory/db.js';
-import { isProjectName, privateProjects } from '../scope.js';
+import { hiddenFrom, isProjectName, privateProjects } from '../scope.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
@@ -460,13 +460,20 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     async ({ query, topK, followLinks, maxHops }) => {
       log.info('memory_search called', { query: query.slice(0, LOG_CONTENT_LIMIT), topK, followLinks, maxHops });
       await ensureCollection();
+      // Private projects: a tool answers for the project of the session that
+      // calls it — its directory, or the gateway header — never for one named
+      // in the call. `null` is a session with no project.
+      const visibleTo = sessionProjectOf(defaultProject) ?? null;
 
       if (followLinks) {
         // Multi-hop retrieval: vector search + link graph expansion
-        const { direct, linked } = await multiHopRetrieve(query, {
+        const found = await multiHopRetrieve(query, {
           maxDirectHits: topK ?? 10,
           maxHops: maxHops ?? 1,
-        }, { includeShared: true });
+        }, { includeShared: true, visibleTo });
+        // What a link leads to is fetched by id, past the filter in the query.
+        const direct = found.direct;
+        const linked = found.linked.filter((r) => !hiddenFrom(visibleTo, r.memory));
 
         if (!direct.length && !linked.length) {
           return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
@@ -493,7 +500,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       }
 
       // Standard vector-only search
-      const results = await searchMemories(query, topK ?? 10, 0.1, { includeShared: true });
+      const results = await searchMemories(query, topK ?? 10, 0.1, { includeShared: true, visibleTo });
       if (!results.length) {
         return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
       }
@@ -522,7 +529,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     async ({ query, topK }) => {
       log.info('memory_episodes called', { query: query.slice(0, LOG_CONTENT_LIMIT), topK });
       await ensureCollection();
-      const results = await searchEpisodes(query, topK ?? 5);
+      const results = await searchEpisodes(query, topK ?? 5, { visibleTo: sessionProjectOf(defaultProject) ?? null });
 
       if (!results.length) {
         return { content: [{ type: 'text' as const, text: 'No matching episodes found.' }] };
@@ -625,6 +632,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       // The explicit tool gets everything, including the signals injection
       // deliberately omits: recurring patterns and the unfiltered fading list.
       const signals = await computeIntuitionSignals(query, {
+        visibleTo: sessionProjectOf(defaultProject) ?? null,
         includeRecurringPatterns: true,
         // v0.4: name the tripwires that fired. On the host the stdio server
         // knows its session, so this half's fires are read from the hook's
@@ -655,7 +663,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     async ({ scope }) => {
       log.info('memory_reflect called', { scope });
       await ensureCollection();
-      const report = await generateReflectionReport(scope as 'full' | 'recent' ?? 'recent');
+      const report = await generateReflectionReport(scope as 'full' | 'recent' ?? 'recent', sessionProjectOf(defaultProject) ?? null);
       const formatted = formatReflectionReport(report);
       return { content: [{ type: 'text' as const, text: formatted }] };
     },
@@ -674,7 +682,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     async ({ startDate, endDate, query }) => {
       log.info('memory_timeline called', { startDate, endDate, query });
       await ensureCollection();
-      const results = await searchByTimeRange(startDate, endDate, query);
+      const here = sessionProjectOf(defaultProject) ?? null;
+      const results = (await searchByTimeRange(startDate, endDate, query)).filter((r) => !hiddenFrom(here, r.memory));
 
       if (!results.length) {
         return { content: [{ type: 'text' as const, text: 'No memories found in that time range.' }] };

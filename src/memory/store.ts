@@ -562,8 +562,12 @@ export async function storeEpisode(input: {
 export async function searchEpisodes(
   query: string,
   topK = 5,
+  opts: { visibleTo?: string | null } = {},
 ): Promise<Array<{ episode: Episode; score: number }>> {
   const queryEmbedding = await embed(query, 'query');
+
+  // Private projects: an episode of one is found from its own sessions only.
+  const hidden = opts.visibleTo === undefined ? [] : hiddenProjectTags(opts.visibleTo);
 
   const results = await db.query({
     query: queryEmbedding,
@@ -573,6 +577,9 @@ export async function searchEpisodes(
         { key: 'kind', match: { value: 'episode' } },
         { key: 'confidence', range: { gt: 0 } },
       ],
+      ...(hidden.length
+        ? { must_not: [{ key: 'project', match: { any: hidden.map((tag) => tag.slice('project:'.length)) } }] }
+        : {}),
     },
     with_payload: true,
     with_vector: true,
