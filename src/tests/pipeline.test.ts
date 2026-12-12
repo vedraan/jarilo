@@ -8204,6 +8204,80 @@ async function testPrivateProjectDomain() {
   }
 }
 
+// ── Private projects: which project a session is in, and names ──────
+
+async function testPrivateProjectIdentity() {
+  console.log("\n[scope] Private projects: a directory inside one is that project, and a released record does not carry its name");
+
+  const { runAsOwner } = await import('../owner.js');
+  const { updateGoal } = await import('../memory/goals.js');
+  const { projectNameFromPath } = await import('../mcp/server-core.js');
+  const scope = await import('../scope.js');
+  const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
+  const savedDeclared = process.env.JARILO_PRIVATE_PROJECTS;
+  const human = (content: string) => ({ type: 'user', origin: { kind: 'human' }, message: { role: 'user', content } });
+  const says = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  const tagsOf = async (id: string) =>
+    (((await qdrant.retrieve(TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.tags as string[] | undefined) ?? [];
+  mkdirSync(join(process.env.JARILO_HOME!, 'state'), { recursive: true });
+
+  try {
+    process.env.JARILO_PRIVATE_PROJECTS = 'example-private';
+
+    // ── which project a directory is ──
+    assert(scope.privateProjectAt('/srv/work/example-private') === 'example-private'
+      && scope.privateProjectAt('/srv/work/Example-Private/notes/2031') === 'example-private'
+      && scope.privateProjectAt('/srv/work/example-private-old') === undefined && scope.privateProjectAt(undefined) === undefined
+      && projectNameFromPath('/srv/work/Example-Private/notes') === 'example-private'
+      && projectNameFromPath('/srv/work/example-open/notes') === 'notes',
+      "a directory inside a private project is that project, whatever its case; a name that merely starts the same is not");
+
+    // ── a session queued from a subdirectory ──
+    await as('pid-ann', () => processSession({
+      sessionId: `pid-${Date.now()}`,
+      transcriptPath: writeFixture('pid-sub.jsonl', [human('What did we decide about the wagtail notes?'), says('To keep them on paper.'), human('Good.'), says('Noted.')]),
+      cwd: '/srv/work/Example-Private/notes', project: 'notes', enqueuedAt: new Date().toISOString(),
+    }, {
+      runExtraction: async () => ({ facts: [{ content: 'The wagtail notes are kept on paper.', tier: 'mid' as const, tags: ['pidtest'], importance: 0.6 }], episode: null }),
+      runArbitration: async () => [],
+    }));
+    const fromSub = (await as('pid-ann', () => getMemoriesByTag('pidtest'))).find((m) => m.content.includes('wagtail notes are kept'));
+    assert(fromSub?.tags.includes('project:example-private') === true && !fromSub.tags.includes('project:notes'),
+      `what a session in a subdirectory of a private project leaves is that project's, not a project named after the subdirectory (${JSON.stringify(fromSub?.tags)})`);
+
+    // ── a released record, seen from elsewhere ──
+    const general = await as('pid-ann', () => storeMemory({
+      content: 'The wagtail prefers short written summaries.', tier: 'long', tags: ['project:example-private', 'habit'], sessionId: 's-pidtest', importance: 0.95,
+    }));
+    await qdrant.setPayload(TEST_COLLECTION, { points: [general.id], payload: { tags: ['project:example-private', 'habit', scope.RELEASED_TAG] }, wait: true });
+    const bundle = await as('pid-ann', () =>
+      buildContextBundle('how does the wagtail like its summaries', 20, 'example-open', { consolidate: false, budgetBytes: 60_000 }));
+    const injected = bundle.full.split('\n').find((l) => l.includes('prefers short written summaries')) ?? '';
+    const searched = await as('pid-ann', () => callTool('memory_search', { query: 'how does the wagtail like its summaries' }));
+    const listed = searched.text.split('\n').find((l) => l.includes('prefers short written summaries')) ?? '';
+    assert(injected.includes('habit') && !injected.includes('example-private') && !injected.includes('scope:')
+      && listed.includes('habit') && !listed.includes('example-private') && !listed.includes('scope:'),
+      `a released record is shown elsewhere with its own tags, and without its project's name or the release mark (${injected.slice(0, 80)} / ${listed.slice(0, 80)})`);
+
+    // ── a goal that is rewritten is not released any more ──
+    const goal = await as('pid-ann', () => storeMemory({
+      content: 'Sort the wagtail notes by year.', tier: 'mid', tags: ['goal:active', 'project:example-private'], sessionId: 's-pidtest', importance: 0.7,
+    }));
+    await qdrant.setPayload(TEST_COLLECTION, { points: [goal.id], payload: { tags: ['goal:active', 'project:example-private', scope.RELEASED_TAG] }, wait: true });
+    await as('pid-ann', () => updateGoal({ goalId: goal.id, status: 'active', description: 'Sort the wagtail notes by year and by place.' }));
+    const goalTags = await tagsOf(goal.id);
+    assert(!goalTags.includes(scope.RELEASED_TAG) && goalTags.includes('project:example-private') && goalTags.includes('goal:active'),
+      `a goal updated in place keeps its project and loses the release (${JSON.stringify(goalTags)})`);
+  } finally {
+    if (savedDeclared === undefined) delete process.env.JARILO_PRIVATE_PROJECTS;
+    else process.env.JARILO_PRIVATE_PROJECTS = savedDeclared;
+    const left = await qdrant.scroll(TEST_COLLECTION, {
+      filter: { must: [{ key: 'owner', match: { value: 'pid-ann' } }] }, limit: 200, with_payload: false, with_vector: false,
+    });
+    if (left.points.length) await qdrant.delete(TEST_COLLECTION, { wait: true, points: left.points.map((p) => p.id) });
+  }
+}
+
 // ── One version ─────────────────────────────────────────────────────
 
 async function testVersion() {
@@ -8499,6 +8573,7 @@ async function main() {
     await testPrivateProjectOperator();
     await testPrivateProjectHandles();
     await testPrivateProjectDomain();
+    await testPrivateProjectIdentity();
     await testDoctor();
     await testBackup();
     // After every test that takes a snapshot. This one DROPS two payload indexes,

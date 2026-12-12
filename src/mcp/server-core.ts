@@ -44,7 +44,7 @@ import { consolidateSession, type ExtractedMemory } from '../memory/consolidatio
 import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/team.js';
 import { callerIsAdmin } from '../owner.js';
 import { db } from '../memory/db.js';
-import { hiddenFrom, isProjectName, privateProjects, sameDomain } from '../scope.js';
+import { hiddenFrom, isProjectName, privateProjectAt, privateProjects, sameDomain, tagsShownTo } from '../scope.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { oneLine, originMark, quoteOf, shownContent, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
@@ -83,6 +83,12 @@ const WORKTREE_MARKER = '/.claude/worktrees/';
  * Exported for testing.
  */
 export function projectNameFromPath(cwd: string): string {
+  // A directory inside a private project is that project, under the name it
+  // was declared with. A session started in a subdirectory, or in a checkout
+  // whose name differs only in case, would otherwise be another project — a
+  // public one — and everything it wrote would be shown everywhere.
+  const inside = privateProjectAt(cwd);
+  if (inside) return inside;
   const marker = cwd.indexOf(WORKTREE_MARKER);
   if (marker !== -1) {
     // Everything before `/.claude/` is the repo root that owns the worktree.
@@ -219,6 +225,15 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       tags: Array.isArray(p.tags) ? (p.tags as string[]) : [],
       project: typeof p.project === 'string' ? p.project : undefined,
     });
+  };
+
+  /**
+   * A result as the calling session may see it: a released record of a private
+   * project without the tag that names its project. See tagsShownTo().
+   */
+  const unnamed = <T extends { memory: Memory }>(result: T): T => {
+    const tags = tagsShownTo(sessionProjectOf(defaultProject) ?? null, result.memory.tags);
+    return tags.length === result.memory.tags.length ? result : { ...result, memory: { ...result.memory, tags } };
   };
   const server = new McpServer(
     { name: 'jarilo', version: VERSION },
@@ -526,8 +541,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
           maxHops: maxHops ?? 1,
         }, { includeShared: true, visibleTo });
         // What a link leads to is fetched by id, past the filter in the query.
-        const direct = found.direct;
-        const linked = found.linked.filter((r) => !hiddenFrom(visibleTo, r.memory));
+        const direct = found.direct.map(unnamed);
+        const linked = found.linked.filter((r) => !hiddenFrom(visibleTo, r.memory)).map(unnamed);
 
         if (!direct.length && !linked.length) {
           return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
@@ -554,7 +569,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       }
 
       // Standard vector-only search
-      const results = await searchMemories(query, topK ?? 10, 0.1, { includeShared: true, visibleTo });
+      const results = (await searchMemories(query, topK ?? 10, 0.1, { includeShared: true, visibleTo })).map(unnamed);
       if (!results.length) {
         return { content: [{ type: 'text' as const, text: 'No matching memories found.' }] };
       }
@@ -741,7 +756,7 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       log.info('memory_timeline called', { startDate, endDate, query });
       await ensureCollection();
       const here = sessionProjectOf(defaultProject) ?? null;
-      const results = (await searchByTimeRange(startDate, endDate, query)).filter((r) => !hiddenFrom(here, r.memory));
+      const results = (await searchByTimeRange(startDate, endDate, query)).filter((r) => !hiddenFrom(here, r.memory)).map(unnamed);
 
       if (!results.length) {
         return { content: [{ type: 'text' as const, text: 'No memories found in that time range.' }] };

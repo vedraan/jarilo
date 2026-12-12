@@ -43,7 +43,7 @@ import { isMain } from '../is-main.js';
 import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { followPublished } from '../memory/team.js';
 import { strictWhenShared } from '../identity.js';
-import { isProjectName, privateProjects, sameDomain } from '../scope.js';
+import { isProjectName, privateProjectAt, privateProjects, sameDomain } from '../scope.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
 import {
@@ -874,12 +874,17 @@ export interface ProcessResult {
  * @throws on any failure, leaving the queue entry in place for a later sweep.
  */
 export async function processSession(
-  entry: QueueEntry,
+  queued: QueueEntry,
   deps: {
     runExtraction: (prompt: string) => Promise<ExtractionOutput>;
     runArbitration: (prompt: string) => Promise<ArbitrationVerdict[]>;
   },
 ): Promise<ProcessResult> {
+  // The session's project, for everything below. The hook that queued the
+  // session names the project after the directory it ran in; a directory
+  // INSIDE a private project is that project (privateProjectAt), and what such
+  // a session leaves is stamped, compared and narrated as that project's.
+  const entry: QueueEntry = { ...queued, project: privateProjectAt(queued.cwd) ?? queued.project };
   const prior = readState(entry.sessionId);
   const slice: TranscriptSlice = sliceTranscript(entry.transcriptPath, prior?.lastProcessedLine ?? 0);
 

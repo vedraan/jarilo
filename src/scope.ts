@@ -121,3 +121,33 @@ export function sameDomain(
   if (!sessionProject || !privateProjects().includes(sessionProject)) return true;
   return (record.tags ?? []).includes(`project:${sessionProject}`) || record.project === sessionProject;
 }
+
+/**
+ * The private project a directory belongs to, under the name it was declared
+ * with — or nothing. A directory belongs to a private project when it IS that
+ * project's directory or lies anywhere inside it, compared without regard to
+ * case. A session's project is otherwise the name of the directory it runs in,
+ * and a session started one level down would be a different, public project.
+ */
+export function privateProjectAt(cwd: string | null | undefined): string | undefined {
+  if (!cwd) return undefined;
+  const names = privateProjects();
+  if (!names.length) return undefined;
+  const parts = cwd.split(/[\\/]+/).filter(Boolean).map((part) => part.toLowerCase());
+  return names.find((name) => parts.includes(name.toLowerCase()));
+}
+
+/**
+ * A record's tags as a session in `sessionProject` may see them. A RELEASED
+ * record of a private project is shown everywhere, but not under its project's
+ * name: the tag that names the project and the mark that released it are left
+ * off. With no private project to hide, the tags are returned as they are.
+ */
+export function tagsShownTo(
+  sessionProject: string | null | undefined,
+  tags: readonly string[],
+  hidden: readonly string[] = hiddenProjectTags(sessionProject),
+): string[] {
+  if (!hidden.length || !tags.some((tag) => hidden.includes(tag))) return [...tags];
+  return tags.filter((tag) => !hidden.includes(tag) && !tag.startsWith(SCOPE_TAG_PREFIX));
+}

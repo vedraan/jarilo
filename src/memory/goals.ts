@@ -18,7 +18,7 @@ import type { Memory } from '../types/memory.js';
 import { isPatternTagged } from '../types/memory.js';
 import { embed } from './embeddings.js';
 import { storeMemory, findNearDuplicate, LOG_CONTENT_LIMIT } from './store.js';
-import { sameDomain } from '../scope.js';
+import { SCOPE_TAG_PREFIX, sameDomain } from '../scope.js';
 import { recacheMemory } from '../cache/redis.js';
 import { createLogger } from '../logger.js';
 import { db } from './db.js';
@@ -138,7 +138,11 @@ export async function updateGoal(input: {
   const progress = input.progress ?? existingProgress;
 
   const content = composeContent(description, progress);
-  const tags = withGoalStatusTag((payload.tags as string[]) ?? [], input.status);
+  // Without the mark that released it. A goal whose text has just been
+  // rewritten is not the record the operator released; releasing it again is
+  // one command, and is a decision.
+  const tags = withGoalStatusTag((payload.tags as string[]) ?? [], input.status)
+    .filter((tag) => !tag.startsWith(SCOPE_TAG_PREFIX));
 
   const updated: Record<string, unknown> = {
     content,

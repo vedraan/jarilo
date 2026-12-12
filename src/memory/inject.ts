@@ -40,7 +40,7 @@ import type { IntuitionSignals } from './intuition.js';
 import type { Memory } from '../types/memory.js';
 import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, oneLine, originMark, shownContent, shownTags } from '../types/memory.js';
 import { recordShown } from './team.js';
-import { hiddenFrom, hiddenProjectTags } from '../scope.js';
+import { hiddenFrom, hiddenProjectTags, tagsShownTo } from '../scope.js';
 import type { Episode } from '../types/memory.js';
 import { calculateImportance } from './decay.js';
 import { listPatterns, recentPatternStats } from './patterns.js';
@@ -96,7 +96,13 @@ async function getPinnedMemories(sessionProject: string | null = null): Promise<
     .filter((item) => item.effective > 0.5)
     .sort((a, b) => b.effective - a.effective)
     .slice(0, 5)
-    .map((item) => item.memory);
+    .map((item) => item.memory)
+    // A released record of a private project is core everywhere, but not under
+    // its project's name.
+    .map((m) => {
+      const tags = tagsShownTo(sessionProject, m.tags, hidden);
+      return tags.length === m.tags.length ? m : { ...m, tags };
+    });
 }
 
 /** Format a memory as a markdown bullet point with optional tags, score, and metadata. */
@@ -583,8 +589,18 @@ export async function gatherContext(
   // a session may be shown must not depend on a name it can simply say.
   const visibleTo = sessionProject !== undefined ? sessionProject : (project ?? null);
   const hiddenTags = hiddenProjectTags(visibleTo);
+  // What passes is a record this session may be shown: its own, a public one,
+  // or a RELEASED record of a private project — and that last one without the
+  // tag that names its project or the mark that released it.
   const shown = <T extends { memory: Memory }>(results: T[]): T[] =>
-    (hiddenTags.length ? results.filter((r) => !hiddenFrom(visibleTo, r.memory, hiddenTags)) : results);
+    (hiddenTags.length
+      ? results
+        .filter((r) => !hiddenFrom(visibleTo, r.memory, hiddenTags))
+        .map((r) => {
+          const tags = tagsShownTo(visibleTo, r.memory.tags, hiddenTags);
+          return tags.length === r.memory.tags.length ? r : { ...r, memory: { ...r.memory, tags } };
+        })
+      : results);
 
   const projectFilter = project
     ? { tags: [`project:${project}`], includeShared: true, visibleTo }
