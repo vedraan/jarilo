@@ -19,6 +19,7 @@ import { embed } from './embeddings.js';
 import { storeLink, pruneWeakLinks } from '../cache/redis.js';
 import { GOAL_TAGS, isGoalTagged, type Memory, type MemoryOrigin, type MemoryTier, type SessionSentiment } from '../types/memory.js';
 import { createLogger } from '../logger.js';
+import { AUTO_LINK_SIMILARITY } from '../types/memory.js';
 
 const log = createLogger('consolidation');
 
@@ -187,7 +188,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
   for (let i = 0; i < ids.length; i++) {
     for (let j = i + 1; j < ids.length; j++) {
       const sim = cosineSimilarity(storedEmbeddings.get(ids[i])!, storedEmbeddings.get(ids[j])!);
-      if (sim > 0.7) {
+      if (sim > AUTO_LINK_SIMILARITY) {
         await storeLink({
           sourceId: ids[i],
           targetId: ids[j],

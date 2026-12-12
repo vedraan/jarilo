@@ -392,6 +392,17 @@ export const MAX_ACTIVE_MEMORIES = 8000;
 /** Threshold at which to warn about approaching memory cap (80% of MAX). */
 export const MEMORY_CAP_WARNING_THRESHOLD = MAX_ACTIVE_MEMORIES * 0.8;
 
+/** Cosine similarity at or above which a new memory counts as a duplicate. */
+export const DUPLICATE_SIMILARITY = 0.87;
+/** Cosine similarity above which two memories stored together are auto-linked. */
+export const AUTO_LINK_SIMILARITY = 0.7;
+/** Lowest cosine similarity reflection considers for a contradiction. */
+export const CONTRADICTION_MIN_SIMILARITY = 0.65;
+/** Highest cosine similarity reflection considers for a contradiction. */
+export const CONTRADICTION_MAX_SIMILARITY = 0.85;
+/** Cosine similarity a contradiction needs when no structural signal is present. */
+export const CONTRADICTION_UNSIGNALLED_SIMILARITY = 0.75;
+
 /**
  * Optional filters for partitioned vector search.
  * Passing filters ensures HNSW search operates on a bounded subset of the collection,

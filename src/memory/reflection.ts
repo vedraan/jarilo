@@ -10,6 +10,7 @@ import type { Memory, MemoryTier, SearchFilters } from '../types/memory.js';
 import { hiddenFrom, hiddenProjectTags } from '../scope.js';
 import { quoteOf, shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
+import { CONTRADICTION_MIN_SIMILARITY, CONTRADICTION_MAX_SIMILARITY, CONTRADICTION_UNSIGNALLED_SIMILARITY } from '../types/memory.js';
 
 const log = createLogger('reflection');
 
@@ -131,7 +132,7 @@ async function detectContradictions(
       if (r.memory.id === mem.id) continue;
 
       // Must be in the "same topic but not duplicate" zone
-      if (r.score < 0.65 || r.score > 0.85) continue;
+      if (r.score < CONTRADICTION_MIN_SIMILARITY || r.score > CONTRADICTION_MAX_SIMILARITY) continue;
 
       // Check for structural contradiction signals
       const hasSentimentDivergence = mem.sentiment && r.memory.sentiment
@@ -145,7 +146,7 @@ async function detectContradictions(
       // Tier 1: structural signal present — report at 0.65+
       // Tier 2: no structural signal — only report at 0.75+ (very high similarity)
       const structuralSignal = hasSentimentDivergence || hasContradictLink;
-      if (!structuralSignal && r.score < 0.75) continue;
+      if (!structuralSignal && r.score < CONTRADICTION_UNSIGNALLED_SIMILARITY) continue;
 
       // Deduplicate pairs
       const exists = contradictions.some(

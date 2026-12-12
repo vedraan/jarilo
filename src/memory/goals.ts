@@ -16,6 +16,7 @@
 
 import type { Memory } from '../types/memory.js';
 import { isPatternTagged } from '../types/memory.js';
+import { DUPLICATE_SIMILARITY } from '../types/memory.js';
 import { embed } from './embeddings.js';
 import { storeMemory, findNearDuplicate, LOG_CONTENT_LIMIT } from './store.js';
 import { SCOPE_TAG_PREFIX, sameDomain } from '../scope.js';
@@ -216,7 +217,7 @@ export async function createOrUpdateGoal(input: {
   // Match against goals of any status: restating a completed goal should
   // reopen that record, not create a parallel active twin.
   for (const status of ['active', 'completed', 'abandoned'] as const) {
-    const match = await findNearDuplicate(embedding, 0.87, {
+    const match = await findNearDuplicate(embedding, DUPLICATE_SIMILARITY, {
       tags: [`goal:${status}`],
       ...(input.sessionProject !== undefined ? { visibleTo: input.sessionProject } : {}),
     });

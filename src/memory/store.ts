@@ -16,6 +16,7 @@ import { cacheMemory, recacheMemory, storeLink, getEmbedVersion, setEmbedVersion
 import { createLogger } from '../logger.js';
 import { RELEASED_TAG, SCOPE_TAG_PREFIX, hiddenProjectTags } from '../scope.js';
 import { db, rawQdrant, COLLECTION } from './db.js';
+import { DUPLICATE_SIMILARITY } from '../types/memory.js';
 
 const log = createLogger('store');
 
@@ -186,7 +187,7 @@ export async function ensureCollection(): Promise<void> {
  */
 export async function findNearDuplicate(
   embedding: number[],
-  threshold = 0.87,
+  threshold = DUPLICATE_SIMILARITY,
   filters?: { tags?: string[]; excludeTags?: readonly string[]; excludeOrigin?: MemoryOrigin; visibleTo?: string | null },
 ): Promise<MemorySearchResult | null> {
 

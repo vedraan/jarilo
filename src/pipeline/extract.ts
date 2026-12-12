@@ -46,6 +46,7 @@ import { strictWhenShared } from '../identity.js';
 import { isProjectName, privateProjectAt, privateProjects, sameDomain } from '../scope.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type TranscriptSlice } from './transcript.js';
+import { DUPLICATE_SIMILARITY } from '../types/memory.js';
 import {
   buildExtractionPrompt,
   buildExternalExtractionPrompt,
@@ -97,7 +98,7 @@ const ARBITRATION_NEIGHBORS = 10;
  * simply stored; at or above it, consolidation would replace the external
  * memory with it.
  */
-const RESTATEMENT_SIMILARITY = 0.87;
+const RESTATEMENT_SIMILARITY = DUPLICATE_SIMILARITY;
 
 // ─── Queue + state ──────────────────────────────────────────────────
 
