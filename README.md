@@ -651,18 +651,30 @@ nobody reviewed it, and it is small — 120 pairs, 12 queries, 5 transcripts.
 | Auto-link threshold, 0.70 in use | links 48 of 48 `related`/`same` pairs, and 18 of 63 `unrelated` ones |
 | Contradiction band, 0.65–0.85 | holds 3 of 9 labelled contradictions and 57 of 111 other pairs; 6 of the 9 contradictions score 0.85 or more |
 | Retrieval, 12 cases | recall@5 0.33, @10 0.52, @20 0.79 |
-| Extraction | 21 of 36 expected facts matched at 0.80; 55 facts extracted; 0 of 14 forbidden lines |
+| Extraction, before the day's prompt changes | 21 and 20 of 36 expected facts matched at 0.80 in two runs; 55 facts extracted and 0 of 14 forbidden lines in the first |
+| Extraction, after them | 17, 17, 16, 16 and 15 of 36 in five runs; 50 to 60 facts a run |
 
 The three thresholds stay as they are: this set gives no clear reason to move
 them. And similarity alone does not find contradictions.
 
-The extraction prompt has changed since this measurement: it gained the rule
-"record only where it ended", the [state](#state-facts) flag and
-[goal proposals](#goals-stated-in-conversation). The extraction part alone was
-repeated on 2026-12-12, after the state definition was tightened: 17 of 36
-expected facts in each of two runs, against 20 in a control run with the previous
-prompt the same day. Only two lines were lost in both runs, so whether the new
-prompt finds less is an open question.
+The prompt changes between the two extraction rows are the
+[state](#state-facts) flag with its strict definition, the rule that a moment with
+both a result and something pending is written as two facts, the rule "record only
+where it ended", and [goal proposals](#goals-stated-in-conversation). The five
+transcripts are the same. The two ranges do not overlap, though about as many
+facts are extracted as before. A line-by-line reading of five expected lines that
+went missing found none whose content is no longer extracted: three are still
+there, reworded or folded into a longer fact, and score 0.77 to 0.79 against the
+0.80 bar, and two matched again on a fresh run. The drop coincides with the
+tightened state definition and the two-facts rule; which of the two moves the
+wording was not separated. A forbidden line is now matched in some runs (one in
+each of three runs, not always the same line), by topic overlap rather than by the
+status the line forbids.
+
+So the extraction figure measures wording against a fixed bar as much as it
+measures what is remembered. A change of a few points in it is a reason to read
+the misses (`npm run eval -- extraction` prints them), not a verdict, and five
+transcripts labelled by a model are a small set.
 
 ## MCP tools
 
