@@ -17,7 +17,8 @@ import { join } from 'node:path';
 import { db } from './db.js';
 import { findNearDuplicate, storeMemory } from './store.js';
 import { currentOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
-import { asSeenBy, hiddenFrom } from '../scope.js';
+// `shownTo` here is the shown.log reader below, so the other one is renamed.
+import { shownTo as shownToSession } from '../scope.js';
 import { isGoalTagged, isPatternTagged, isPlainTag, oneLine, type MemoryOrigin, type MemoryTier } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 
@@ -223,7 +224,8 @@ export async function shareMemory(
   // A record of a private project is kept to that project's own sessions, and
   // the team space is every session there is. A released one may go: releasing
   // it was the decision that it can be seen anywhere.
-  if (hiddenFrom(null, { tags })) {
+  const [outside] = shownToSession(null, [{ tags }]);
+  if (!outside) {
     throw new TeamError('that memory belongs to a private project; release it first (npm run scope -- release <id>)');
   }
 
@@ -238,16 +240,15 @@ export async function shareMemory(
 
   // The team space is outside every project. The copy of a released record names
   // no private project — and so is not hidden from everyone outside it, which is
-  // what the project's tag without the release on it would make it.
-  const shown = asSeenBy(null, { tags }).tags;
-
+  // what the project's tag without the release on it would make it: `outside`
+  // is the record as a session of no project is shown it.
   const copy = await runAsOwner(TEAM_OWNER, () => storeMemory({
     // One line, and only tags that are plainly tags: a published record is
     // shown to other people under one mark, and must not be able to look like
     // more than one entry. Rendering flattens too; this is the stored half.
     content: oneLine(String(p.content ?? '')),
     tier: (p.tier as MemoryTier | undefined) ?? 'mid',
-    tags: shown.filter(isPlainTag),
+    tags: outside.tags.filter(isPlainTag),
     // Not the publisher's session id. Nothing that reads the copy needs it, and
     // a session id is what addresses that person's pending transcript. It is
     // kept below as `publishedSession`, which no reader is ever shown.

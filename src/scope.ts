@@ -280,10 +280,9 @@ function tagsShownTo(tags: readonly string[], hidden: readonly string[]): string
  * What comes out no longer says which project it is in, so it must neither be
  * asked about again nor written back.
  *
- * Exported for one caller that has already asked hiddenFrom() (shareMemory) and
- * for its test. Everything that loads records for a session calls shownTo().
+ * Not exported: everything that loads records for a session calls shownTo().
  */
-export function asSeenBy<T extends { tags?: readonly string[]; project?: string }>(
+function asSeenBy<T extends { tags?: readonly string[]; project?: string }>(
   sessionProject: string | null | undefined,
   record: T,
   hidden: readonly string[] = hiddenProjectTags(sessionProject),

@@ -577,6 +577,7 @@ export async function gatherContext(
   project?: string,
   consolidate = true,
   sessionProject?: string | null,
+  declared?: readonly string[],
 ): Promise<ContextParts> {
   // ── Step 1: Auto-consolidate from previous sessions ──
   // Promote THEN prune, sequentially. Order matters: the rescue path in
@@ -606,8 +607,9 @@ export async function gatherContext(
   // a session may be shown must not depend on a name it can simply say.
   const visibleTo = servedSession(project, sessionProject);
   // The declaration is read ONCE, here, and handed to everything that asks. A
-  // gather that read it again could get a second answer, or none, half way.
-  const privates = privateProjects();
+  // gather that read it again could get a second answer, or none, half way. A
+  // caller that has read it already passes it as `declared`.
+  const privates = declared ?? privateProjects();
   const hiddenTags = hiddenProjectTags(visibleTo, privates);
   const scope = { includeShared: true, visibleTo, privates };
 
@@ -1165,9 +1167,9 @@ export interface PatternSnapshotEntry {
  * A failed fetch is NOT a failed injection — the session's memory is fine, only
  * the tripwire is off — so it degrades to an empty list rather than throwing.
  */
-export async function patternsSnapshot(visibleTo?: string | null): Promise<string> {
+export async function patternsSnapshot(visibleTo?: string | null, privates?: readonly string[]): Promise<string> {
   try {
-    const active = await listPatterns({ status: 'active', visibleTo });
+    const active = await listPatterns({ status: 'active', visibleTo, privates });
     const entries: PatternSnapshotEntry[] = active.map((p) => ({
       name: p.name,
       cues: p.cues,
@@ -1216,9 +1218,12 @@ export async function buildContextBundle(
   project?: string,
   opts: BundleOptions = {},
 ): Promise<ContextBundle> {
+  // The declaration is read once for both: a context and a snapshot filtered
+  // under two readings of it could disagree. Unreadable, the bundle fails.
+  const privates = privateProjects();
   const [parts, patterns] = await Promise.all([
-    gatherContext(sessionQuery, topK, project, opts.consolidate ?? true, opts.sessionProject),
-    patternsSnapshot(servedSession(project, opts.sessionProject)),
+    gatherContext(sessionQuery, topK, project, opts.consolidate ?? true, opts.sessionProject, privates),
+    patternsSnapshot(servedSession(project, opts.sessionProject), privates),
   ]);
   return {
     full: renderFull(parts),

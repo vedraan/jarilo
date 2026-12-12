@@ -27,7 +27,7 @@
 import { PATTERN_TAG_ACTIVE, PATTERN_TAG_MUTED, PATTERN_TAGS } from '../types/memory.js';
 import { embed } from './embeddings.js';
 import { storeMemory, getRecentPatternOutcomes, type ShownTo } from './store.js';
-import { hiddenProjectTags, privateProjects, shownTo, writtenTags } from '../scope.js';
+import { SCOPE_TAG_PREFIX, hiddenProjectTags, privateProjects, shownTo, writtenTags } from '../scope.js';
 import { recacheMemory } from '../cache/redis.js';
 import { createLogger } from '../logger.js';
 import { db } from './db.js';
@@ -487,6 +487,9 @@ function sameList(a: string[], b: string[]): boolean {
  * Names are immutable: the name is the handle logs, audit lines and episodes
  * refer to the pattern by, and a rename would orphan all of it.
  *
+ * An update drops the pattern's release (`scope:*`), as a goal's does: what was
+ * written afterwards is not what the operator released.
+ *
  * @returns the updated record, or null when no such pattern exists.
  */
 export async function updatePattern(input: UpdatePatternInput): Promise<PatternRecord | null> {
@@ -505,7 +508,9 @@ export async function updatePattern(input: UpdatePatternInput): Promise<PatternR
   const links = input.links === undefined ? existing.links : validateLinks(input.links);
 
   const exemplarsChanged = !sameList(exemplars, existing.exemplars);
+  const tags = existing.tags.filter((tag) => !tag.startsWith(SCOPE_TAG_PREFIX));
   const payload: Record<string, unknown> = {
+    tags,
     content: description,
     patternCues: cues,
     patternReaction: reaction,
@@ -517,6 +522,7 @@ export async function updatePattern(input: UpdatePatternInput): Promise<PatternR
   if (exemplarsChanged) payload.patternExemplarVectors = exemplarVectors;
 
   await db.setPayload({ points: [existing.id], payload });
+  if (tags.length !== existing.tags.length) await recacheMemory(existing.id, { tags });
 
   const descriptionChanged = description !== existing.description;
   if (descriptionChanged) {
@@ -534,7 +540,7 @@ export async function updatePattern(input: UpdatePatternInput): Promise<PatternR
     exemplarsReEmbedded: exemplarsChanged,
   });
 
-  return { ...existing, description, cues, reaction, exemplars, exemplarVectors, links };
+  return { ...existing, description, cues, reaction, exemplars, exemplarVectors, links, tags };
 }
 
 // ─── Fire statistics (v0.4 Phase 5) ─────────────────────────────────

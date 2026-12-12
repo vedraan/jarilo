@@ -1006,12 +1006,15 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         if (!patternId && !name) return refused('memory_pattern: pass patternId or name');
         const unknown = () => refused(`memory_pattern: no pattern ${patternId ? `with id ${patternId}` : `named "${name}"`}`);
 
-        // A pattern of no private project is changed from anywhere. One that is
-        // a private project's is like every other record of it: unknown where it
-        // is not shown, and read-only where it is only shown, being released.
+        // A pattern of no private project is muted and unmuted from anywhere.
+        // One that is a private project's is like every other record of it:
+        // unknown where it is not shown, and read-only where it is only shown,
+        // being released. An update writes text, so it keeps to the session's
+        // domain: a private project's words must not reach a pattern that every
+        // other project is shown.
         const target = await findPattern({ patternId, name });
         const here = sessionProjectOf(defaultProject) ?? null;
-        if (target && !sameDomain(null, target) && !sameDomain(here, target)) {
+        if (target && !sameDomain(here, target) && (action === 'update' || !sameDomain(null, target))) {
           return hiddenFrom(here, target) ? unknown() : refused(NO_SUCH_HERE);
         }
 
@@ -1075,15 +1078,23 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       log.info('memory_unshare called', { id });
       await ensureCollection();
       const elsewhere = new Error(NO_SUCH_HERE);
+      // Withdrawing changes the memory the record was published from, so it is
+      // asked like every other change made by id — of every session, an admin's
+      // too: on a single-user install every session is one. A source that is
+      // gone is changed by nothing, and its publisher may still withdraw.
+      const asPublisher = {
+        admin: false,
+        assertMayChange: async (sourceId: string) => {
+          if ((await db.ownedIds([sourceId])).length && !(await writableHere([sourceId])).ids.length) throw elsewhere;
+        },
+      };
       try {
-        const result = await unshareMemory(id, {
-          admin: callerIsAdmin(),
-          // Withdrawing changes the memory the record was published from, so it
-          // is asked like every other change made by id. A source that is gone
-          // is changed by nothing, and its publisher may still withdraw.
-          assertMayChange: async (sourceId) => {
-            if ((await db.ownedIds([sourceId])).length && !(await writableHere([sourceId])).ids.length) throw elsewhere;
-          },
+        // As the publisher first, and only then as an admin: an admin's right is
+        // needed for somebody else's record alone, and withdrawing that one
+        // changes nothing of theirs.
+        const result = await unshareMemory(id, asPublisher).catch((err: unknown) => {
+          if (err instanceof TeamError && callerIsAdmin()) return unshareMemory(id, { admin: true });
+          throw err;
         });
         return {
           content: [{ type: 'text' as const, text: `Withdrawn from the team space: ${result.id} (published by ${result.publishedBy}).` }],

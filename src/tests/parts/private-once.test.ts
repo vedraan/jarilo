@@ -18,7 +18,7 @@ export default async function (kit: TestKit): Promise<void> {
   console.log('\n[private-once] Private projects: one implementation per rule, failing closed');
 
   const { assert } = kit;
-  const { runAsOwner, TEAM_OWNER } = await import('../../owner.js');
+  const { runAsOwner, callerIsAdmin, TEAM_OWNER } = await import('../../owner.js');
   const { db } = await import('../../memory/db.js');
   const store = await import('../../memory/store.js');
   const { storeMemory, storeEpisode, ensureCollection } = store;
@@ -334,7 +334,9 @@ export default async function (kit: TestKit): Promise<void> {
       assert(!own.isError && !(await there(first)), "it works from the record's own project");
       const second = await publish();
       const admin = await tool('example-open', 'memory_unshare', { id: second }, true);
-      assert(!admin.isError && !(await there(second)), 'and for an admin from anywhere');
+      const adminOwn = await tool('example-private', 'memory_unshare', { id: second }, true);
+      assert(admin.isError && admin.text === REFUSED && !adminOwn.isError && !(await there(second)),
+        `an admin's session is held to the same rule (${admin.text.slice(0, 60)})`);
       const third = await publish();
       await as(() => db.delete({ points: [fact.id], wait: true }));
       const orphan = await tool('example-open', 'memory_unshare', { id: third });
@@ -502,6 +504,138 @@ export default async function (kit: TestKit): Promise<void> {
         'The spotted redshank bench is oak.');
       const open = (await byText('The spotted redshank bench is oak.'))?.tags as string[] | undefined;
       assert(open?.join() === 'project:example-open', `and one that was never inside is as before (${JSON.stringify(open)})`);
+    });
+
+    // ── D.1: one reading of the declaration per injection ──
+    await point('D.1', async () => {
+      await goalFixture();
+      await mk('The pintail feeder is filled on Mondays.', ['project:example-private']);
+      await mk('The pintail blind has a new hinge.', ['project:example-open']);
+      await as(() => createPattern({
+        name: 'example-pon-once', description: 'An invented tripwire about the pintail feeder.',
+        cues: ['pintail feeder cue'], reaction: 'Say so.', project: 'example-private',
+      }));
+      await as(() => storeEpisode({
+        sessionId: 's-pontest', summary: 'Filled the pintail feeder.', keyDecisions: [], newFacts: [], memoryIds: [],
+        sentiment: 'neutral', project: 'example-open', patternOutcomes: [{ name: 'example-pon-once', engaged: true }],
+      }));
+      // privateProjects() looks at this variable once each time it is asked.
+      const env = process.env;
+      let reads = 0;
+      let bundle: Awaited<ReturnType<typeof gather>>;
+      try {
+        process.env = new Proxy(env, {
+          get: (target, name) => {
+            if (name === 'JARILO_PRIVATE_PROJECTS') reads++;
+            return Reflect.get(target, name) as string | undefined;
+          },
+        });
+        bundle = await as(() => buildContextBundle('the pintail', 20, 'example-open', { budgetBytes: 60_000 }));
+      } finally {
+        process.env = env;
+      }
+      assert(reads === 1 && bundle.patterns === '[]' && bundle.full.includes('new hinge'),
+        `buildContextBundle reads the declaration once, for the context and the snapshot (${reads} reads)`);
+
+      delete process.env.JARILO_PRIVATE_PROJECTS;
+      writeFileSync(configFile, '{ not json');
+      let failed = '';
+      try {
+        await gather();
+      } catch (err) {
+        failed = err instanceof Error ? err.message : String(err);
+      } finally {
+        rmSync(configFile, { force: true });
+      }
+      assert(failed.startsWith('cannot read the private projects'), `and fails when it cannot be read (${failed.slice(0, 60)})`);
+    });
+
+    // ── D.2 and D.3: updating a pattern ──
+    const pattern = async (project: string, name: string) => {
+      await tool(project, 'memory_pattern', {
+        action: 'create', name, description: `An invented tripwire about the smew survey (${name}).`,
+        cues: [`${name} cue`], reaction: 'Say so.',
+      });
+      const made = (await as(() => listPatterns())).find((p) => p.name === name);
+      if (!made) throw new Error(`setup: no pattern ${name}`);
+      return made.id;
+    };
+    const snapshotFor = async (project: string) =>
+      (await as(() => buildContextBundle('the smew', 20, project, { consolidate: false, budgetBytes: 60_000 }))).patterns;
+
+    await point('D.2', async () => {
+      const updated = await pattern('example-private', 'example-pon-upd');
+      const muted = await pattern('example-private', 'example-pon-mute');
+      await release(updated, await tagsOf(updated));
+      await release(muted, await tagsOf(muted));
+
+      const said = await tool('example-private', 'memory_pattern', { action: 'update', patternId: updated, reaction: 'Say more.' });
+      await tool('example-private', 'memory_pattern', { action: 'mute', patternId: muted });
+      await tool('example-private', 'memory_pattern', { action: 'unmute', patternId: muted });
+      const outside = await snapshotFor('example-open');
+      const tags = await tagsOf(updated);
+      assert(!said.isError && tags.join() === 'project:example-private,pattern:active' && !outside.includes('example-pon-upd'),
+        `a released pattern updated in its own project is private again (${tags.join()})`);
+      assert((await tagsOf(muted)).includes(scope.RELEASED_TAG) && outside.includes('example-pon-mute'),
+        'one that was muted and unmuted is still released');
+    });
+
+    await point('D.3', async () => {
+      const id = await pattern('example-open', 'example-pon-open');
+      const before = JSON.stringify(await payloadOf(id));
+      const update = await tool('example-private', 'memory_pattern', { action: 'update', patternId: id, reaction: 'Private words.' });
+      const byName = await tool('example-private', 'memory_pattern', { action: 'update', name: 'example-pon-open', cues: ['private words'] });
+      assert([update, byName].every((r) => r.isError && r.text === REFUSED) && JSON.stringify(await payloadOf(id)) === before,
+        `a private project's session does not rewrite a pattern from outside it (${update.text.slice(0, 60)})`);
+      const mute = await tool('example-private', 'memory_pattern', { action: 'mute', patternId: id });
+      const muted = (await tagsOf(id)).includes('pattern:muted');
+      const unmute = await tool('example-private', 'memory_pattern', { action: 'unmute', patternId: id });
+      assert(!mute.isError && muted && !unmute.isError && (await tagsOf(id)).includes('pattern:active'),
+        'it may still mute and unmute it');
+    });
+
+    // ── D.4: a single-user install, where every session is an admin ──
+    await point('D.4', async () => {
+      const made: string[] = [];
+      const local = async (project: string, name: string, args: Record<string, unknown>) => {
+        const dir = join(kit.fixtureDir, 'pon', project);
+        mkdirSync(dir, { recursive: true });
+        process.chdir(dir);
+        try {
+          return await kit.callTool(name, args);
+        } finally {
+          process.chdir(savedCwd);
+        }
+      };
+      delete process.env.JARILO_REQUIRE_OWNER_CONTEXT;
+      try {
+        const fact = await storeMemory({
+          content: 'The goosander nest box faces north.', tier: 'mid', tags: ['project:example-private'],
+          sessionId: 's-pontest', importance: 0.7,
+        });
+        made.push(fact.id);
+        await db.setPayload({ points: [fact.id], payload: { tags: ['project:example-private', scope.RELEASED_TAG] }, wait: true });
+        const said = await local('example-private', 'memory_share', { id: fact.id });
+        const copy = /team space as ([0-9a-f-]{36})/.exec(said.text)?.[1];
+        if (!copy) throw new Error(`setup: not published (${said.text.slice(0, 60)})`);
+        teamCopies.push(copy);
+        const there = async () => (await runAsOwner(TEAM_OWNER, () => db.retrieve({ ids: [copy], with_payload: false }))).length === 1;
+
+        const byCopy = await local('example-open', 'memory_unshare', { id: copy });
+        const bySource = await local('example-open', 'memory_unshare', { id: fact.id });
+        assert(callerIsAdmin() && [byCopy, bySource].every((r) => r.isError && r.text === REFUSED) && await there(),
+          `on a single-user install another project's session cannot withdraw it either (${byCopy.text.slice(0, 60)})`);
+        const own = await local('example-private', 'memory_unshare', { id: copy });
+        assert(!own.isError && !(await there()), "and the record's own project's session can");
+      } finally {
+        if (made.length) await db.delete({ points: made, wait: true });
+        process.env.JARILO_REQUIRE_OWNER_CONTEXT = '1';
+      }
+    });
+
+    // ── D.5: one way to load for showing ──
+    await point('D.5', async () => {
+      assert(!('asSeenBy' in scope) && 'shownTo' in scope, 'src/scope.ts does not export asSeenBy');
     });
   } finally {
     process.chdir(savedCwd);

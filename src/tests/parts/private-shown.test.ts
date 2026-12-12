@@ -164,13 +164,15 @@ export default async function (kit: TestKit): Promise<void> {
     process.env.JARILO_PRIVATE_PROJECTS = 'example-private,example-private-2';
     const both = { tags: ['project:example-private', 'project:example-private-2', 'topic', scope.RELEASED_TAG] };
     const open = { tags: ['project:example-open', 'topic'] };
-    assert(scope.asSeenBy('example-open', both).tags.join() === 'project:private,topic'
-      && scope.asSeenBy('example-private', both).tags.join() === 'project:example-private,project:private,topic'
-      && scope.asSeenBy('example-open', { project: 'example-private' }).project === 'private'
-      && scope.asSeenBy('example-open', open) === open && scope.asSeenBy('example-private', { project: 'example-private' }).project === 'example-private',
+    const seen = <T extends { tags?: string[]; project?: string }>(session: string, record: T): T | undefined =>
+      scope.shownTo(session, [record])[0];
+    assert(seen('example-open', both)?.tags.join() === 'project:private,topic'
+      && seen('example-private', both)?.tags.join() === 'project:example-private,project:private,topic'
+      && seen('example-open', { project: 'example-private', tags: [scope.RELEASED_TAG] })?.project === 'private'
+      && seen('example-open', open) === open && seen('example-private', { project: 'example-private' })?.project === 'example-private',
       "outside its project a private record is anonymous; its own session's records, and every other record, are left as they are");
     process.env.JARILO_PRIVATE_PROJECTS = '';
-    assert(scope.asSeenBy('example-open', both) === both && scope.declaredProjectName('Example-Private') === 'Example-Private',
+    assert(seen('example-open', both) === both && scope.declaredProjectName('Example-Private') === 'Example-Private',
       'with nothing declared private the function does nothing, and no name is rewritten');
 
     // ── the store ──
