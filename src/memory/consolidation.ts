@@ -17,7 +17,7 @@
 import { storeMemory, storeEpisode, promoteMemories, pruneMemories, findNearDuplicate, isStateKind, LOG_CONTENT_LIMIT } from './store.js';
 import { embed } from './embeddings.js';
 import { storeLink, pruneWeakLinks } from '../cache/redis.js';
-import { domainConditions, hiddenProjectTags } from '../scope.js';
+import { domainConditions, writtenTags } from '../scope.js';
 import { GOAL_TAGS, isGoalTagged, type Memory, type MemoryOrigin, type MemoryTier, type SessionSentiment } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { AUTO_LINK_SIMILARITY } from '../types/memory.js';
@@ -121,7 +121,6 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
   let converted = 0;
   const storedMemoryIds: string[] = [];
   const storedEmbeddings: Map<string, number[]> = new Map();
-  const foreign = input.visibleTo === undefined ? [] : hiddenProjectTags(input.visibleTo);
 
   for (const mem of memories) {
     // Embed once — reused for both the dedup check and the store call
@@ -154,7 +153,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
       // A state fact is not dropped at all. Lasting records are not its kind,
       // and a state record it reads like is replaced further down.
       const goalScope = isGoalTagged(mem.tags) ? {} : { excludeTags: GOAL_TAGS };
-      const scope = input.visibleTo !== undefined ? { visibleTo: input.visibleTo } : {};
+      const scope = input.visibleTo !== undefined ? { storedVisibleTo: input.visibleTo } : {};
       const state = isStateKind(mem);
       if (!state) {
         const duplicate = await findNearDuplicate(
@@ -234,12 +233,18 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     // session itself saved a moment ago, and this is extraction echoing it.
     // An older STATE is the exception for excerpt and tone: they are about how
     // things stood, not about what is being written.
+    // Both records' tags, held to what the session may write: a released record
+    // can carry a second private project's name.
+    let tags = mem.tags;
+    if (replaced) {
+      const both = [...new Set([...mem.tags, ...replaced.tags])];
+      tags = input.visibleTo === undefined ? both : writtenTags(input.visibleTo, both);
+    }
+
     const memory = await storeMemory({
       content: mem.content,
       tier: mem.tier,
-      // Never the name of a private project the session is not in: a released
-      // record can carry a second one.
-      tags: replaced ? [...new Set([...mem.tags, ...replaced.tags.filter((t) => !foreign.includes(t))])] : mem.tags,
+      tags,
       sessionId,
       importance: replaced ? Math.max(mem.importance ?? 0.7, replaced.importance) : mem.importance,
       supersedes,

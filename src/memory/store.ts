@@ -14,7 +14,7 @@ import { embed, EMBED_VERSION } from './embeddings.js';
 import { calculateImportance, shouldPrune, shouldPromote, nextTier } from './decay.js';
 import { cacheMemory, recacheMemory, storeLink, getEmbedVersion, setEmbedVersion } from '../cache/redis.js';
 import { createLogger } from '../logger.js';
-import { RELEASED_TAG, SCOPE_TAG_PREFIX, asSeenBy, domainConditions, hiddenFrom, hiddenProjectTags } from '../scope.js';
+import { SCOPE_TAG_PREFIX, domainConditions, filtersOnHidden, hiddenProjectTags, privateProjects, shownTo, visibilityConditions } from '../scope.js';
 import { db, rawQdrant, COLLECTION } from './db.js';
 import { currentOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { DUPLICATE_SIMILARITY } from '../types/memory.js';
@@ -63,6 +63,47 @@ function pointToMemory(point: { id: string | number; payload?: Record<string, un
     project: typeof p.project === 'string' ? p.project : undefined,
     ...(p.state === true ? { state: true } : {}),
   };
+}
+
+// ─── What a session is shown ────────────────────────────────────────
+
+/** SearchFilters, plus the declaration when the caller has already read it. */
+export type LoadFilters = SearchFilters & { privates?: readonly string[] };
+
+/** For a load on behalf of a session: `visibleTo` undefined is no session, and no rule. */
+export interface ShownTo {
+  visibleTo?: string | null;
+  privates?: readonly string[];
+}
+
+/** What one load for `visibleTo` hides, in code and in the query, from one reading of the declaration. */
+function visibility({ visibleTo, privates }: ShownTo = {}): {
+  hidden: string[];
+  mustNot: Array<Record<string, unknown>>;
+} {
+  if (visibleTo === undefined) return { hidden: [], mustNot: [] };
+  const declared = privates ?? privateProjects();
+  return {
+    hidden: hiddenProjectTags(visibleTo, declared),
+    mustNot: visibilityConditions(visibleTo, declared).mustNot,
+  };
+}
+
+/**
+ * An episode as a session is to see it, or nothing. `tags` is what the stored
+ * point carries: an Episode has none of its own, and the release is one.
+ */
+function episodeShownTo(
+  visibleTo: string | null | undefined,
+  episode: Episode,
+  tags: unknown,
+  hidden: readonly string[],
+): Episode | undefined {
+  if (visibleTo === undefined) return episode;
+  const [shown] = shownTo(visibleTo, [{ ...episode, tags: Array.isArray(tags) ? tags as string[] : [] }], hidden);
+  if (!shown) return undefined;
+  const { tags: _judgedBy, ...seen } = shown;
+  return seen;
 }
 
 // ─── Collection Setup ───────────────────────────────────────────────
@@ -216,7 +257,13 @@ export async function findNearDuplicate(
     onlyOrigin?: MemoryOrigin;
     /** true: only state records. false: none, unless external. Undefined: both. */
     state?: boolean;
-    visibleTo?: string | null;
+    /**
+     * Only records a session of this project may be shown. Named apart from
+     * `visibleTo` of the searches, which hand a record back AS SEEN: the match
+     * here comes back AS STORED, since the caller compares its tags and decides
+     * whether it may be replaced. It must not be shown without shownTo().
+     */
+    storedVisibleTo?: string | null;
     /** Only records a session of this project may change. See SearchFilters.domainOf. */
     domainOf?: string | null;
   },
@@ -241,13 +288,7 @@ export async function findNearDuplicate(
   // Private projects, for a caller that will QUOTE the match to a session:
   // memory_save names its near-duplicate. A record the session may not be shown
   // is no match at all. A caller that leaves this unset compares with everything.
-  if (filters?.visibleTo !== undefined) {
-    const hidden = hiddenProjectTags(filters.visibleTo);
-    if (hidden.length) {
-      mustNot.push({ must: [{ key: 'tags', match: { any: hidden } }], must_not: [{ key: 'tags', match: { value: RELEASED_TAG } }] });
-      mustNot.push({ key: 'project', match: { any: hidden.map((tag) => tag.slice('project:'.length)) } });
-    }
-  }
+  mustNot.push(...visibility({ visibleTo: filters?.storedVisibleTo }).mustNot);
   // For a caller whose memory must not be judged a duplicate of one of these.
   // See consolidateSession: what the session said is not a duplicate of what a
   // page said.
@@ -632,12 +673,13 @@ export async function storeEpisode(input: {
 export async function searchEpisodes(
   query: string,
   topK = 5,
-  opts: { visibleTo?: string | null } = {},
+  opts: ShownTo = {},
 ): Promise<Array<{ episode: Episode; score: number }>> {
   const queryEmbedding = await embed(query, 'query');
 
-  // Private projects: an episode of one is found from its own sessions only.
-  const hidden = opts.visibleTo === undefined ? [] : hiddenProjectTags(opts.visibleTo);
+  // Private projects: an episode of one is found from its own sessions, and a
+  // released one everywhere.
+  const { hidden, mustNot } = visibility(opts);
 
   const results = await db.query({
     query: queryEmbedding,
@@ -647,40 +689,36 @@ export async function searchEpisodes(
         { key: 'kind', match: { value: 'episode' } },
         { key: 'confidence', range: { gt: 0 } },
       ],
-      ...(hidden.length
-        ? { must_not: [{ key: 'project', match: { any: hidden.map((tag) => tag.slice('project:'.length)) } }] }
-        : {}),
+      ...(mustNot.length ? { must_not: mustNot } : {}),
     },
     with_payload: true,
     with_vector: true,
   });
 
-  return results.points.map((point) => {
+  return results.points.flatMap((point) => {
     const p = point.payload as Record<string, unknown>;
-    return {
-      episode: asSeenBy(opts.visibleTo, {
-        id: point.id as string,
-        sessionId: p.sessionId as string,
-        summary: p.summary as string ?? p.content as string,
-        keyDecisions: p.keyDecisions as string[] ?? [],
-        newFacts: p.newFacts as string[] ?? [],
-        embedding: point.vector as number[],
-        createdAt: p.createdAt as string,
-        lastAccessed: p.lastAccessed as string,
-        accessCount: p.accessCount as number,
-        importance: p.importance as number,
-        memoryIds: p.memoryIds as string[] ?? [],
-        sentiment: p.sentiment as SessionSentiment ?? 'neutral',
-        tier: p.tier as 'mid' | 'long',
-        confidence: p.confidence as number,
-        mood: p.mood as string | undefined,
-        turningPoints: p.turningPoints as string[] | undefined,
-        surprises: p.surprises as string[] | undefined,
-        patternOutcomes: hydrateOutcomes(p.patternOutcomes),
-        project: typeof p.project === 'string' ? p.project : undefined,
-      } as Episode, hidden),
-      score: point.score ?? 0,
-    };
+    const episode = episodeShownTo(opts.visibleTo, {
+      id: point.id as string,
+      sessionId: p.sessionId as string,
+      summary: p.summary as string ?? p.content as string,
+      keyDecisions: p.keyDecisions as string[] ?? [],
+      newFacts: p.newFacts as string[] ?? [],
+      embedding: point.vector as number[],
+      createdAt: p.createdAt as string,
+      lastAccessed: p.lastAccessed as string,
+      accessCount: p.accessCount as number,
+      importance: p.importance as number,
+      memoryIds: p.memoryIds as string[] ?? [],
+      sentiment: p.sentiment as SessionSentiment ?? 'neutral',
+      tier: p.tier as 'mid' | 'long',
+      confidence: p.confidence as number,
+      mood: p.mood as string | undefined,
+      turningPoints: p.turningPoints as string[] | undefined,
+      surprises: p.surprises as string[] | undefined,
+      patternOutcomes: hydrateOutcomes(p.patternOutcomes),
+      project: typeof p.project === 'string' ? p.project : undefined,
+    } as Episode, p.tags, hidden);
+    return episode ? [{ episode, score: point.score ?? 0 }] : [];
   });
 }
 
@@ -734,7 +772,12 @@ export async function getRecentPatternOutcomes(since: string): Promise<Array<{ n
  * Fetch the most recent episodes by creation date.
  * Used by inject.ts to populate the "Recent Sessions" context section.
  */
-export async function getRecentEpisodes(limit = 3, opts: { visibleTo?: string | null } = {}): Promise<Episode[]> {
+export async function getRecentEpisodes(limit = 3, opts: ShownTo = {}): Promise<Episode[]> {
+
+  // Private projects: an episode of one is nobody else's "last session". Left
+  // out BEFORE the newest few are chosen, so that a session elsewhere is shown
+  // its own most recent episodes and not one fewer.
+  const { hidden, mustNot } = visibility(opts);
 
   // Qdrant's scroll cannot order by a payload field, so the ordering is done
   // here, in application code.
@@ -744,28 +787,18 @@ export async function getRecentEpisodes(limit = 3, opts: { visibleTo?: string | 
         { key: 'kind', match: { value: 'episode' } },
         { key: 'confidence', range: { gt: 0 } },
       ],
+      ...(mustNot.length ? { must_not: mustNot } : {}),
     },
-    with_payload: ['createdAt', 'project'],
+    with_payload: ['createdAt'],
     with_vector: false,
     limit: 200,
   });
-
-  // Private projects: an episode of one is nobody else's "last session". Left
-  // out BEFORE the newest few are chosen, so that a session elsewhere is shown
-  // its own most recent episodes and not one fewer.
-  const hidden = opts.visibleTo === undefined ? [] : hiddenProjectTags(opts.visibleTo);
-  const visible = hidden.length
-    ? stamps.filter((point) => {
-      const project = (point.payload as Record<string, unknown> | null | undefined)?.project;
-      return !(typeof project === 'string' && hidden.includes(`project:${project}`));
-    })
-    : stamps;
 
   // Dates first, across ALL pages, then the newest few in full. One page of
   // fifty in id order was every episode until the fifty-first was stored; after
   // that it was an arbitrary fifty, and "the last session" was the newest of
   // those — right only while the newest happened to be among them.
-  const newest = visible
+  const newest = stamps
     .map((point) => ({
       id: point.id,
       createdAt: String((point.payload as Record<string, unknown> | null | undefined)?.createdAt ?? ''),
@@ -799,12 +832,13 @@ export async function getRecentEpisodes(limit = 3, opts: { visibleTo?: string | 
       project: typeof p.project === 'string' ? p.project : undefined,
     };
   });
+  const tags = new Map(results.points.map((point) => [String(point.id), (point.payload as Record<string, unknown>).tags]));
 
   // Sort newest first, take top N
   return episodes
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
     .slice(0, limit)
-    .map((episode) => asSeenBy(opts.visibleTo, episode, hidden));
+    .flatMap((episode) => episodeShownTo(opts.visibleTo, episode, tags.get(episode.id), hidden) ?? []);
 }
 
 // ─── Timeline Search ────────────────────────────────────────────────
@@ -824,26 +858,23 @@ export async function searchByTimeRange(
   startDate: string,
   endDate?: string,
   query?: string,
-  opts: { includeShared?: boolean; visibleTo?: string | null } = {},
+  opts: { includeShared?: boolean } & ShownTo = {},
 ): Promise<MemorySearchResult[]> {
   const end = endDate ?? new Date().toISOString();
 
   // Private projects: left out, and a released record shown anonymous.
-  const hidden = opts.visibleTo === undefined ? [] : hiddenProjectTags(opts.visibleTo);
-  const forSession = (found: MemorySearchResult[]): MemorySearchResult[] => (hidden.length
-    ? found
-      .filter((r) => !hiddenFrom(opts.visibleTo, r.memory, hidden))
-      .map((r) => ({ ...r, memory: asSeenBy(opts.visibleTo, r.memory, hidden) }))
-    : found);
+  const { hidden } = visibility(opts);
 
   // If a query is provided, do semantic search first then filter by date.
   // Otherwise, scroll all memories and filter by date.
   if (query) {
-    const results = await searchMemories(query, 50, 0.1, { includeShared: opts.includeShared });
-    return forSession(results.filter((r) => {
+    // The rule goes into the search, so that hidden records do not use up its
+    // fifty places.
+    const results = await searchMemories(query, 50, 0.1, { includeShared: opts.includeShared, visibleTo: opts.visibleTo });
+    return results.filter((r) => {
       const date = r.memory.temporalRef ?? r.memory.createdAt;
       return date >= startDate && date <= end;
-    }));
+    });
   }
 
   // No query — scroll and filter by date
@@ -888,11 +919,13 @@ export async function searchByTimeRange(
   }
 
   // Sort by date, newest first
-  return forSession(matches.sort((a, b) => {
+  matches.sort((a, b) => {
     const dateA = a.memory.temporalRef ?? a.memory.createdAt;
     const dateB = b.memory.temporalRef ?? b.memory.createdAt;
     return dateB.localeCompare(dateA);
-  }));
+  });
+  if (opts.visibleTo === undefined) return matches;
+  return matches.flatMap((r) => shownTo(opts.visibleTo, [r.memory], hidden).map((memory) => ({ ...r, memory })));
 }
 
 // ─── Search ─────────────────────────────────────────────────────────
@@ -916,10 +949,12 @@ export async function searchMemories(
   query: string,
   topK = 20,
   minImportance = 0.1,
-  filters?: SearchFilters,
+  filters?: LoadFilters,
 ): Promise<MemorySearchResult[]> {
   const queryEmbedding = await embed(query, 'query');
-  log.debug('searching memories', { query: query.slice(0, LOG_CONTENT_LIMIT), topK, minImportance, filters });
+  // The declaration a caller passes along is not for the log: it names projects.
+  const { privates: _declared, ...logged } = filters ?? {};
+  log.debug('searching memories', { query: query.slice(0, LOG_CONTENT_LIMIT), topK, minImportance, filters: filters ? logged : filters });
   return searchByEmbedding(queryEmbedding, topK, minImportance, filters);
 }
 
@@ -938,8 +973,12 @@ export async function searchByEmbedding(
   queryEmbedding: number[],
   topK = 20,
   minImportance = 0.1,
-  filters?: SearchFilters,
+  filters?: LoadFilters,
 ): Promise<MemorySearchResult[]> {
+
+  // Private projects: what a session in `visibleTo` may not be shown.
+  const { hidden, mustNot: unshown } = visibility(filters);
+  if (filtersOnHidden(filters?.tags, hidden)) return [];
 
   // Build filter conditions — always include importance + confidence baseline,
   // then layer on any caller-provided partition filters to bound the HNSW search space.
@@ -971,22 +1010,12 @@ export async function searchByEmbedding(
     mustNot.push({ key: 'tags', match: { value: tag } });
   }
 
-  // Private projects: what a session in `visibleTo` may not be shown. Inside the
-  // query rather than after it, so that hidden records do not use up the top-K
-  // and leave a session in another project with nothing.
-  const hidden = filters?.visibleTo === undefined ? [] : hiddenProjectTags(filters.visibleTo);
-  if (hidden.length) {
-    mustNot.push({
-      must: [{ key: 'tags', match: { any: hidden } }],
-      must_not: [{ key: 'tags', match: { value: RELEASED_TAG } }],
-    });
-    // An episode says its project in a FIELD, and episodes come back from this
-    // search like any other record: without this line a private project's
-    // session narrative was a "relevant memory" in every other project.
-    mustNot.push({ key: 'project', match: { any: hidden.map((tag) => tag.slice('project:'.length)) } });
-  }
+  // Inside the query rather than after it, so that hidden records do not use up
+  // the top-K and leave a session in another project with nothing. That goes for
+  // episodes too, which come back from this search like any other record.
+  mustNot.push(...unshown);
   if (filters?.domainOf !== undefined) {
-    const domain = domainConditions(filters.domainOf);
+    const domain = domainConditions(filters.domainOf, filters.privates);
     must.push(...domain.must);
     mustNot.push(...domain.mustNot);
   }
@@ -1014,10 +1043,13 @@ export async function searchByEmbedding(
   log.info('search returned', { hits: results.points.length });
 
   // A released record of a private project is found, and is anonymous.
-  const hits = results.points.map((point) => ({
-    memory: asSeenBy(filters?.visibleTo, pointToMemory(point as { id: string; payload: Record<string, unknown>; vector: number[] }), hidden),
+  const found = results.points.map((point) => ({
+    memory: pointToMemory(point as { id: string; payload: Record<string, unknown>; vector: number[] }),
     score: point.score ?? 0,
   }));
+  const hits = filters?.visibleTo === undefined
+    ? found
+    : found.flatMap((hit) => shownTo(filters.visibleTo, [hit.memory], hidden).map((memory) => ({ ...hit, memory })));
   if (filters?.includeShared !== true) return hits;
 
   // A publisher still has the original of what they published. The team's copy
@@ -1279,8 +1311,14 @@ export async function getActiveMemoryCount(): Promise<number> {
  *
  * @param opts.withVector - Pass false when the embeddings are not needed (they
  *   are most of the bytes). The memories then carry an empty `embedding`.
+ * @param opts.visibleTo - Load for a session: what it may not be shown is left
+ *   out, and the rest is as it is to see it (shownTo()).
  */
-export async function getAllMemories(tier?: MemoryTier, opts: { withVector?: boolean } = {}): Promise<Memory[]> {
+export async function getAllMemories(
+  tier?: MemoryTier,
+  opts: { withVector?: boolean } & ShownTo = {},
+): Promise<Memory[]> {
+  const { hidden } = visibility(opts);
   const filter = tier
     ? { must: [{ key: 'tier', match: { value: tier } }] }
     : undefined;
@@ -1295,10 +1333,11 @@ export async function getAllMemories(tier?: MemoryTier, opts: { withVector?: boo
     limit: 250,
   });
 
-  return points.map((point) => {
+  const memories = points.map((point) => {
     const memory = pointToMemory(point as { id: string; payload: Record<string, unknown>; vector: number[] });
     return withVector ? memory : { ...memory, embedding: [] };
   });
+  return opts.visibleTo === undefined ? memories : shownTo(opts.visibleTo, memories, hidden);
 }
 
 /**
@@ -1308,8 +1347,13 @@ export async function getAllMemories(tier?: MemoryTier, opts: { withVector?: boo
  * Qdrant indexes tags as keyword, so exact-match filtering is fast.
  * Every page: a tag has no natural ceiling, and a goal past the fiftieth would
  * otherwise have vanished from Active Goals without a word.
+ *
+ * @param opts.visibleTo - Load for a session, as for getAllMemories(). The tag
+ *   of a private project it is not in matches nothing.
  */
-export async function getMemoriesByTag(tag: string): Promise<Memory[]> {
+export async function getMemoriesByTag(tag: string, opts: ShownTo = {}): Promise<Memory[]> {
+  const { hidden } = visibility(opts);
+  if (filtersOnHidden([tag], hidden)) return [];
 
   const points = await db.scrollAll({
     filter: {
@@ -1323,7 +1367,8 @@ export async function getMemoriesByTag(tag: string): Promise<Memory[]> {
     limit: 100,
   });
 
-  return points.map((point) =>
+  const memories = points.map((point) =>
     pointToMemory(point as { id: string; payload: Record<string, unknown>; vector: number[] }),
   );
+  return opts.visibleTo === undefined ? memories : shownTo(opts.visibleTo, memories, hidden);
 }

@@ -32,7 +32,7 @@ import { ensureCollection, storeMemory, searchMemories, searchEpisodes, searchBy
 import { embed } from '../memory/embeddings.js';
 import { updateGoal, createOrUpdateGoal } from '../memory/goals.js';
 import {
-  createPattern, updatePattern, setPatternStatus, listPatterns, recentPatternStats,
+  createPattern, updatePattern, setPatternStatus, listPatterns, findPattern, recentPatternStats,
   PatternValidationError, type PatternRecord, type PatternStat,
 } from '../memory/patterns.js';
 import { buildContextWindow, buildContextBundle } from '../memory/inject.js';
@@ -44,7 +44,7 @@ import { consolidateSession, type ExtractedMemory } from '../memory/consolidatio
 import { shareMemory, unshareMemory, recordShown, TeamError } from '../memory/team.js';
 import { callerIsAdmin } from '../owner.js';
 import { db } from '../memory/db.js';
-import { declaredProjectName, declaredProjectTags, isProjectName, privateProjectAt, privateProjects, sameDomain } from '../scope.js';
+import { declaredProjectName, hiddenFrom, isProjectName, privateProjectAt, privateProjects, projectNamed, sameDomain, writtenTags } from '../scope.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { GOAL_TAGS, TEAM_LEGEND, oneLine, originMark, quoteOf, shownContent, shownTags, stateMark } from '../types/memory.js';
 import { createLogger } from '../logger.js';
@@ -176,42 +176,12 @@ function sessionProjectOf(defaultProject?: string): string | undefined {
 }
 
 /**
- * What is written in a private project's session always carries that project's
- * tag, whatever else the tags or a `project` param say: nothing saved there is
- * filed under another project only, where every session would be shown it. And
- * a private project is named only by its own sessions: from any other, its tag
- * is dropped.
+ * The tags a call writes a record with (writtenTags()): a project tag is added
+ * when there is none, and what is written in a private project's session
+ * carries that project's tag whatever else the tags or a `project` param say.
  */
-function keepInPrivateProject(tags: string[], defaultProject?: string): string[] {
-  const here = sessionProjectOf(defaultProject);
-  const privates = privateProjects();
-  // Spelled as declared first, so that the rules below see the project meant.
-  const kept = declaredProjectTags(tags).filter((t) => !privates.some((name) => name !== here && t === `project:${name}`));
-  return here && privates.includes(here) && !kept.includes(`project:${here}`) ? [...kept, `project:${here}`] : kept;
-}
-
-/**
- * The project a call may file under when it NAMES one: spelled as declared, and
- * a private project only from its own sessions — from any other, the session's
- * own project takes its place.
- */
-function namedProject(name: string, defaultProject?: string): string {
-  const spelled = declaredProjectName(name);
-  if (spelled !== sessionProjectOf(defaultProject) && privateProjects().includes(spelled)) return detectProject(defaultProject);
-  return spelled;
-}
-
-/** Ensure a project tag exists in a tag array. Adds `project:{name}` if missing. */
 function ensureProjectTag(tags: string[], project?: string, defaultProject?: string): string[] {
-  const kept = keepInPrivateProject(tags, defaultProject);
-  const hasProjectTag = kept.some(t => t.startsWith('project:'));
-  if (hasProjectTag) return kept;
-
-  const name = namedProject(resolveProject(project, defaultProject), defaultProject);
-  if (name && name !== 'unknown') {
-    return [...kept, `project:${name}`];
-  }
-  return kept;
+  return writtenTags(detectProject(defaultProject), tags, resolveProject(project, defaultProject));
 }
 
 export interface BuildServerOptions {
@@ -361,7 +331,10 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
       ),
     },
     async ({ currentTask, project, format }) => {
-      const resolvedProject = resolveProject(project, defaultProject);
+      // Another private project's name is not a filter here: it is ignored in
+      // favour of the session's own, as a write that names it is.
+      const asked = resolveProject(project, defaultProject);
+      const resolvedProject = projectNamed(detectProject(defaultProject), asked) ?? detectProject(defaultProject);
       log.info('memory_load called', {
         currentTask: currentTask.slice(0, LOG_CONTENT_LIMIT),
         project: resolvedProject,
@@ -486,13 +459,17 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         // And state records: this call writes a lasting fact, and the two kinds
         // are never duplicates of each other.
         const duplicate = await findNearDuplicate(embedding, undefined, {
-          excludeTags: GOAL_TAGS, state: false, visibleTo: sessionProjectOf(defaultProject) ?? null,
+          excludeTags: GOAL_TAGS, state: false, storedVisibleTo: sessionProjectOf(defaultProject) ?? null,
         });
         if (duplicate) {
           // Byte-identical content carries no new information — nothing to record
           // but the fact that this memory came up again.
           if (duplicate.memory.content === content) {
-            await touchMemory(duplicate.memory.id);
+            // Coming up again reinforces a record, which is a change to it: only
+            // one this session may change.
+            if (sameDomain(sessionProjectOf(defaultProject) ?? null, duplicate.memory)) {
+              await touchMemory(duplicate.memory.id);
+            }
             log.info('memory_save skipped identical duplicate', {
               existingId: duplicate.memory.id,
               score: duplicate.score,
@@ -932,7 +909,9 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         if (!(await writableHere([goalId])).ids.length) {
           return { content: [{ type: 'text' as const, text: NO_SUCH_HERE }], isError: true };
         }
-        const updated = await updateGoal({ goalId, status, description, progress });
+        const updated = await updateGoal({
+          goalId, status, description, progress, sessionProject: sessionProjectOf(defaultProject) ?? null,
+        });
         if (!updated) {
           return {
             content: [{
@@ -1010,12 +989,13 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
 
       try {
         if (action === 'list') {
-          const patterns = await listPatterns();
+          const visibleTo = sessionProjectOf(defaultProject) ?? null;
+          const patterns = await listPatterns({ visibleTo });
           if (!patterns.length) return text('No patterns defined.');
           // Fires from episode outcomes, when the capture pipeline has recorded
           // any. A stats failure costs the counts, never the listing.
           let stats: PatternStat[] = [];
-          try { stats = await recentPatternStats(7); } catch { /* listed without counts */ }
+          try { stats = await recentPatternStats(7, undefined, { visibleTo }); } catch { /* listed without counts */ }
           const lines = patterns.map((p) => {
             const stat = stats.find((s) => s.name === p.name);
             const fired = stat ? `, fired ${stat.fired}× this week (engaged ${stat.engaged}×)` : '';
@@ -1036,8 +1016,6 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         }
 
         if (action === 'create') {
-          // A project named here is held to the rule every other write is.
-          const target = project === undefined ? undefined : namedProject(project, defaultProject);
           const created = await createPattern({
             name: name ?? '',
             description: description ?? '',
@@ -1045,23 +1023,36 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
             reaction: reaction ?? '',
             exemplars,
             links,
-            project: target === 'unknown' ? undefined : target,
+            // A project named here is held to the rule every other write is,
+            // and a private project's session files the pattern under it.
+            project,
+            sessionProject: detectProject(defaultProject),
           });
           return text(`Pattern created: ${label(created)} — ${created.cues.length} cue(s), `
             + `${created.exemplars.length} exemplar(s). Active from the next injection.`);
         }
 
         if (!patternId && !name) return refused('memory_pattern: pass patternId or name');
+        const unknown = () => refused(`memory_pattern: no pattern ${patternId ? `with id ${patternId}` : `named "${name}"`}`);
+
+        // A pattern of no private project is changed from anywhere. One that is
+        // a private project's is like every other record of it: unknown where it
+        // is not shown, and read-only where it is only shown, being released.
+        const target = await findPattern({ patternId, name });
+        const here = sessionProjectOf(defaultProject) ?? null;
+        if (target && !sameDomain(null, target) && !sameDomain(here, target)) {
+          return hiddenFrom(here, target) ? unknown() : refused(NO_SUCH_HERE);
+        }
 
         if (action === 'update') {
           const updated = await updatePattern({ patternId, name, description, cues, reaction, exemplars, links });
-          if (!updated) return refused(`memory_pattern: no pattern ${patternId ? `with id ${patternId}` : `named "${name}"`}`);
+          if (!updated) return unknown();
           return text(`Pattern updated in place: ${label(updated)}. Takes effect at the next injection.`);
         }
 
         const status = action === 'mute' ? 'muted' : 'active';
         const result = await setPatternStatus({ patternId, name }, status);
-        if (!result) return refused(`memory_pattern: no pattern ${patternId ? `with id ${patternId}` : `named "${name}"`}`);
+        if (!result) return unknown();
         return text(`Pattern ${action}d: ${label(result)}. All its data is kept. Takes effect at the next injection.`);
       } catch (err) {
         if (err instanceof PatternValidationError) return refused(`memory_pattern: ${err.message}`);
@@ -1112,12 +1103,22 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
     async ({ id }) => {
       log.info('memory_unshare called', { id });
       await ensureCollection();
+      const elsewhere = new Error(NO_SUCH_HERE);
       try {
-        const result = await unshareMemory(id, { admin: callerIsAdmin() });
+        const result = await unshareMemory(id, {
+          admin: callerIsAdmin(),
+          // Withdrawing changes the memory the record was published from, so it
+          // is asked like every other change made by id. A source that is gone
+          // is changed by nothing, and its publisher may still withdraw.
+          assertMayChange: async (sourceId) => {
+            if ((await db.ownedIds([sourceId])).length && !(await writableHere([sourceId])).ids.length) throw elsewhere;
+          },
+        });
         return {
           content: [{ type: 'text' as const, text: `Withdrawn from the team space: ${result.id} (published by ${result.publishedBy}).` }],
         };
       } catch (err) {
+        if (err === elsewhere) return { content: [{ type: 'text' as const, text: NO_SUCH_HERE }], isError: true };
         if (err instanceof TeamError) {
           return { content: [{ type: 'text' as const, text: `memory_unshare: ${err.message}` }], isError: true };
         }

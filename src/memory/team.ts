@@ -276,10 +276,16 @@ export async function shareMemory(
  *
  * @param id - The team record's id, or the id of the caller's own memory it
  *   was published from.
+ * @param caller.assertMayChange - Asked, of someone who is not an admin, about
+ *   the memory the record was published from: withdrawing changes it. It throws
+ *   to refuse, and nothing is withdrawn.
  * @throws TeamError when nothing answers to the id, or the caller is neither
  *   the publisher nor an admin.
  */
-export async function unshareMemory(id: string, caller: { admin: boolean }): Promise<{ id: string; publishedBy: string }> {
+export async function unshareMemory(
+  id: string,
+  caller: { admin: boolean; assertMayChange?: (sourceId: string) => Promise<void> },
+): Promise<{ id: string; publishedBy: string }> {
   const me = currentOwner();
 
   let record = await teamRecord(id);
@@ -295,6 +301,8 @@ export async function unshareMemory(id: string, caller: { admin: boolean }): Pro
   if (publishedBy !== me && !caller.admin) {
     throw new TeamError(`${publishedBy || 'someone else'} published that; only they or an admin can withdraw it`);
   }
+
+  if (!caller.admin && typeof p.publishedFrom === 'string') await caller.assertMayChange?.(p.publishedFrom);
 
   const teamId = record.id;
   await runAsOwner(TEAM_OWNER, () => db.delete({ points: [teamId], wait: true }));

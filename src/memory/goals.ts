@@ -19,7 +19,7 @@ import { isPatternTagged } from '../types/memory.js';
 import { DUPLICATE_SIMILARITY } from '../types/memory.js';
 import { embed } from './embeddings.js';
 import { storeMemory, findNearDuplicate, LOG_CONTENT_LIMIT } from './store.js';
-import { SCOPE_TAG_PREFIX } from '../scope.js';
+import { SCOPE_TAG_PREFIX, writtenTags } from '../scope.js';
 import { recacheMemory } from '../cache/redis.js';
 import { createLogger } from '../logger.js';
 import { db } from './db.js';
@@ -104,6 +104,12 @@ export async function updateGoal(input: {
   status: GoalStatus;
   description?: string;
   progress?: string;
+  /**
+   * The project of the session making the change; `null` when it has none. The
+   * goal is written with the tags that session may write (writtenTags()).
+   * Undefined is a caller that is not a session, and the tags are kept.
+   */
+  sessionProject?: string | null;
 }): Promise<GoalRecord | null> {
   const now = new Date().toISOString();
 
@@ -151,8 +157,12 @@ export async function updateGoal(input: {
   // Without the mark that released it. A goal whose text has just been
   // rewritten is not the record the operator released; releasing it again is
   // one command, and is a decision.
-  const tags = withGoalStatusTag((payload.tags as string[]) ?? [], input.status)
+  //
+  // Which is why no other private project's tag may stay: without the release
+  // it would hide the goal from the very session that has just rewritten it.
+  const kept = withGoalStatusTag((payload.tags as string[]) ?? [], input.status)
     .filter((tag) => !tag.startsWith(SCOPE_TAG_PREFIX));
+  const tags = input.sessionProject === undefined ? kept : writtenTags(input.sessionProject, kept);
 
   const updated: Record<string, unknown> = {
     content,
@@ -244,6 +254,7 @@ export async function createOrUpdateGoal(input: {
         status: input.status,
         description: input.description,
         progress: input.progress,
+        sessionProject: input.sessionProject,
       });
       if (updated) return updated;
       // The goal vanished between the match and the update (pruned mid-call).

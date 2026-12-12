@@ -44,7 +44,7 @@ import { isMain } from '../is-main.js';
 import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { followPublished, setPublishedSession } from '../memory/team.js';
 import { strictWhenShared } from '../identity.js';
-import { asSeenBy, declaredProjectTags, isProjectName, privateProjectAt, privateProjects, sameDomain } from '../scope.js';
+import { isProjectName, privateProjectAt, privateProjects, sameDomain, shownTo, writtenTags } from '../scope.js';
 import { GOAL_TAGS, PATTERN_TAGS, type MemoryOrigin } from '../types/memory.js';
 import { sliceTranscript, isTrivial, type SlicedMessage, type TranscriptSlice } from './transcript.js';
 import { DUPLICATE_SIMILARITY } from '../types/memory.js';
@@ -671,19 +671,15 @@ export async function arbitrate(
       // memories and cannot name one here; the rule stays as the last line.
       // An update onto a record of a private project stays in that project:
       // the merged text is that record's text too, and the new fact's own tags
-      // may name another project only. But no session writes the name of a
-      // private project it is not in.
-      const foreign = sessionProject === undefined
-        ? []
-        : privateTags.filter((tag) => tag !== `project:${sessionProject}`);
+      // may name another project only. Then held to what the session may write
+      // (writtenTags()).
       const kept = (candidate.neighbors.find((n) => n.id === verdict.targetId)?.tags ?? [])
         .filter((tag) => privateTags.includes(tag));
+      const merged = kept.length ? [...new Set([...base.tags, ...kept])] : base.tags;
       retired.add(verdict.targetId);
       memories.push({
         ...base,
-        tags: kept.length || base.tags.some((tag) => foreign.includes(tag))
-          ? [...new Set([...base.tags, ...kept])].filter((tag) => !foreign.includes(tag))
-          : base.tags,
+        tags: sessionProject === undefined ? merged : writtenTags(sessionProject, merged),
         content: verdict.content,
         supersedes: [verdict.targetId],
         origin: externalTargets.has(verdict.targetId) ? 'external' : origin,
@@ -811,18 +807,14 @@ const isReservedFactTag = (tag: unknown): boolean =>
  */
 function stampProject(memories: ExtractedMemory[], project: string): ExtractedMemory[] {
   const privates = privateProjects();
-  const foreign = privates.filter((name) => name !== project).map((name) => `project:${name}`);
-  const own = isProjectName(project) ? `project:${project}` : undefined;
-  const isPrivate = privates.includes(project);
+  const here = isProjectName(project) ? project : null;
   return memories.map((memory) => {
-    // Spelled as declared first, so that the rules below see the project meant.
-    const spelled = declaredProjectTags(memory.tags);
-    const tags = spelled.some((tag) => foreign.includes(tag))
-      ? spelled.filter((tag) => !foreign.includes(tag))
-      : spelled;
-    const filedElsewhere = tags.some((tag) => tag.startsWith('project:'));
-    const stamped = !own || tags.includes(own) || (filedElsewhere && !isPrivate) ? tags : [...tags, own];
-    return stamped === memory.tags ? memory : { ...memory, tags: stamped };
+    let tags = writtenTags(here, memory.tags, undefined, privates);
+    // The session's own project on a fact that names none. Added after, not
+    // handed over as `named`: a fact whose other-project tag was just dropped
+    // counts as naming none.
+    if (here && !tags.some((tag) => tag.startsWith('project:'))) tags = [...tags, `project:${here}`];
+    return tags === memory.tags ? memory : { ...memory, tags };
   });
 }
 
@@ -858,6 +850,7 @@ function stripReservedTags(memories: ExtractedMemory[]): ExtractedMemory[] {
 async function applyGoalUpdates(
   updates: NonNullable<ExtractionOutput['goalUpdates']>,
   allowedGoalIds: Set<string>,
+  project: string,
 ): Promise<number> {
   let applied = 0;
   for (const update of updates) {
@@ -876,6 +869,7 @@ async function applyGoalUpdates(
         goalId: update.goalId,
         status: update.status,
         progress: update.progress,
+        sessionProject: isProjectName(project) ? project : null,
       });
       if (result) applied++;
       else log.warn('goal update skipped: unknown goalId', { goalId: update.goalId });
@@ -1087,6 +1081,36 @@ export interface ProcessResult {
 }
 
 /**
+ * The project of a captured session. The hook that queued it names the project
+ * after the directory the session ENDED in, and a session is private if any
+ * part of it was. Every transcript line says which directory it was written in:
+ * one inside a private project's directory (privateProjectAt) makes the session
+ * that project's — of several, the one with the most lines. With no such line,
+ * the queued directory decides in the same way, and then the queued name.
+ */
+function capturedProject(queued: QueueEntry): string {
+  const privates = privateProjects();
+  if (!privates.length) return queued.project;
+
+  const lines = new Map<string, number>();
+  // A transcript that is not there is the slicer's to report.
+  const transcript = existsSync(queued.transcriptPath) ? readFileSync(queued.transcriptPath, 'utf8') : '';
+  for (const line of transcript.split('\n')) {
+    let cwd: unknown;
+    try {
+      cwd = (JSON.parse(line) as { cwd?: unknown } | null)?.cwd;
+    } catch {
+      continue; // A blank or partial line says nothing about where it was written.
+    }
+    const name = typeof cwd === 'string' ? privateProjectAt(cwd, privates) : undefined;
+    if (name) lines.set(name, (lines.get(name) ?? 0) + 1);
+  }
+
+  const most = [...lines].sort((a, b) => b[1] - a[1])[0]?.[0];
+  return most ?? privateProjectAt(queued.cwd, privates) ?? queued.project;
+}
+
+/**
  * Process a single queue entry end to end.
  *
  * @param deps - Injectable LLM calls, so tests can drive the pipeline without
@@ -1100,11 +1124,9 @@ export async function processSession(
     runArbitration: (prompt: string) => Promise<ArbitrationVerdict[]>;
   },
 ): Promise<ProcessResult> {
-  // The session's project, for everything below. The hook that queued the
-  // session names the project after the directory it ran in; a directory
-  // INSIDE a private project is that project (privateProjectAt), and what such
-  // a session leaves is stamped, compared and narrated as that project's.
-  const entry: QueueEntry = { ...queued, project: privateProjectAt(queued.cwd) ?? queued.project };
+  // The session's project, for everything below: what a session of a private
+  // project leaves is stamped, compared and narrated as that project's.
+  const entry: QueueEntry = { ...queued, project: capturedProject(queued) };
   const prior = readState(entry.sessionId);
   const slice: TranscriptSlice = sliceTranscript(entry.transcriptPath, prior?.lastProcessedLine ?? 0);
 
@@ -1170,10 +1192,10 @@ export async function processSession(
     // private project's session cannot write its progress onto a public goal.
     // The list below is also the allowlist for goalUpdates.
     const here = isProjectName(entry.project) ? entry.project : null;
-    const goals = (await getMemoriesByTag('goal:active'))
-      .filter((g) => g.origin !== 'external' && sameDomain(here, g))
-      // A record in the domain can still be another private project's too.
-      .map((g) => asSeenBy(here, g));
+    // A record in the domain can still be another private project's too, so
+    // what is listed is listed as the session is to see it.
+    const goals = shownTo(here, (await getMemoriesByTag('goal:active'))
+      .filter((g) => g.origin !== 'external' && sameDomain(here, g)));
     activeGoals = goals.map((g) => ({
       id: g.id,
       content: g.content,
@@ -1262,7 +1284,7 @@ export async function processSession(
   );
 
   const goalsUpdated = extraction.goalUpdates?.length
-    ? await applyGoalUpdates(extraction.goalUpdates, new Set(activeGoals.map((g) => g.id)))
+    ? await applyGoalUpdates(extraction.goalUpdates, new Set(activeGoals.map((g) => g.id)), entry.project)
     : 0;
 
   const patternOutcomes = slice.patternSignals.length

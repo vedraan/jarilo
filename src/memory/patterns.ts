@@ -26,7 +26,8 @@
 
 import { PATTERN_TAG_ACTIVE, PATTERN_TAG_MUTED, PATTERN_TAGS } from '../types/memory.js';
 import { embed } from './embeddings.js';
-import { storeMemory, getRecentPatternOutcomes } from './store.js';
+import { storeMemory, getRecentPatternOutcomes, type ShownTo } from './store.js';
+import { hiddenProjectTags, privateProjects, shownTo, writtenTags } from '../scope.js';
 import { recacheMemory } from '../cache/redis.js';
 import { createLogger } from '../logger.js';
 import { db } from './db.js';
@@ -326,8 +327,13 @@ function toRecord(id: string | number, payload: Record<string, unknown>): Patter
 /**
  * Every pattern, in creation order — which is also the hook's tiebreak when
  * two patterns match one prompt, so the order is part of the behaviour.
+ *
+ * With `visibleTo` it is what a session of that project is shown: a private
+ * project's patterns are its own, like its other records, and a released one
+ * comes anonymous. Those records are for showing and are not written back.
  */
-export async function listPatterns(opts: { status?: PatternStatus } = {}): Promise<PatternRecord[]> {
+export async function listPatterns(opts: { status?: PatternStatus } & ShownTo = {}): Promise<PatternRecord[]> {
+  const hidden = opts.visibleTo === undefined ? [] : hiddenProjectTags(opts.visibleTo, opts.privates);
   const tags = opts.status ? [opts.status === 'active' ? PATTERN_TAG_ACTIVE : PATTERN_TAG_MUTED] : [...PATTERN_TAGS];
 
   const records: PatternRecord[] = [];
@@ -352,7 +358,8 @@ export async function listPatterns(opts: { status?: PatternStatus } = {}): Promi
     if (!offset) break;
   }
 
-  return records.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  records.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  return opts.visibleTo === undefined ? records : shownTo(opts.visibleTo, records, hidden);
 }
 
 /** Resolve a pattern by id or by unique name. Null when there is no such pattern. */
@@ -390,6 +397,12 @@ export interface CreatePatternInput {
   links?: string[];
   /** Explicit project only. Patterns are about the person, not a repo. */
   project?: string;
+  /**
+   * The project of the session creating it; `null` when it has none. A private
+   * project's session files it under that project (writtenTags()). Undefined is
+   * a caller that is not a session.
+   */
+  sessionProject?: string | null;
 }
 
 /**
@@ -411,7 +424,11 @@ export async function createPattern(input: CreatePatternInput): Promise<PatternR
   const embedding = await embed(description, 'document');
   const exemplarVectors = await embedAll(exemplars);
 
-  const tags = withPatternStatusTag(input.project ? [`project:${input.project}`] : [], 'active');
+  const asked = input.project ? [`project:${input.project}`] : [];
+  const tags = withPatternStatusTag(
+    input.sessionProject === undefined ? asked : writtenTags(input.sessionProject, [], input.project),
+    'active',
+  );
   const memory = await storeMemory({
     content: description,
     tier: 'long',
@@ -536,8 +553,15 @@ export interface PatternStat {
  * as the tiebreak so the ordering is stable.
  *
  * A bare count. Nothing here interprets it.
+ *
+ * With `visibleTo`, a pattern that session is not shown is not counted for it
+ * either: its name is as much the private project's as its cues are.
  */
-export async function recentPatternStats(days = 7, now = Date.now()): Promise<PatternStat[]> {
+export async function recentPatternStats(
+  days = 7,
+  now = Date.now(),
+  opts: ShownTo = {},
+): Promise<PatternStat[]> {
   const since = new Date(now - days * 86_400_000).toISOString();
   const byName = new Map<string, PatternStat>();
   for (const o of await getRecentPatternOutcomes(since)) {
@@ -545,6 +569,15 @@ export async function recentPatternStats(days = 7, now = Date.now()): Promise<Pa
     stat.fired++;
     if (o.engaged) stat.engaged++;
     byName.set(o.name, stat);
+  }
+  if (opts.visibleTo !== undefined && byName.size) {
+    const privates = opts.privates ?? privateProjects();
+    if (privates.length) {
+      const all = await listPatterns();
+      const hidden = hiddenProjectTags(opts.visibleTo, privates);
+      const shown = new Set(shownTo(opts.visibleTo, all, hidden).map((p) => p.name));
+      for (const pattern of all) if (!shown.has(pattern.name)) byName.delete(pattern.name);
+    }
   }
   return [...byName.values()].sort((a, b) => b.fired - a.fired || a.name.localeCompare(b.name));
 }

@@ -16,15 +16,23 @@
 // This module only answers questions. Which one is asked depends on what is
 // about to happen to a record:
 //
-//   showing it    hiddenFrom(): may the session see it at all? And then
-//                 asSeenBy(): a released record is anonymous outside its
-//                 project. Both are asked where records are LOADED for a
-//                 session, so that no renderer has to remember either.
+//   showing it    shownTo(): what the session may not see is dropped, and a
+//                 released record is anonymous outside its project. Asked
+//                 where records are LOADED for a session, so that no renderer
+//                 has to remember it. visibilityConditions() is the same rule
+//                 as conditions of a store query, and filtersOnHidden() says
+//                 that a tag filter on a hidden project matches nothing.
 //   changing it   sameDomain(): the tools that name an id, publishing to the
 //                 team, the goal fold, arbitration, what consolidation
-//                 replaces.
+//                 replaces. domainConditions() is its query form.
+//   writing it    writtenTags(): which `project:` tags a record is written
+//                 with. projectNamed(): which project a call that names one
+//                 files under, or asks about.
 //   neither       promotion, pruning, purge, backup and export see every
 //                 record, as stored.
+//
+// Every function takes the declaration as an optional last argument, so that a
+// caller that asks several questions reads it once and cannot get two answers.
 
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -100,8 +108,7 @@ export function declaredProjectName(name: string, privates: readonly string[] = 
 }
 
 /** declaredProjectName() over `project:` tags. The same array when nothing needed rewriting. */
-export function declaredProjectTags(tags: string[]): string[] {
-  const privates = privateProjects();
+export function declaredProjectTags(tags: string[], privates: readonly string[] = privateProjects()): string[] {
   const spelled = tags.map((tag) => (tag.startsWith('project:')
     ? `project:${declaredProjectName(tag.slice('project:'.length), privates)}`
     : tag));
@@ -113,8 +120,11 @@ export function declaredProjectTags(tags: string[]): string[] {
  * every private project but its own. `null` or undefined is a session whose
  * project is not known, and it is shown none of them.
  */
-export function hiddenProjectTags(sessionProject: string | null | undefined): string[] {
-  return privateProjects().filter((name) => name !== sessionProject).map((name) => `project:${name}`);
+export function hiddenProjectTags(
+  sessionProject: string | null | undefined,
+  privates: readonly string[] = privateProjects(),
+): string[] {
+  return privates.filter((name) => name !== sessionProject).map((name) => `project:${name}`);
 }
 
 /**
@@ -151,11 +161,45 @@ export function hiddenFrom(
 export function sameDomain(
   sessionProject: string | null | undefined,
   record: { tags?: readonly string[]; project?: string },
+  privates: readonly string[] = privateProjects(),
 ): boolean {
-  const privates = privateProjects();
   const of = (name: string): boolean => (record.tags ?? []).includes(`project:${name}`) || record.project === name;
   if (!sessionProject || !privates.includes(sessionProject)) return !privates.some(of);
-  return of(sessionProject) && !hiddenFrom(sessionProject, record);
+  return of(sessionProject) && !hiddenFrom(sessionProject, record, hiddenProjectTags(sessionProject, privates));
+}
+
+/**
+ * hiddenFrom() as conditions of a store query: what a session in
+ * `sessionProject` may not be shown. Inside the query rather than after it, so
+ * that hidden records do not use up a top-K. It must agree with hiddenFrom() on
+ * every shape of record: a record names its project in a tag (a memory) or in a
+ * `project` field (an episode), and the release tag holds for either. With
+ * nothing hidden there is no condition.
+ */
+export function visibilityConditions(
+  sessionProject: string | null | undefined,
+  privates: readonly string[] = privateProjects(),
+): { must: Array<Record<string, unknown>>; mustNot: Array<Record<string, unknown>> } {
+  const hidden = privates.filter((name) => name !== sessionProject);
+  if (!hidden.length) return { must: [], mustNot: [] };
+  const released = { key: 'tags', match: { value: RELEASED_TAG } };
+  return {
+    must: [],
+    mustNot: [
+      { must: [{ key: 'tags', match: { any: hidden.map((name) => `project:${name}`) } }], must_not: [released] },
+      { must: [{ key: 'project', match: { any: hidden } }], must_not: [released] },
+    ],
+  };
+}
+
+/**
+ * Does a tag filter name a project the session is not shown? Such a filter
+ * matches nothing: to a session outside it no record carries that tag, and
+ * answering with the released ones as a group would say which project they are
+ * from, and confirm a guessed name.
+ */
+export function filtersOnHidden(tags: readonly string[] | undefined, hidden: readonly string[]): boolean {
+  return (tags ?? []).some((tag) => hidden.includes(tag));
 }
 
 /**
@@ -164,18 +208,17 @@ export function sameDomain(
  * record outside the domain would hide the right one just behind it. With
  * nothing declared private there is no condition.
  */
-export function domainConditions(sessionProject: string | null): {
+export function domainConditions(sessionProject: string | null, privates: readonly string[] = privateProjects()): {
   must: Array<Record<string, unknown>>;
   mustNot: Array<Record<string, unknown>>;
 } {
-  const privates = privateProjects();
   if (!privates.length) return { must: [], mustNot: [] };
   if (!sessionProject || !privates.includes(sessionProject)) {
     return {
       must: [],
       mustNot: [
         { key: 'tags', match: { any: privates.map((name) => `project:${name}`) } },
-        { key: 'project', match: { any: privates } },
+        { key: 'project', match: { any: [...privates] } },
       ],
     };
   }
@@ -187,15 +230,7 @@ export function domainConditions(sessionProject: string | null): {
       { key: 'project', match: { value: sessionProject } },
     ],
   };
-  const others = privates.filter((name) => name !== sessionProject);
-  const released = { key: 'tags', match: { value: RELEASED_TAG } };
-  return {
-    must: [own],
-    mustNot: others.length ? [
-      { must: [{ key: 'tags', match: { any: others.map((name) => `project:${name}`) } }], must_not: [released] },
-      { must: [{ key: 'project', match: { any: others } }], must_not: [released] },
-    ] : [],
-  };
+  return { must: [own], mustNot: visibilityConditions(sessionProject, privates).mustNot };
 }
 
 /**
@@ -206,9 +241,11 @@ export function domainConditions(sessionProject: string | null): {
  * and a session started one level down would be a different, public project.
  * Inside the directories of two of them, the deeper one decides.
  */
-export function privateProjectAt(cwd: string | null | undefined): string | undefined {
+export function privateProjectAt(
+  cwd: string | null | undefined,
+  names: readonly string[] = privateProjects(),
+): string | undefined {
   if (!cwd) return undefined;
-  const names = privateProjects();
   if (!names.length) return undefined;
   const parts = cwd.split(/[\\/]+/).filter(Boolean).map((part) => part.toLowerCase());
   for (let i = parts.length - 1; i >= 0; i--) {
@@ -232,16 +269,19 @@ function tagsShownTo(tags: readonly string[], hidden: readonly string[]): string
 }
 
 /**
- * A loaded record as a session in `sessionProject` is to see it. A record of a
- * private project other than the session's own reaches it only because it was
- * released, and is shown anonymous: the project's tag reads `project:private`,
- * `scope:*` tags are gone, and an episode's `project` reads `private`. Any other
- * record is returned as it is.
+ * The anonymising half of shownTo(). Not for a record the session may not be
+ * shown: it would be relabelled, not dropped.
  *
- * For what is about to be SHOWN, and after hiddenFrom() has had its say: what
- * comes out no longer says which project it is in, so it must neither be asked
- * about again nor written back. Pass `hidden` when asking about many records,
- * or `[]` for a caller that is not a session.
+ * A record of a private project other than the session's own reaches it only
+ * because it was released, and is shown anonymous: the project's tag reads
+ * `project:private`, `scope:*` tags are gone, and an episode's `project` reads
+ * `private`. Any other record is returned as it is.
+ *
+ * What comes out no longer says which project it is in, so it must neither be
+ * asked about again nor written back.
+ *
+ * Exported for one caller that has already asked hiddenFrom() (shareMemory) and
+ * for its test. Everything that loads records for a session calls shownTo().
  */
 export function asSeenBy<T extends { tags?: readonly string[]; project?: string }>(
   sessionProject: string | null | undefined,
@@ -256,4 +296,66 @@ export function asSeenBy<T extends { tags?: readonly string[]; project?: string 
     ...(record.tags ? { tags: tagsShownTo(record.tags, hidden) } : {}),
     ...(byProject ? { project: PRIVATE_LABEL } : {}),
   };
+}
+
+/**
+ * Loaded records as a session in `sessionProject` is to see them: what it may
+ * not be shown is dropped, and what is left is anonymous where it has to be.
+ * The one way records are loaded for showing. Pass `hidden` when the caller has
+ * already read the declaration, or `[]` for a caller that is not a session.
+ *
+ * A record must carry what it is judged by: its `tags`, and an episode its
+ * `project`.
+ */
+export function shownTo<T extends { tags?: readonly string[]; project?: string }>(
+  sessionProject: string | null | undefined,
+  records: readonly T[],
+  hidden: readonly string[] = hiddenProjectTags(sessionProject),
+): T[] {
+  return records
+    .filter((record) => !hiddenFrom(sessionProject, record, hidden))
+    .map((record) => asSeenBy(sessionProject, record, hidden));
+}
+
+/**
+ * The project a call by a session in `sessionProject` files under, or asks
+ * about, when it NAMES one: spelled as declared, and a private project only
+ * from its own sessions. From any other, the session's own project takes its
+ * place — nothing, when it has none.
+ */
+export function projectNamed(
+  sessionProject: string | null | undefined,
+  name: string,
+  privates: readonly string[] = privateProjects(),
+): string | undefined {
+  const spelled = declaredProjectName(name, privates);
+  return spelled !== sessionProject && privates.includes(spelled) ? sessionProject ?? undefined : spelled;
+}
+
+/**
+ * The tags a session in `sessionProject` writes a record with, whatever it was
+ * handed: no tag of a private project other than its own, in any letter case;
+ * its own private project's tag present; and `named`, a project the call names
+ * outright, filed under only when no tag files the record already, and held to
+ * projectNamed(). `null` and `unknown` are a session with no project.
+ *
+ * The array it was given, when nothing needed changing.
+ */
+export function writtenTags(
+  sessionProject: string | null | undefined,
+  tags: string[],
+  named?: string,
+  privates: readonly string[] = privateProjects(),
+): string[] {
+  const here = sessionProject && sessionProject !== 'unknown' ? sessionProject : undefined;
+  // Spelled as declared first, so that the rules below see the project meant.
+  const spelled = declaredProjectTags(tags, privates);
+  const foreign = hiddenProjectTags(here, privates);
+  let kept = spelled.some((tag) => foreign.includes(tag)) ? spelled.filter((tag) => !foreign.includes(tag)) : spelled;
+  if (here && privates.includes(here) && !kept.includes(`project:${here}`)) kept = [...kept, `project:${here}`];
+  if (named !== undefined && !kept.some((tag) => tag.startsWith('project:'))) {
+    const name = projectNamed(here, named, privates);
+    if (name && name !== 'unknown') kept = [...kept, `project:${name}`];
+  }
+  return kept;
 }

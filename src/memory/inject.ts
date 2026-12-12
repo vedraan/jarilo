@@ -40,7 +40,7 @@ import type { IntuitionSignals } from './intuition.js';
 import type { Memory } from '../types/memory.js';
 import { EXTERNAL_LEGEND, TEAM_LEGEND, isPatternTagged, oneLine, originMark, shownContent, shownTags, stateMark } from '../types/memory.js';
 import { recordShown } from './team.js';
-import { asSeenBy, hiddenFrom, hiddenProjectTags, sameDomain } from '../scope.js';
+import { hiddenFrom, hiddenProjectTags, privateProjects, sameDomain, shownTo } from '../scope.js';
 import type { Episode } from '../types/memory.js';
 import { calculateImportance } from './decay.js';
 import { listPatterns, recentPatternStats } from './patterns.js';
@@ -59,9 +59,14 @@ const log = createLogger('inject');
  *
  * Returns at most 5 to keep the core section focused.
  */
-async function getPinnedMemories(sessionProject: string | null = null): Promise<Memory[]> {
-  const hidden = hiddenProjectTags(sessionProject);
-  const all = await getAllMemories('long', { withVector: false });
+async function getPinnedMemories(
+  sessionProject: string | null = null,
+  privates: readonly string[] = privateProjects(),
+): Promise<Memory[]> {
+  // A record of a private project is core to no session but its own, and a
+  // released one is core everywhere, anonymous. Decided as they are loaded, so
+  // before the top five are taken, and those five are five.
+  const all = await getAllMemories('long', { withVector: false, visibleTo: sessionProject, privates });
 
   // Pre-calculate importance once per memory to avoid redundant calls
   // in the filter and sort (calculateImportance is pure but not free).
@@ -84,9 +89,6 @@ async function getPinnedMemories(sessionProject: string | null = null): Promise<
     // Outside content is never core. It is capped below the long tier when it
     // is stored; this is the same rule for one that got there some other way.
     .filter((m) => m.origin !== 'external')
-    // Nor is a record of a private project core to any session but its own.
-    // Here, before the top five are taken, so those five are five.
-    .filter((m) => !hiddenFrom(sessionProject, m, hidden))
     .map((m) => ({
       memory: m,
       effective: calculateImportance(m),
@@ -96,9 +98,7 @@ async function getPinnedMemories(sessionProject: string | null = null): Promise<
     .filter((item) => item.effective > 0.5)
     .sort((a, b) => b.effective - a.effective)
     .slice(0, 5)
-    .map((item) => item.memory)
-    // A released record of a private project is core everywhere, and anonymous.
-    .map((m) => asSeenBy(sessionProject, m, hidden));
+    .map((item) => item.memory);
 }
 
 /** Format a memory as a markdown bullet point with optional tags, score, and metadata. */
@@ -551,6 +551,11 @@ export interface ContextParts {
   patternStats?: PatternStat[];
 }
 
+/** The project of the session being served: `sessionProject` where the caller knows it, else `project`. */
+function servedSession(project: string | undefined, sessionProject: string | null | undefined): string | null {
+  return sessionProject !== undefined ? sessionProject : (project ?? null);
+}
+
 /**
  * Retrieve and assemble, without rendering.
  *
@@ -595,20 +600,24 @@ export async function gatherContext(
   // Private projects: the project this session may see, `null` when it has none.
   // Everything gathered below is for showing, so every load is told that project:
   // what it may not see is left out there, and what it sees from outside the
-  // project arrives anonymous (asSeenBy()).
+  // project arrives anonymous (shownTo()).
   // The SESSION's project where the caller knows it, and not the one the
   // context is built around: memory_load takes a `project` parameter, and what
   // a session may be shown must not depend on a name it can simply say.
-  const visibleTo = sessionProject !== undefined ? sessionProject : (project ?? null);
-  const hiddenTags = hiddenProjectTags(visibleTo);
+  const visibleTo = servedSession(project, sessionProject);
+  // The declaration is read ONCE, here, and handed to everything that asks. A
+  // gather that read it again could get a second answer, or none, half way.
+  const privates = privateProjects();
+  const hiddenTags = hiddenProjectTags(visibleTo, privates);
+  const scope = { includeShared: true, visibleTo, privates };
 
   const projectFilter = project
-    ? { tags: [`project:${project}`], includeShared: true, visibleTo }
-    : { includeShared: true, visibleTo };
+    ? { tags: [`project:${project}`], ...scope }
+    : scope;
 
   const [pinned, episodes, retrieved] = await Promise.all([
-    getPinnedMemories(visibleTo),
-    getRecentEpisodes(3, { visibleTo }),
+    getPinnedMemories(visibleTo, privates),
+    getRecentEpisodes(3, { visibleTo, privates }),
     multiHopRetrieve(sessionQuery, { maxDirectHits: topK }, projectFilter),
   ]);
 
@@ -619,7 +628,7 @@ export async function gatherContext(
     crossProjectResults = await multiHopRetrieve(sessionQuery, {
       maxDirectHits: remaining,
       maxLinkedExpansion: 5,
-    }, { includeShared: true, visibleTo });
+    }, scope);
   }
 
   // ── Step 5: Deduplicate BEFORE touching ──
@@ -683,6 +692,8 @@ export async function gatherContext(
   // progressAt, and resetting their decay clock on display is backwards: a goal
   // nobody has moved in two months *should* decay, and refreshing it on sight
   // is how a stalled goal kept looking healthy.
+  // Both lists are built whole or not at all: they are assigned only when every
+  // step has succeeded, so a failure shows no goals, and never goals as stored.
   let goals: BoardGoal[] = [];
   let otherGoals: BoardGoal[] = [];
   try {
@@ -692,15 +703,16 @@ export async function gatherContext(
     // hidden record and reports success. It is listed with its mark instead,
     // and the prompts below do not speak of it as a goal the user set.
     const allGoals = await getMemoriesByTag('goal:active');
-    goals = scopeGoalsToProject(allGoals, project);
-    if (allGoals.length !== goals.length) {
+    const own = scopeGoalsToProject(allGoals, project);
+    let elsewhere: Memory[] = [];
+    if (allGoals.length !== own.length) {
       // The dropped goals are not discarded: the stalled ones come back as the
       // compact cross-project accountability view further down.
-      const kept = new Set(goals.map((g) => g.id));
+      const kept = new Set(own.map((g) => g.id));
       // Not the goal-tagged memories the pipeline marked external: those are
       // listed, with their mark, in their own project's sessions and nowhere else.
-      otherGoals = allGoals.filter((g) => !kept.has(g.id) && g.origin !== 'external');
-      log.debug('goals scoped to project', { project, kept: goals.length, elsewhere: otherGoals.length });
+      elsewhere = allGoals.filter((g) => !kept.has(g.id) && g.origin !== 'external');
+      log.debug('goals scoped to project', { project, kept: own.length, elsewhere: elsewhere.length });
     }
 
     // Private projects. A goal of one is never listed in full outside its own
@@ -708,19 +720,18 @@ export async function gatherContext(
     // every goal, and so is one with JARILO_GOALS_ALL), not as another
     // project's. It stays on the board as a line without its text or its
     // project's name: the nudge is kept, the content is not.
-    const concealed = [...goals, ...otherGoals].filter((g) => hiddenFrom(visibleTo, g, hiddenTags));
-    const ids = new Set(concealed.map((g) => g.id));
+    const concealed = [...own, ...elsewhere].filter((g) => hiddenFrom(visibleTo, g, hiddenTags));
 
     // The rest is listed. Whether the session may CHANGE each is asked of the
-    // record as stored; after that it is shown as asSeenBy() has it.
-    const listed = (from: Memory[]): BoardGoal[] => from.filter((g) => !ids.has(g.id)).map((g) => {
-      const seen = asSeenBy(visibleTo, g, hiddenTags);
-      return sameDomain(visibleTo, g) ? seen : { ...seen, readOnly: true };
-    });
-    goals = listed(goals);
-    otherGoals = [...listed(otherGoals), ...concealed.map(concealGoal)];
+    // record as stored; after that it is shown as shownTo() has it.
+    const listed = (from: Memory[]): BoardGoal[] => from.flatMap((g) => shownTo(visibleTo, [g], hiddenTags)
+      .map((seen): BoardGoal => (sameDomain(visibleTo, g, privates) ? seen : { ...seen, readOnly: true })));
+    const board = listed(own);
+    const others = [...listed(elsewhere), ...concealed.map(concealGoal)];
+    goals = board;
+    otherGoals = others;
   } catch (err) {
-    log.warn('goal fetch failed', { error: err instanceof Error ? err.message : err });
+    log.warn('goal fetch failed; no goals are listed', { error: err instanceof Error ? err.message : err });
   }
 
   // ── Step 8: Intuition signals ──
@@ -730,6 +741,7 @@ export async function gatherContext(
     intuitionSignals = await computeIntuitionSignals(sessionQuery, {
       project,
       visibleTo,
+      privates,
       maxFadingTopics: 3,
       includeRecurringPatterns: false,
     });
@@ -740,7 +752,7 @@ export async function gatherContext(
   // ── Step 9: Pattern fires over the last week (v0.4) ──
   let patternStats: PatternStat[] = [];
   try {
-    patternStats = await recentPatternStats(7);
+    patternStats = await recentPatternStats(7, undefined, { visibleTo, privates });
   } catch (err) {
     log.warn('pattern stats failed', { error: err instanceof Error ? err.message : err });
   }
@@ -1143,7 +1155,9 @@ export interface PatternSnapshotEntry {
 /**
  * The patterns snapshot: every ACTIVE pattern, in creation order (the hook's
  * tiebreak), muted ones absent entirely. Project-agnostic — patterns are about
- * the person, not the repo.
+ * the person, not the repo — except that a private project's patterns go only
+ * to its own sessions, so they fire nowhere else. `visibleTo` undefined is a
+ * caller that is not a session.
  *
  * Freshness is the session half, like everything else injection delivers: a
  * memory_pattern edit takes effect at the next injection, not mid-half.
@@ -1151,9 +1165,9 @@ export interface PatternSnapshotEntry {
  * A failed fetch is NOT a failed injection — the session's memory is fine, only
  * the tripwire is off — so it degrades to an empty list rather than throwing.
  */
-export async function patternsSnapshot(): Promise<string> {
+export async function patternsSnapshot(visibleTo?: string | null): Promise<string> {
   try {
-    const active = await listPatterns({ status: 'active' });
+    const active = await listPatterns({ status: 'active', visibleTo });
     const entries: PatternSnapshotEntry[] = active.map((p) => ({
       name: p.name,
       cues: p.cues,
@@ -1204,7 +1218,7 @@ export async function buildContextBundle(
 ): Promise<ContextBundle> {
   const [parts, patterns] = await Promise.all([
     gatherContext(sessionQuery, topK, project, opts.consolidate ?? true, opts.sessionProject),
-    patternsSnapshot(),
+    patternsSnapshot(servedSession(project, opts.sessionProject)),
   ]);
   return {
     full: renderFull(parts),

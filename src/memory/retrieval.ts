@@ -9,13 +9,13 @@
 // As the link graph grows, retrieval quality IMPROVES (more paths)
 // rather than degrades (unlike HNSW with crowded vector spaces).
 
-import { searchMemories } from './store.js';
+import { searchMemories, type LoadFilters } from './store.js';
 import { getLinkedMemoryIds, getOutgoingLinks, getIncomingLinks } from '../cache/redis.js';
 import { calculateImportance } from './decay.js';
-import type { Memory, MemorySearchResult, SearchFilters } from '../types/memory.js';
+import type { Memory, MemorySearchResult } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { db } from './db.js';
-import { asSeenBy, hiddenFrom, hiddenProjectTags } from '../scope.js';
+import { hiddenProjectTags, shownTo } from '../scope.js';
 
 const log = createLogger('retrieval');
 
@@ -70,7 +70,7 @@ export interface RetrievalResult {
 export async function multiHopRetrieve(
   query: string,
   config: Partial<RetrievalConfig> = {},
-  filters?: SearchFilters,
+  filters?: LoadFilters,
 ): Promise<{ direct: RetrievalResult[]; linked: RetrievalResult[] }> {
   const cfg = { ...DEFAULT_CONFIG, ...config };
 
@@ -98,10 +98,10 @@ export async function multiHopRetrieve(
   }
 
   // ── Step 3: Batch-fetch linked memories from Qdrant by ID ──
-  const linkedMemories: Memory[] = [];
+  const fetched: Memory[] = [];
   // Private projects. What a link leads to is fetched by id, past the filter in
-  // the query, so the same two questions are asked of each record here.
-  const hidden = filters?.visibleTo === undefined ? [] : hiddenProjectTags(filters.visibleTo);
+  // the query, so the rule is applied to what was loaded. Read before the fetch.
+  const hidden = filters?.visibleTo === undefined ? [] : hiddenProjectTags(filters.visibleTo, filters.privates);
   if (linkedIds.size > 0) {
     const idsToFetch = [...linkedIds].slice(0, cfg.maxLinkedExpansion);
     const points = await db.retrieve({
@@ -138,10 +138,10 @@ export async function multiHopRetrieve(
         project: typeof p.project === 'string' ? p.project : undefined,
         ...(p.state === true ? { state: true } : {}),
       };
-      if (hiddenFrom(filters?.visibleTo, memory, hidden)) continue;
-      linkedMemories.push(asSeenBy(filters?.visibleTo, memory, hidden));
+      fetched.push(memory);
     }
   }
+  const linkedMemories = filters?.visibleTo === undefined ? fetched : shownTo(filters.visibleTo, fetched, hidden);
 
   log.debug('linked expansion', { linkedFetched: linkedMemories.length });
 

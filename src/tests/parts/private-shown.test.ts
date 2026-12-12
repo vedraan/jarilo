@@ -209,7 +209,9 @@ export default async function (kit: TestKit): Promise<void> {
     // ── the load points hand over anonymous records ──
     const vector = await embed(TASK, 'query');
     const found = await as(() => searchByEmbedding(vector, 50, 0, { visibleTo: 'example-open' }));
-    const linked = (await as(() => multiHopRetrieve(TASK, {}, { visibleTo: 'example-open' }))).linked;
+    // A released episode is found by the search itself or through a link to it.
+    const retrieved = await as(() => multiHopRetrieve(TASK, {}, { visibleTo: 'example-open' }));
+    const linked = [...retrieved.direct, ...retrieved.linked];
     const timed = await as(() => searchByTimeRange('2000-01-01', undefined, undefined, { visibleTo: 'example-open' }));
     const linkedEpisode = linked.find((r) => r.memory.id === rEpisode.id)?.memory;
     const timedEpisode = timed.find((r) => r.memory.id === rEpisode.id)?.memory;
@@ -227,7 +229,8 @@ export default async function (kit: TestKit): Promise<void> {
     const expect: Record<string, string[]> = {
       reflect: [TIDE, '**project:private**'],
       'injection full': [TIDE, TIN, PENCIL, R_GOAL, R_EPISODE],
-      'injection compact': [TIDE, TIN, PENCIL, R_GOAL, R_EPISODE],
+      // Not the released episode: it is one of the recent sessions, and the compact view prints only the latest.
+      'injection compact': [TIDE, TIN, PENCIL, R_GOAL],
       load: [TIDE, TIN, PENCIL, R_GOAL, R_EPISODE],
       'load bundle': [TIDE, TIN, PENCIL, R_GOAL],
       'load by name': [TIDE, TIN, PENCIL, R_GOAL],
@@ -237,8 +240,8 @@ export default async function (kit: TestKit): Promise<void> {
       'search two hops': [TIDE, TIN, PENCIL, R_GOAL, R_EPISODE],
       timeline: [TIDE, TIN, PENCIL, R_GOAL, R_EPISODE, 'project:private'],
       'timeline query': [TIDE, TIN, PENCIL, R_GOAL, R_EPISODE],
-      // As before this change, the episode queries leave out a private project's episode, released or not.
-      episodes: [O_EPISODE],
+      // A released episode is shown by the episode queries as by every other door.
+      episodes: [O_EPISODE, R_EPISODE],
       'extraction prompt': [O_GOAL, LOOSE_GOAL],
     };
     const missing = Object.entries(expect).flatMap(([label, wanted]) => wanted.filter((w) => !outside[label]?.includes(w)).map((w) => `${label}: ${w}`));

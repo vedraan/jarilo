@@ -22,7 +22,6 @@ import type { Memory, MemorySearchResult } from '../types/memory.js';
 import { shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { currentOwner } from '../owner.js';
-import { asSeenBy, hiddenFrom, hiddenProjectTags } from '../scope.js';
 
 const log = createLogger('intuition');
 
@@ -129,6 +128,9 @@ export interface IntuitionOptions {
    * applies no such rule.
    */
   visibleTo?: string | null;
+
+  /** The declaration of private projects, when the caller has already read it. */
+  privates?: readonly string[];
 
   /** Cap on fading topics returned. */
   maxFadingTopics?: number;
@@ -256,8 +258,11 @@ export async function detectFamiliarity(results: MemorySearchResult[]): Promise<
  * Find tags that appear in 3+ recent episodes, indicating recurring work patterns.
  * Tracks whether importance is improving, stagnant, or declining across sessions.
  */
-export async function findRecurringPatterns(visibleTo?: string | null): Promise<RecurringPattern[]> {
-  const episodes = await getRecentEpisodes(10, { visibleTo });
+export async function findRecurringPatterns(
+  visibleTo?: string | null,
+  privates?: readonly string[],
+): Promise<RecurringPattern[]> {
+  const episodes = await getRecentEpisodes(10, { visibleTo, privates });
   if (episodes.length < 3) return [];
 
   // Count tag occurrences across episodes
@@ -310,13 +315,10 @@ export async function findRecurringPatterns(visibleTo?: string | null): Promise<
  * @param opts.limit - Max clusters returned (default 5).
  */
 export async function detectFadingTopics(
-  opts: { project?: string; limit?: number; visibleTo?: string | null } = {},
+  opts: { project?: string; limit?: number; visibleTo?: string | null; privates?: readonly string[] } = {},
 ): Promise<FadingTopic[]> {
-  const all = await getAllMemories(undefined, { withVector: false });
-  const hidden = opts.visibleTo === undefined ? [] : hiddenProjectTags(opts.visibleTo);
-  const active = all
-    .filter((m) => m.confidence > 0 && (m.kind ?? 'fact') === 'fact' && !hiddenFrom(opts.visibleTo, m, hidden))
-    .map((m) => asSeenBy(opts.visibleTo, m, hidden));
+  const all = await getAllMemories(undefined, { withVector: false, visibleTo: opts.visibleTo, privates: opts.privates });
+  const active = all.filter((m) => m.confidence > 0 && (m.kind ?? 'fact') === 'fact');
 
   const clusters = new Map<string, Memory[]>();
   for (const mem of active) {
@@ -393,7 +395,8 @@ export async function computeIntuitionSignals(
   let familiarity: FamiliarityProfile = 'novel';
 
   if (query) {
-    const results = await searchMemories(query, 10, 0.1, opts.visibleTo === undefined ? undefined : { visibleTo: opts.visibleTo });
+    const results = await searchMemories(query, 10, 0.1,
+      opts.visibleTo === undefined ? undefined : { visibleTo: opts.visibleTo, privates: opts.privates });
     const conf = await computeRetrievalConfidence(results);
     retrievalConfidence = conf.confidence;
     avgTopScore = conf.avgTopScore;
@@ -401,15 +404,15 @@ export async function computeIntuitionSignals(
   }
 
   const [recurringPatterns, fadingTopics] = await Promise.all([
-    opts.includeRecurringPatterns ? findRecurringPatterns(opts.visibleTo) : Promise.resolve([]),
-    detectFadingTopics({ project: opts.project, limit: opts.maxFadingTopics, visibleTo: opts.visibleTo }),
+    opts.includeRecurringPatterns ? findRecurringPatterns(opts.visibleTo, opts.privates) : Promise.resolve([]),
+    detectFadingTopics({ project: opts.project, limit: opts.maxFadingTopics, visibleTo: opts.visibleTo, privates: opts.privates }),
   ]);
 
   let patternSignals: IntuitionSignals['patternSignals'];
   if (opts.includePatternSignals) {
     let week: PatternStat[] = [];
     try {
-      week = await recentPatternStats(7);
+      week = await recentPatternStats(7, undefined, { visibleTo: opts.visibleTo, privates: opts.privates });
     } catch (err) {
       log.warn('pattern stats failed', { error: err instanceof Error ? err.message : err });
     }
