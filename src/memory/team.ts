@@ -11,7 +11,7 @@
 // it. Episodes, goals and patterns are never published — they are one person's
 // narrative, commitments and tripwires, not knowledge.
 
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { db } from './db.js';
@@ -39,9 +39,38 @@ const shownLog = (): string => join(process.env.JARILO_HOME || join(homedir(), '
 /** Past this size shown.log becomes shown.log.1, replacing the one before. */
 const SHOWN_LOG_LIMIT = 5 * 1024 * 1024;
 
+/** A rotation lock this old was left by a process that died holding it. */
+const ROTATE_LOCK_STALE_MS = 60 * 1000;
+
+/** Take the lock file, or a stale one in its place. False when another process holds it. */
+function takeRotateLock(lock: string): boolean {
+  const take = (): boolean => {
+    try {
+      writeFileSync(lock, '', { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (take()) return true;
+  if (!(Date.now() - statSync(lock).mtimeMs > ROTATE_LOCK_STALE_MS)) return false;
+  rmSync(lock, { force: true });
+  return take();
+}
+
 function rotateShownLog(file: string): void {
   try {
-    if (statSync(file).size > SHOWN_LOG_LIMIT) renameSync(file, `${file}.1`);
+    if (!(statSync(file).size > SHOWN_LOG_LIMIT)) return;
+    // Two processes that both saw a full log would rename twice, the second one
+    // putting the new log of one line over everything just rotated.
+    const lock = `${file}.lock`;
+    if (!takeRotateLock(lock)) return;
+    try {
+      // Looked at again under the lock: it may have been rotated meanwhile.
+      if (statSync(file).size > SHOWN_LOG_LIMIT) renameSync(file, `${file}.1`);
+    } finally {
+      rmSync(lock, { force: true });
+    }
   } catch {
     // No log yet, or one that cannot be moved: the line is appended to what is there.
   }

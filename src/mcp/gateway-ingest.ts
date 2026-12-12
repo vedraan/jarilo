@@ -429,7 +429,17 @@ export function ingestTranscript(
     ...(owner ? { owner } : {}),
     ...(deferred ? { deferred: true } : {}),
   };
-  writeFileSync(join(queueDir, `${sessionId}.json`), JSON.stringify(entry), { mode: 0o600 });
+  // Write-then-rename for the entry too: a sweep that reads it half written
+  // takes it for one nobody can use.
+  const entryPath = join(queueDir, `${sessionId}.json`);
+  const entryTmp = `${entryPath}.${process.pid}.tmp`;
+  try {
+    writeFileSync(entryTmp, JSON.stringify(entry), { mode: 0o600 });
+    renameSync(entryTmp, entryPath);
+  } catch (err) {
+    rmSync(entryTmp, { force: true });
+    throw err;
+  }
 
   auditLine(
     `${entry.enqueuedAt} ingest session=${sessionId} project=${project} ` +

@@ -27,6 +27,7 @@
 // the next session end.
 
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { appendFileSync, chmodSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -86,6 +87,12 @@ const EXTRACT_TIMEOUT_MS = Number(process.env.JARILO_EXTRACT_TIMEOUT_MS ?? 300_0
 /** How long a queue entry must sit before a sweep considers it abandoned. */
 const SWEEP_AGE_MS = 30 * 60 * 1000;
 
+/**
+ * How old a queue file that does not parse must be before a sweep removes it.
+ * Younger, it may be one a producer is writing.
+ */
+const UNPARSEABLE_GRACE_MS = 10 * 60 * 1000;
+
 /** How long a session's state file is kept before the sweep deletes it. */
 const STATE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -125,6 +132,11 @@ export interface QueueEntry {
   attempts?: number;
   /** When the last of those runs started. */
   lastAttemptAt?: string;
+  /**
+   * Runs that ended because the model could not be called. Those use up no
+   * attempt: the model being away says nothing about the entry.
+   */
+  modelFailures?: number;
 }
 
 interface SessionState {
@@ -197,6 +209,12 @@ function logLine(line: string): void {
 // ─── Headless LLM calls ─────────────────────────────────────────────
 
 /**
+ * The model call itself failed: it could not be started, exited non-zero or ran
+ * out of time. A failure after the model answered is not this.
+ */
+export class ModelCallError extends Error {}
+
+/**
  * Run a prompt through headless Claude and return the raw text response.
  *
  * The prompt goes over stdin, not argv: a 150K-char transcript slice exceeds
@@ -243,17 +261,25 @@ export function runHeadless(prompt: string): Promise<string> {
   delete env.JARILO_GATEWAY_TOKEN;
 
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env,
-      // Not inherited. The extractor is started by a session's hook and so sits
-      // in that session's directory, which for a worktree or a temp directory is
-      // often deleted right after the session ends; `claude -p` then refuses to
-      // start ("the current directory no longer exists") on this run and on
-      // every retry. JARILO_HOME exists — ensureDirs() made it — and has no
-      // project CLAUDE.md or .mcp.json for an extraction call to load.
-      cwd: JARILO_HOME,
-    });
+    const cannotStart = (err: unknown) =>
+      new ModelCallError(`failed to spawn ${cmd}: ${err instanceof Error ? err.message : String(err)}`);
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cmd, args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env,
+        // Not inherited. The extractor is started by a session's hook and so sits
+        // in that session's directory, which for a worktree or a temp directory is
+        // often deleted right after the session ends; `claude -p` then refuses to
+        // start ("the current directory no longer exists") on this run and on
+        // every retry. JARILO_HOME exists — ensureDirs() made it — and has no
+        // project CLAUDE.md or .mcp.json for an extraction call to load.
+        cwd: JARILO_HOME,
+      });
+    } catch (err) {
+      reject(cannotStart(err));
+      return;
+    }
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -272,21 +298,21 @@ export function runHeadless(prompt: string): Promise<string> {
       fn();
     };
 
-    child.stdout.on('data', (d) => { stdout += d.toString(); });
-    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.stdout!.on('data', (d) => { stdout += d.toString(); });
+    child.stderr!.on('data', (d) => { stderr += d.toString(); });
 
-    child.on('error', (err) => settle(() => reject(new Error(`failed to spawn ${cmd}: ${err.message}`))));
+    child.on('error', (err) => settle(() => reject(cannotStart(err))));
 
     child.on('close', (code) => settle(() => {
       if (timedOut) {
-        reject(new Error(
+        reject(new ModelCallError(
           `${cmd} exceeded JARILO_EXTRACT_TIMEOUT_MS (${EXTRACT_TIMEOUT_MS}ms) and was killed; ` +
           'the queue entry is left for --sweep to retry',
         ));
         return;
       }
       if (code !== 0) {
-        reject(new Error(`${cmd} exited ${code}: ${stderr.slice(0, 500)}`));
+        reject(new ModelCallError(`${cmd} exited ${code}: ${stderr.slice(0, 500)}`));
         return;
       }
       resolve(stdout);
@@ -294,9 +320,9 @@ export function runHeadless(prompt: string): Promise<string> {
 
     // A child that exits before reading stdin makes this write fail; that is the
     // spawn/close path's business, not an unhandled error.
-    child.stdin.on('error', () => { /* reported via close/error above */ });
-    child.stdin.write(prompt);
-    child.stdin.end();
+    child.stdin!.on('error', () => { /* reported via close/error above */ });
+    child.stdin!.write(prompt);
+    child.stdin!.end();
   });
 }
 
@@ -417,19 +443,28 @@ export interface ArbitrationCalls {
  *
  * @param sessionId - Whose run this is. Recorded on whatever a DELETE retires, so
  *   that a purge of that session can bring it back.
+ * @param holdClaim - Called before anything is written here; it throws when the
+ *   queue entry is no longer this run's.
  */
 export async function arbitrate(
   candidates: Array<ExtractionOutput['facts'][number] & { external?: boolean }>,
   runArbitration: (prompt: string) => Promise<ArbitrationVerdict[]>,
   sessionProject?: string | null,
   sessionId?: string,
-): Promise<{ memories: ExtractedMemory[]; counts: ArbitrationCounts; calls: ArbitrationCalls }> {
+  holdClaim?: () => void,
+): Promise<{
+  memories: ExtractedMemory[];
+  counts: ArbitrationCounts;
+  calls: ArbitrationCalls;
+  /** The text of each external memory this run deleted or replaced. */
+  retiredExternal: string[];
+}> {
   const counts: ArbitrationCounts = { add: 0, update: 0, delete: 0, noop: 0 };
   const calls: ArbitrationCalls = { outside: 'none', stored: 'none' };
   const privateTags = privateProjects().map((name) => `project:${name}`);
   const memories: ExtractedMemory[] = [];
 
-  if (!candidates.length) return { memories, counts, calls };
+  if (!candidates.length) return { memories, counts, calls, retiredExternal: [] };
 
   // Step 1: neighbours for every candidate.
   const withNeighbors = [];
@@ -562,6 +597,15 @@ export async function arbitrate(
   // What an honoured DELETE or UPDATE of this run targets. Step 4 must not call
   // a fact "already stored" on the strength of a memory that is on its way out.
   const retired = new Set<string>();
+  // Of those, the external ones, by id. Consolidation sees active records only,
+  // so it is told what these said: a page retracting its own claim must not turn
+  // the assistant's restatement of that claim into a trusted fact.
+  const retiredExternal = new Map<string, string>();
+  const retire = (candidate: { neighbors: Array<{ id: string; content: string; external: boolean }> }, targetId: string) => {
+    retired.add(targetId);
+    const target = candidate.neighbors.find((n) => n.id === targetId);
+    if (target?.external) retiredExternal.set(targetId, target.content);
+  };
 
   for (const candidate of withNeighbors) {
     const verdict = byIndex.get(candidate.index);
@@ -644,8 +688,9 @@ export async function arbitrate(
         counts.add++;
         continue;
       }
+      holdClaim?.();
       await invalidate(verdict.targetId, now, sessionId);
-      retired.add(verdict.targetId);
+      retire(candidate, verdict.targetId);
       log.info('arbitration invalidated memory', { targetId: verdict.targetId });
       counts.delete++;
       continue;
@@ -676,7 +721,7 @@ export async function arbitrate(
       const kept = (candidate.neighbors.find((n) => n.id === verdict.targetId)?.tags ?? [])
         .filter((tag) => privateTags.includes(tag));
       const merged = kept.length ? [...new Set([...base.tags, ...kept])] : base.tags;
-      retired.add(verdict.targetId);
+      retire(candidate, verdict.targetId);
       memories.push({
         ...base,
         tags: sessionProject === undefined ? merged : writtenTags(sessionProject, merged),
@@ -750,7 +795,7 @@ export async function arbitrate(
   }
 
   log.info('arbitration complete', counts);
-  return { memories, counts, calls };
+  return { memories, counts, calls, retiredExternal: [...retiredExternal.values()] };
 }
 
 /**
@@ -1015,12 +1060,20 @@ export function resolvePatternOutcomes(
  *
  * Safe to repeat: a run that fails later is retried, and a memory already
  * turned external is no longer `tool`, so it is not counted or touched again.
+ *
+ * The episode a memory_consolidate call created takes the session id too, and is
+ * RETIRED when the call was made after an outside read: the pipeline writes the
+ * session's narrative itself, from what the user said. An episode carries no
+ * `tool` stamp, so only the slicer's mark and the record's kind name one. It is
+ * not counted in what is returned, which is about memories.
  */
 export async function attributeToolWrites(
   sessionId: string,
   writes: TranscriptSlice['toolWrites'],
 ): Promise<{ saved: number; demoted: number }> {
   if (!writes.length) return { saved: 0, demoted: 0 };
+
+  await attributeEpisodes(sessionId, writes.filter((w) => w.episode));
 
   const marked = new Set(writes.filter((w) => w.external).map((w) => w.id));
   const points = await db.retrieve({ ids: [...new Set(writes.map((w) => w.id))], with_payload: true });
@@ -1050,6 +1103,25 @@ export async function attributeToolWrites(
     log.info('tool writes made after an outside read marked external', { sessionId, demoted: demote.length, copies });
   }
   return { saved: tool.length, demoted: demote.length };
+}
+
+/** The episode half of attributeToolWrites(). */
+async function attributeEpisodes(sessionId: string, writes: TranscriptSlice['toolWrites']): Promise<void> {
+  if (!writes.length) return;
+  const marked = new Set(writes.filter((w) => w.external).map((w) => w.id));
+  const points = (await db.retrieve({ ids: [...new Set(writes.map((w) => w.id))], with_payload: ['kind', 'confidence'] }))
+    .map((p) => ({ id: p.id, payload: (p.payload ?? {}) as Record<string, unknown> }))
+    .filter((p) => p.payload.kind === 'episode');
+  if (!points.length) return;
+
+  await db.setPayload({ points: points.map((p) => p.id), payload: { sessionId } });
+  // Retired as a superseded record is. No `invalidatedBy`: that is what a purge
+  // restores by.
+  const retire = points.filter((p) => marked.has(String(p.id)) && Number(p.payload.confidence ?? 0) > 0).map((p) => p.id);
+  if (retire.length) {
+    await db.setPayload({ points: retire, payload: { confidence: 0, invalidatedAt: new Date().toISOString() } });
+    log.info('episodes created after an outside read retired', { sessionId, retired: retire.length });
+  }
 }
 
 // ─── Processing one session ─────────────────────────────────────────
@@ -1122,6 +1194,12 @@ export async function processSession(
   deps: {
     runExtraction: (prompt: string) => Promise<ExtractionOutput>;
     runArbitration: (prompt: string) => Promise<ArbitrationVerdict[]>;
+    /**
+     * Renews the run's claim on the queue entry, and throws when the claim is no
+     * longer its own. Called before anything is stored. A caller with no queue
+     * entry to claim leaves it out.
+     */
+    holdClaim?: () => void;
   },
 ): Promise<ProcessResult> {
   // The session's project, for everything below: what a session of a private
@@ -1141,6 +1219,7 @@ export async function processSession(
     let demoted = 0;
     if (slice.toolWrites.length) {
       await ensureCollection();
+      deps.holdClaim?.();
       ({ saved, demoted } = await attributeToolWrites(entry.sessionId, slice.toolWrites));
     }
     log.info('session skipped as trivial', {
@@ -1167,6 +1246,7 @@ export async function processSession(
 
   // What the session saved itself is attributed before anything is extracted:
   // it needs no model call, and a run that fails later repeats it harmlessly.
+  deps.holdClaim?.();
   const toolWrites = await attributeToolWrites(entry.sessionId, slice.toolWrites);
 
   // Active goals come from Qdrant, not from the transcript. The only place a
@@ -1269,7 +1349,7 @@ export async function processSession(
   }
   const external: ProcessResult['external'] = outsideFailed ? 'failed' : facts.filter((f) => f.external).length;
   const arbitrated = await arbitrate(
-    facts, deps.runArbitration, isProjectName(entry.project) ? entry.project : null, entry.sessionId,
+    facts, deps.runArbitration, isProjectName(entry.project) ? entry.project : null, entry.sessionId, deps.holdClaim,
   );
   const { counts } = arbitrated;
   const calls = { arbOutside: arbitrated.calls.outside, arbStored: arbitrated.calls.stored };
@@ -1278,6 +1358,7 @@ export async function processSession(
   // From the session's own pass only: what the outside pass returns under this
   // name is never read. Created before the updates are applied, so that where a
   // restatement folds into a goal the session also closed, closed wins.
+  deps.holdClaim?.();
   const goalsNew = await createStatedGoals(
     statedGoals(extraction.newGoals, slice.messages, fromSignal),
     entry.project,
@@ -1307,6 +1388,7 @@ export async function processSession(
   }
 
   const episode = extraction.episode;
+  deps.holdClaim?.();
   const result = await consolidateSession({
     sessionId: entry.sessionId,
     memories,
@@ -1320,6 +1402,7 @@ export async function processSession(
     patternOutcomes: patternOutcomes.length ? patternOutcomes : undefined,
     project: isProjectName(entry.project) ? entry.project : undefined,
     visibleTo: isProjectName(entry.project) ? entry.project : null,
+    retiredExternal: arbitrated.retiredExternal,
   });
 
   writeState(entry.sessionId, slice.lastLine);
@@ -1351,6 +1434,12 @@ const CLAIM_WRITE_GRACE_MS = 60 * 1000;
 /** Runs that did not finish, after which an entry is set aside. */
 const MAX_ATTEMPTS = 5;
 
+/**
+ * Runs that failed in a model call, after which an entry is set aside: a day of
+ * half-hourly tries.
+ */
+const MAX_MODEL_FAILURES = 48;
+
 /** Runs of one entry, in one invocation, while it keeps changing under them. */
 const MAX_ROUNDS = 3;
 
@@ -1361,12 +1450,18 @@ function claimPath(sessionId: string): string {
   return join(QUEUE_DIR, `${sessionId}.claim`);
 }
 
-function claimText(): string {
-  return JSON.stringify({ pid: process.pid, at: new Date().toISOString() });
+/** The token of each claim this process has taken, by session. */
+const claimTokens = new Map<string, string>();
+
+/** The claim was taken over: the entry is another run's now. */
+class ClaimLost extends Error {}
+
+function claimText(token?: string): string {
+  return JSON.stringify({ pid: process.pid, at: new Date().toISOString(), ...(token ? { token } : {}) });
 }
 
 /** Live: its pid is a running process on this machine AND it is under an hour old. */
-function claimIsLive(path: string): boolean {
+export function claimIsLive(path: string): boolean {
   let claim: { pid?: unknown; at?: unknown };
   try {
     const text = readFileSync(path, 'utf8');
@@ -1420,7 +1515,9 @@ function underTakeover(claim: string, fn: () => boolean): boolean {
 /** Claim an entry for this process. False when another run holds it. */
 function takeClaim(sessionId: string): boolean {
   const path = claimPath(sessionId);
-  if (createExclusive(path, claimText())) return true;
+  const token = randomUUID();
+  claimTokens.set(sessionId, token);
+  if (createExclusive(path, claimText(token))) return true;
   if (claimIsLive(path)) return false;
   // Not unlink-and-create: the loser of that race deletes the winner's fresh
   // claim. The right to take over is claimed first, and the claim looked at
@@ -1428,18 +1525,39 @@ function takeClaim(sessionId: string): boolean {
   return underTakeover(path, () => {
     if (claimIsLive(path)) return false;
     // Released in the meantime: whoever creates it first has it.
-    if (!existsSync(path)) return createExclusive(path, claimText());
-    writeFileSync(path, claimText());
+    if (!existsSync(path)) return createExclusive(path, claimText(token));
+    writeFileSync(path, claimText(token));
     return true;
   });
 }
 
 function holdsClaim(sessionId: string): boolean {
   try {
-    return (JSON.parse(readFileSync(claimPath(sessionId), 'utf8')) as { pid?: unknown }).pid === process.pid;
+    const claim = JSON.parse(readFileSync(claimPath(sessionId), 'utf8')) as { pid?: unknown; token?: unknown };
+    return claim.pid === process.pid && claim.token === claimTokens.get(sessionId);
   } catch {
     return false;
   }
+}
+
+/**
+ * Date this run's claim now, so that a run that is working does not look dead.
+ * A run can outlast the hour a claim is good for: the model timeout is
+ * configurable, it makes several calls, and a laptop can be suspended.
+ *
+ * @throws ClaimLost when the claim is no longer this run's: it must then store
+ *   nothing and leave the entry to whoever holds it.
+ */
+function renewClaim(sessionId: string): void {
+  if (!holdsClaim(sessionId)) throw new ClaimLost('the claim on this entry was taken over');
+  const path = claimPath(sessionId);
+  // Under the takeover right, so that this cannot write over one that is being
+  // taken over at this moment. Held by another, the claim keeps its old date.
+  underTakeover(path, () => {
+    if (!holdsClaim(sessionId)) return false;
+    writeWhole(path, claimText(claimTokens.get(sessionId)));
+    return true;
+  });
 }
 
 /** Remove this process's claim — never one that has since been taken over. */
@@ -1543,7 +1661,7 @@ function setAside(sessionId: string, entry: QueueEntry, label: string, message: 
   writeWhole(join(FAILED_DIR, `${sessionId}.json`), JSON.stringify(entry));
   rmSync(queuePath(sessionId), { force: true });
   logLine(
-    `${label} session=${sessionId} status=abandoned attempts=${entry.attempts} ` +
+    `${label} session=${sessionId} status=abandoned attempts=${entry.attempts ?? 0} ` +
     `error=${message.slice(0, 300).replace(/\s+/g, ' ')} project=${entry.project}`,
   );
 }
@@ -1566,7 +1684,7 @@ function requeueFailed(): { moved: number; left: number; gone: string[] } {
     const to = join(QUEUE_DIR, name);
     const tmp = `${to}.${process.pid}.tmp`;
     try {
-      const { attempts, lastAttemptAt, ...entry } = JSON.parse(readFileSync(from, 'utf8')) as QueueEntry;
+      const { attempts, lastAttemptAt, modelFailures, ...entry } = JSON.parse(readFileSync(from, 'utf8')) as QueueEntry;
       if (!existsSync(entry.transcriptPath)) {
         gone.push(name.slice(0, -'.json'.length));
         continue;
@@ -1610,9 +1728,8 @@ async function runOne(sessionId: string, label: 'run' | 'sweep'): Promise<RunOut
       if (round === 1) {
         if (label === 'sweep' && !dueForSweep(read)) break;
       } else {
-        // Rounds together can outlast a claim's hour, so each one renews it.
+        // Lost between rounds: the entry is somebody else's now.
         if (!holdsClaim(sessionId)) break;
-        writeFileSync(claimPath(sessionId), claimText());
         log.info('queue entry changed during its run, processing it again', { sessionId, round });
       }
 
@@ -1623,9 +1740,9 @@ async function runOne(sessionId: string, label: 'run' | 'sweep'): Promise<RunOut
       }
       const { entry, bytes } = countAttempt(sessionId, read, found);
 
-      outcome = await runEntry(sessionId, entry, bytes, label);
+      outcome = await runEntry(sessionId, entry, bytes, label, read.attempts);
       // A failure waits for the retry delay; a deleted entry is finished.
-      if (outcome === 'failed' || !existsSync(queuePath(sessionId))) break;
+      if (outcome !== 'done' || !existsSync(queuePath(sessionId))) break;
     }
     return outcome;
   } finally {
@@ -1636,13 +1753,17 @@ async function runOne(sessionId: string, label: 'run' | 'sweep'): Promise<RunOut
 /**
  * Run one queue entry and report it. The entry is deleted only on success, and
  * only while it is still the one the run started from.
+ *
+ * @param attemptsBefore - The entry's count before this run was counted: what it
+ *   goes back to when the run fails in a model call.
  */
 async function runEntry(
   sessionId: string,
   entry: QueueEntry,
   bytes: Buffer,
   label: string,
-): Promise<'done' | 'failed'> {
+  attemptsBefore: number | undefined,
+): Promise<RunOutcome> {
   // An entry naming an owner that cannot be one will never succeed, and must
   // not be retried at every sweep for ever.
   if (entry.owner !== undefined && !isValidOwner(entry.owner)) {
@@ -1657,9 +1778,17 @@ async function runEntry(
     // stores, the neighbours arbitration is shown, the goals it may move, the
     // memories it attributes. One scope around the whole run, not a parameter
     // threaded through it.
+    const holdClaim = () => renewClaim(sessionId);
     const result = await runAsOwner(entry.owner ?? configuredOwner(), () => processSession(entry, {
-      runExtraction: runExtractionViaClaude,
-      runArbitration: runArbitrationViaClaude,
+      runExtraction: async (prompt) => {
+        holdClaim();
+        return runExtractionViaClaude(prompt);
+      },
+      runArbitration: async (prompt) => {
+        holdClaim();
+        return runArbitrationViaClaude(prompt);
+      },
+      holdClaim,
     }));
 
     logLine(
@@ -1676,7 +1805,17 @@ async function runEntry(
     return 'done';
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    // Whatever was thrown: with the claim gone, the entry is not this run's to touch.
+    if (err instanceof ClaimLost || !holdsClaim(sessionId)) {
+      log.warn('the claim was taken over; this run stops', { sessionId, error: message });
+      logLine(`${label} session=${entry.sessionId} status=skipped reason=claim-lost project=${entry.project}`);
+      return 'skipped';
+    }
     log.error('session processing failed', { sessionId, error: message });
+    if (err instanceof ModelCallError) {
+      modelFailed(sessionId, entry, bytes, label, attemptsBefore, message);
+      return 'failed';
+    }
     logLine(`${label} session=${entry.sessionId} status=failed error=${message.slice(0, 300)} project=${entry.project}`);
     // The entry stays for --sweep to retry, its attempt already counted, unless
     // that was the last one. A rewritten one is left as it is: the failure
@@ -1690,6 +1829,35 @@ async function runEntry(
       }
     }
     return 'failed';
+  }
+}
+
+/**
+ * A run that failed in a model call. The attempt counted at its start is given
+ * back and a count of its own goes up; the retry delay applies as after any
+ * failure. A rewritten entry is left as it is.
+ */
+function modelFailed(
+  sessionId: string,
+  entry: QueueEntry,
+  bytes: Buffer,
+  label: string,
+  attemptsBefore: number | undefined,
+  message: string,
+): void {
+  const cause = message.replace(/\s+/g, ' ').slice(0, 200);
+  logLine(`${label} session=${entry.sessionId} status=failed error=model-unavailable ${cause} project=${entry.project}`);
+  if (!entryUnchanged(sessionId, bytes)) return;
+
+  const next: QueueEntry = { ...entry, attempts: attemptsBefore, modelFailures: (entry.modelFailures ?? 0) + 1 };
+  try {
+    if (next.modelFailures! >= MAX_MODEL_FAILURES) {
+      setAside(sessionId, next, label, `model unavailable in ${next.modelFailures} runs: ${cause}`);
+    } else {
+      writeWhole(queuePath(sessionId), JSON.stringify(next));
+    }
+  } catch (err) {
+    log.warn('could not record the model failure', { sessionId, error: err instanceof Error ? err.message : err });
   }
 }
 
@@ -1708,8 +1876,13 @@ async function sweep(skipSessionId?: string): Promise<void> {
 
     const entry = readQueueEntry(sessionId);
     if (!entry) {
-      // Finished by another extractor since the listing: nothing to remove.
-      if (!existsSync(join(QUEUE_DIR, name))) continue;
+      // Finished by another extractor since the listing: nothing to remove. A
+      // young one is left, unlogged: it may be still being written.
+      try {
+        if (Date.now() - statSync(join(QUEUE_DIR, name)).mtimeMs < UNPARSEABLE_GRACE_MS) continue;
+      } catch {
+        continue;
+      }
       log.warn('removing unparseable queue entry', { name });
       rmSync(join(QUEUE_DIR, name), { force: true });
       continue;
@@ -1787,6 +1960,9 @@ function pruneFiles(): void {
  * a month dead will never be re-processed — its transcript is what it is — so the
  * file is pure residue after that.
  *
+ * One whose session still has an entry in queue/ or queue/failed/ is kept however
+ * old: without it, running that entry would extract the session from its start.
+ *
  * Entirely best-effort: this is housekeeping, and nothing about it is worth
  * failing an extraction run over.
  */
@@ -1799,12 +1975,20 @@ function pruneOldState(): void {
   }
 
   const cutoff = Date.now() - STATE_RETENTION_MS;
+  // State files and queue entries are both named <session>.json.
+  const waiting = new Set([QUEUE_DIR, FAILED_DIR].flatMap((dir) => {
+    try {
+      return readdirSync(dir);
+    } catch {
+      return [];
+    }
+  }));
   let removed = 0;
 
   for (const name of names) {
     const path = join(STATE_DIR, name);
     try {
-      if (statSync(path).mtimeMs < cutoff) {
+      if (statSync(path).mtimeMs < cutoff && !waiting.has(name)) {
         rmSync(path, { force: true });
         removed++;
       }

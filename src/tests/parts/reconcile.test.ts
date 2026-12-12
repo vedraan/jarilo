@@ -100,10 +100,11 @@ export default async function (kit: TestKit): Promise<void> {
     /** The ids whose payload differs between two snapshots, sorted. */
     const changed = (a: Map<string, Payload>, b: Map<string, Payload>) =>
       [...new Set([...a.keys(), ...b.keys()])].filter((id) => text(a.get(id)) !== text(b.get(id))).sort();
-    /** Exactly these records became state and short, and nothing else anywhere moved. */
+    /** Exactly these records became state and short, fading from now, and nothing else anywhere moved. */
     const onlyMarked = (before: Map<string, Payload>, after: Map<string, Payload>, ids: string[]) =>
       changed(before, after).join() === [...ids].sort().join()
-      && ids.every((id) => text(after.get(id)) === text({ ...before.get(id), state: true, tier: 'short' }));
+      && ids.every((id) => text(after.get(id))
+        === text({ ...before.get(id), state: true, tier: 'short', lastAccessed: after.get(id)?.lastAccessed }));
 
     // ── The command and its stand-in model ──
     const root = join(kit.fixtureDir, 'reconcile-part');
@@ -140,6 +141,11 @@ process.stdout.write(JSON.parse(readFileSync(${JSON.stringify(planFile)}, 'utf8'
       };
     };
     const picks = (...numbers: unknown[]) => JSON.stringify({ state: numbers });
+    /** A run that writes its file, then --apply of that file. */
+    const runAndApply = (plan: string[], ...args: string[]) => {
+      const listed = run(plan, ...args);
+      return { listed, applied: run([], '--apply', /Written to (\S+)/.exec(listed.out)?.[1] ?? 'no-file') };
+    };
     const file = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : '');
     const logged = () => file(join(home, 'pipeline.log')).split('\n').filter((line) => line.includes(' reconcile '));
 
@@ -172,16 +178,16 @@ process.stdout.write(JSON.parse(readFileSync(${JSON.stringify(planFile)}, 'utf8'
       'an unknown argument is refused before any call');
 
     // ── --apply, with a batch that fails and numbers that are not the batch's ──
-    const broken = run(['I would rather talk about it.', picks(1, 2, 99, 0, -1, '3', 31)], '--apply');
+    const { listed: broken, applied: brokenApplied } = runAndApply(['I would rather talk about it.', picks(1, 2, 99, 0, -1, '3', 31)]);
     const afterBroken = await snapshot();
     assert(broken.status === 1 && broken.prompts.length === 2 && broken.out.includes('Call 1 of 2 failed, 30 record(s) skipped'),
       `a batch whose answer is not JSON is reported, and the next is still asked (status ${broken.status})`);
-    assert(onlyMarked(start, afterBroken, [facts[30].id, facts[31].id]),
+    assert(brokenApplied.status === 0 && brokenApplied.prompts.length === 0 && onlyMarked(start, afterBroken, [facts[30].id, facts[31].id]),
       `with --apply the picked records get state and the short tier and are otherwise identical; the others, and numbers not in the batch, change nothing (${changed(start, afterBroken).length} changed)`);
-    assert(logged().length === 1 && logged()[0].endsWith(' reconcile considered=33 picked=2 applied=2 calls=2 failed=1 private_left_out=2'),
+    assert(logged().length === 1 && logged()[0].endsWith(' reconcile considered=33 picked=2 applied=2 skipped=0 calls=2 failed=1 private_left_out=2'),
       `one line of counts in pipeline.log (${logged().join(' | ')})`);
 
-    const rest = run([picks(1, 3), picks()], '--apply');
+    const { listed: rest } = runAndApply([picks(1, 3), picks()]);
     const afterRest = await snapshot();
     assert(rest.status === 0 && rest.out.includes('31 record(s) to consider') && rest.prompts.length === 2
       && !rest.prompts.join().includes(facts[30].content) && !rest.prompts.join().includes(facts[31].content),
@@ -198,7 +204,7 @@ process.stdout.write(JSON.parse(readFileSync(${JSON.stringify(planFile)}, 'utf8'
       'a record also tagged with a private project is left out unless that project is the one named');
 
     // ── a private project, named ──
-    const named = run([picks(1, 2)], '--project', PRIVATE, '--apply');
+    const { listed: named } = runAndApply([picks(1, 2)], '--project', PRIVATE);
     const afterNamed = await snapshot();
     const namedAsked = named.prompts.join('\n');
     assert(named.status === 0 && named.out.includes('2 record(s) to consider') && namedAsked.includes(hidden.content)
@@ -207,13 +213,13 @@ process.stdout.write(JSON.parse(readFileSync(${JSON.stringify(planFile)}, 'utf8'
       `--project ${PRIVATE} considers that project's records, and only those`);
     assert(onlyMarked(afterRest, afterNamed, [hidden.id, both.id]), 'and marks them');
 
-    const again = run([picks(1, 2)], '--project', PRIVATE, '--apply');
+    const again = run([picks(1, 2)], '--project', PRIVATE);
     assert(again.status === 0 && again.prompts.length === 0 && again.out.includes('About to make 0 model call(s).')
       && again.out.includes('Picked as state: 0 of 0') && changed(afterNamed, await snapshot()).length === 0,
       'a second run picks nothing and asks nothing');
 
     const written = `${file(log)}\n${file(join(home, 'pipeline.log'))}`;
-    assert(logged().length === 4 && !written.includes('recnote-'),
+    assert(logged().length === 3 && !written.includes('recnote-'),
       'no record text reaches jarilo.log, at debug level, or pipeline.log');
   } finally {
     const left = (await as(() => db.scrollAll({ with_payload: ['owner'], limit: 200 })))

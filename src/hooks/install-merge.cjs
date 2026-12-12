@@ -230,7 +230,15 @@ function writeWhole(path, text) {
   }
   const tmp = target + ".jarilo-" + process.pid + ".tmp";
   try {
-    writeFlushed(tmp, text, mode);
+    try {
+      writeFlushed(tmp, text, mode);
+    } catch (err) {
+      // A writable file in a directory that takes no new one: written in place,
+      // as the plain write would have.
+      if (err.code !== "EACCES" && err.code !== "EROFS") throw err;
+      writeFlushed(target, text);
+      return;
+    }
     try {
       renameSync(tmp, target);
     } catch (err) {

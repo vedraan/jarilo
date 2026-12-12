@@ -20,7 +20,7 @@ import { storeLink, pruneWeakLinks } from '../cache/redis.js';
 import { domainConditions, writtenTags } from '../scope.js';
 import { GOAL_TAGS, isGoalTagged, type Memory, type MemoryOrigin, type MemoryTier, type SessionSentiment } from '../types/memory.js';
 import { createLogger } from '../logger.js';
-import { AUTO_LINK_SIMILARITY } from '../types/memory.js';
+import { AUTO_LINK_SIMILARITY, DUPLICATE_SIMILARITY } from '../types/memory.js';
 
 const log = createLogger('consolidation');
 
@@ -78,6 +78,12 @@ export interface ConsolidationInput {
    * ever replaced. Undefined compares with everything.
    */
   visibleTo?: string | null;
+  /**
+   * The text of external memories this run retired. A memory that is not external
+   * and reads like one of them is stored external, replacing nothing: the check
+   * against external records sees active ones only.
+   */
+  retiredExternal?: string[];
 }
 
 /**
@@ -92,7 +98,9 @@ export interface ConsolidationInput {
  *
  * If a session summary is provided, an episode is created linking all stored facts.
  *
- * Then run promote (all sessions) → prune (all memories), sequentially.
+ * Then run promote (all sessions) → prune (all memories), sequentially. A failure
+ * there is warned about and does not fail the call: by then the memories are
+ * stored, and a caller that retried would store them again.
  *
  * @returns Counts of stored (and of those, state facts), promoted, pruned, and
  *   whether an episode was created; the ids of what was stored; and `converted`,
@@ -121,6 +129,8 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
   let converted = 0;
   const storedMemoryIds: string[] = [];
   const storedEmbeddings: Map<string, number[]> = new Map();
+  const retiredEmbeddings: number[][] = [];
+  for (const content of input.retiredExternal ?? []) retiredEmbeddings.push(await embed(content, 'document'));
 
   for (const mem of memories) {
     // Embed once — reused for both the dedup check and the store call
@@ -201,7 +211,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
           supersedes = [mine.memory.id];
           origin = 'external';
           replaced = mine.memory;
-        } else if (outside) {
+        } else if (outside || retiredEmbeddings.some((r) => cosineSimilarity(r, embedding) >= DUPLICATE_SIMILARITY)) {
           origin = 'external';
         } else if (state) {
           // Last, the newer state replaces the older, whether or not the wording
@@ -306,15 +316,23 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     episodeId = episode.id;
   }
 
-  // Phase 3: Promote eligible memories across ALL sessions.
-  // Uses '*' instead of sessionId because memories from older sessions
-  // may now meet promotion criteria (e.g., accumulated enough accesses).
-  const promoted = await promoteMemories('*');
+  // Phases 3 and 4 are housekeeping over what was stored before, and everything
+  // of this call is stored by now.
+  let promoted = 0;
+  let pruned = 0;
+  try {
+    // Phase 3: Promote eligible memories across ALL sessions.
+    // Uses '*' instead of sessionId because memories from older sessions
+    // may now meet promotion criteria (e.g., accumulated enough accesses).
+    promoted = await promoteMemories('*');
 
-  // Phase 4: Prune dead memories and weak links. MUST run after promote —
-  // the rescue path can save a memory by promoting it to a slower-decay tier.
-  const pruned = await pruneMemories();
-  await pruneWeakLinks();
+    // Phase 4: Prune dead memories and weak links. MUST run after promote —
+    // the rescue path can save a memory by promoting it to a slower-decay tier.
+    pruned = await pruneMemories();
+    await pruneWeakLinks();
+  } catch (err) {
+    log.warn('housekeeping after consolidation failed', { sessionId, error: err instanceof Error ? err.message : err });
+  }
 
   log.info('consolidation complete', { sessionId, stored, converted, promoted, pruned, autoLinked, episodeId });
   return { stored, stateStored, promoted, pruned, episodeId, storedIds: storedMemoryIds, converted };

@@ -37,7 +37,8 @@ export default async function (kit: TestKit): Promise<void> {
     'if [ -n "$QC_SEEN" ]; then cp "$QC_ENTRY" "$QC_SEEN"; fi',
     'if [ -n "$QC_GROW" ]; then cat "$QC_TURNS" >> "$QC_GROW"; printf \' \' >> "$QC_ENTRY"; fi',
     'if [ -n "$QC_SLEEP" ]; then sleep "$QC_SLEEP"; fi',
-    'if [ -n "$QC_FAIL" ]; then echo "stand-in failure" >&2; exit 7; fi',
+    // An answer that cannot be parsed: a failure that uses up an attempt, which a failed model CALL does not.
+    `if [ -n "$QC_FAIL" ]; then echo 'stand-in failure'; exit 0; fi`,
     'case "$prompt" in',
     `  *quokka-tail*) printf '%s\\n' '${answer(FACT_TAIL)}' ;;`,
     `  *quokka-head*) printf '%s\\n' '${answer(FACT_HEAD)}' ;;`,
@@ -213,7 +214,7 @@ export default async function (kit: TestKit): Promise<void> {
   const fourth = entry(retry).attempts;
   backdate(31);
   await run(['--sweep'], failing);
-  const abandoned = logged(retry, / sweep session=\S+ status=abandoned attempts=5 error=.*stand-in failure.* project=qclaims$/);
+  const abandoned = logged(retry, / sweep session=\S+ status=abandoned attempts=5 error=.*no JSON object.* project=qclaims$/);
   kit.assert(fourth === 4 && !existsSync(entryFile(retry)) && existsSync(failedFile(retry)) && abandoned.length === 1,
     `the fifth failure moves the entry to queue/failed/ and logs status=abandoned attempts=5 (after four: ${String(fourth)})`);
   const modeOf = (path: string) => (existsSync(path) ? (statSync(path).mode & 0o777).toString(8) : 'missing');

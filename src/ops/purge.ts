@@ -25,13 +25,14 @@
 
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isMain } from '../is-main.js';
 import { db } from '../memory/db.js';
 import { isGoalTagged, isPatternTagged, oneLine, type MemoryOrigin } from '../types/memory.js';
-import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
+import { configuredOwner, currentOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { copiesOfPurged, followPublished, unshareMemory } from '../memory/team.js';
 import { loadUsers, strictWhenShared } from '../identity.js';
+import { claimIsLive } from '../pipeline/extract.js';
 import { getIncomingLinks, getOutgoingLinks, getRedis, LINK_IN_PREFIX, LINK_OUT_PREFIX, LINK_PREFIX, PREFIX as CACHE_PREFIX } from '../cache/redis.js';
 
 export interface SessionMemory {
@@ -161,6 +162,14 @@ async function restorableBy(sessionId: string, doomed: SessionMemory[], external
     }
   }
 
+  // Not what a memory that survives this purge had replaced as well: it stays retired.
+  if (back.size) {
+    const holders = await scrollAll([{ key: 'supersedes', match: { any: [...back.keys()] } }]);
+    for (const holder of holders.map(toSessionMemory)) {
+      if (!doomedIds.has(holder.id)) for (const id of holder.supersedes) back.delete(id);
+    }
+  }
+
   const retired = (await scrollAll([{ key: 'invalidatedBy', match: { value: sessionId } }])).filter((point) => {
     const record = toSessionMemory(point);
     return !record.active && !record.protected && !doomedIds.has(record.id)
@@ -211,6 +220,7 @@ export async function purgeSession(
   /** How many of those were found by the session alone, not from a record deleted here. */
   withdrawnBySession: number;
 }> {
+  assertPurgeableSession(sessionId, currentOwner());
   const all = await memoriesOfSession(sessionId);
   const externalOnly = opts.externalOnly === true;
   const doomed = doomedBy(all, externalOnly);
@@ -255,6 +265,17 @@ export async function purgeSession(
 
 /** A removal that is refused, with the reason the operator is told. */
 export class PurgeRefusal extends Error {}
+
+/**
+ * Every record of the team space carries the session id `published`, so a purge
+ * by session there would take the whole space with it.
+ */
+function assertPurgeableSession(sessionId: string | undefined, owner: string | undefined): void {
+  if (owner === TEAM_OWNER || sessionId === 'published') {
+    throw new PurgeRefusal(`${TEAM_OWNER} is the team space, and every record in it carries the session id "published": `
+      + 'it is not purged by session. Withdraw a record with: npm run team -- withdraw <id>. Nothing was changed.');
+  }
+}
 
 export interface OwnerPurge {
   facts: number;
@@ -308,7 +329,7 @@ async function removeTraces(ids: string[]): Promise<number> {
  * session's entry names Claude Code's own file, which is not ours to delete.
  * An entry with no owner is the configured owner's, who is never removed.
  */
-function queuedFor(owner: string): Array<{ entry: string; upload?: string }> {
+function queuedFor(owner: string): Array<{ entry: string; claim: string; upload?: string }> {
   const home = process.env.JARILO_HOME || join(homedir(), '.jarilo');
   const queueDir = join(home, 'queue');
   const ingestDir = resolve(home, 'ingest');
@@ -320,7 +341,7 @@ function queuedFor(owner: string): Array<{ entry: string; upload?: string }> {
       throw err;
     }
   });
-  const found: Array<{ entry: string; upload?: string }> = [];
+  const found: Array<{ entry: string; claim: string; upload?: string }> = [];
   for (const entry of entries) {
     let parsed: { owner?: unknown; transcriptPath?: unknown } | null;
     try {
@@ -330,7 +351,9 @@ function queuedFor(owner: string): Array<{ entry: string; upload?: string }> {
     }
     if (parsed?.owner !== owner) continue;
     const path = typeof parsed.transcriptPath === 'string' ? resolve(parsed.transcriptPath) : '';
-    found.push({ entry, ...(path && dirname(path) === ingestDir ? { upload: path } : {}) });
+    // A run claims its session in queue/, whichever directory the entry is in.
+    const claim = join(queueDir, `${basename(entry, '.json')}.claim`);
+    found.push({ entry, claim, ...(path && dirname(path) === ingestDir ? { upload: path } : {}) });
   }
   return found;
 }
@@ -342,7 +365,8 @@ function queuedFor(owner: string): Array<{ entry: string; upload?: string }> {
  * What the removed records had superseded is not restored: it goes too.
  *
  * @throws PurgeRefusal for the configured owner, the team space, and an owner
- *   who still has a token on record. Nothing is changed.
+ *   who still has a token on record, and — with `delete` — while a run holds one
+ *   of this owner's queued sessions. Nothing is changed.
  */
 export async function purgeOwner(owner: string, opts: { delete?: boolean } = {}): Promise<OwnerPurge> {
   assertRemovable(owner);
@@ -376,6 +400,11 @@ export async function purgeOwner(owner: string, opts: { delete?: boolean } = {})
     else result.facts++;
   }
   if (!opts.delete) return result;
+  // A run in progress would store under this owner again after the removal.
+  if (waiting.some(({ claim }) => claimIsLive(claim))) {
+    throw new PurgeRefusal(`A run is processing a queued session of "${owner}" right now. `
+      + 'Try again when that run has finished. Nothing was changed.');
+  }
 
   // The queue first: a sweep that ran meanwhile would store these sessions
   // under the removed id again.
@@ -429,6 +458,15 @@ if (isMain(import.meta.url)) {
   if (!owner && process.env.JARILO_REQUIRE_OWNER_CONTEXT === '1') {
     console.error('This store is shared by several people: say whose records with --owner <id>.');
     process.exit(2);
+  }
+  // Said before anything is read: the listing of such a session is refused too.
+  if (!args.includes('--all')) {
+    try {
+      assertPurgeableSession(sessionId, owner);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
   }
   // In a store several people share, the operator names whose records to act on.
   const scoped = <T>(fn: () => Promise<T>): Promise<T> => (owner ? runAsOwner(owner, fn) : fn());

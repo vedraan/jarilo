@@ -96,12 +96,13 @@ export interface TranscriptSlice {
   externalText: string;
   /**
    * Memories the session saved itself, through memory_save or memory_consolidate,
-   * within the lines read: each id the tool answered with, and whether the call was made after
+   * within the lines read: each id the tool answered with — `episode` when it names the episode
+   * a memory_consolidate call created — and whether the call was made after
    * the session read something the user was never shown — a page, another
    * tool, another session. A paste does not count here: the user chose that
    * text and typed the request around it.
    */
-  toolWrites: Array<{ id: string; external: boolean }>;
+  toolWrites: Array<{ id: string; external: boolean; episode?: true }>;
   /**
    * Pattern names that were signalled within the kept slice, in order, one
    * per signal note. The allowlist for the extractor's patternOutcomes: a name
@@ -248,13 +249,14 @@ const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const SAVED_ID = new RegExp(`^Memory saved: (${UUID})\\b`);
 const CONSOLIDATED = 'Consolidation complete: ';
 const STORED_LINE = new RegExp(`^Stored: (${UUID})$`, 'gm');
+const EPISODE_LINE = new RegExp(`^Episode: (${UUID})$`, 'gm');
 
 /**
  * The ids a write tool's result answered with. Only the exact shapes count, and
  * each only for its own tool: a result that opens as that tool's success does.
  * A near-duplicate notice names a memory too — the one that was NOT written.
  */
-function writtenIds(content: unknown): Record<WriteTool, string[]> {
+function writtenIds(content: unknown): Record<WriteTool, string[]> & { episodes: string[] } {
   const text = (typeof content === 'string'
     ? content
     : Array.isArray(content)
@@ -265,9 +267,11 @@ function writtenIds(content: unknown): Record<WriteTool, string[]> {
           .join('\n')
       : '').trim();
   const saved = SAVED_ID.exec(text)?.[1];
+  const lines = (shape: RegExp) => (text.startsWith(CONSOLIDATED) ? [...text.matchAll(shape)].map((m) => m[1]) : []);
   return {
     save: saved ? [saved] : [],
-    consolidate: text.startsWith(CONSOLIDATED) ? [...text.matchAll(STORED_LINE)].map((m) => m[1]) : [],
+    consolidate: lines(STORED_LINE),
+    episodes: lines(EPISODE_LINE),
   };
 }
 
@@ -280,7 +284,7 @@ function extractText(content: unknown): {
   /** The memory_save and memory_consolidate calls in this message. */
   writeCalls: Array<{ id: string; tool: WriteTool }>;
   /** What the tool results in this message name, should they answer such a call. */
-  results: Array<{ toolUseId: string; ids: Record<WriteTool, string[]> }>;
+  results: Array<{ toolUseId: string; ids: ReturnType<typeof writtenIds> }>;
 } {
   if (typeof content === 'string') {
     return { text: content, toolNames: [], externalCall: false, hasToolResult: false, writeCalls: [], results: [] };
@@ -292,7 +296,7 @@ function extractText(content: unknown): {
   const parts: string[] = [];
   const toolNames: string[] = [];
   const writeCalls: Array<{ id: string; tool: WriteTool }> = [];
-  const results: Array<{ toolUseId: string; ids: Record<WriteTool, string[]> }> = [];
+  const results: Array<{ toolUseId: string; ids: ReturnType<typeof writtenIds> }> = [];
   let externalCall = false;
   let hasToolResult = false;
 
@@ -418,6 +422,9 @@ export function sliceTranscript(path: string, afterLine = 0): TranscriptSlice {
       const call = writeCalls.get(toolUseId);
       if (!call || !emit) continue;
       for (const id of ids[call.tool]) toolWrites.push({ id, external: call.external });
+      if (call.tool === 'consolidate') {
+        for (const id of ids.episodes) toolWrites.push({ id, external: call.external, episode: true });
+      }
     }
 
     let cleaned = stripSystemReminders(text);

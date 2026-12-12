@@ -138,7 +138,10 @@ esac
 # gated on $JARILO_HOME being writable, which is a write-path concern.
 mkdir -p "$QUEUE_DIR" 2>/dev/null || { log_hook "skipped: no queue dir session=$SESSION_ID"; exit 0; }
 
+# Written under a name a sweep does not read as an entry (it reads *.json), then
+# renamed into place: a sweep must never find the entry half written.
 QUEUE_FILE="$QUEUE_DIR/$SESSION_ID.json"
+QUEUE_TMP="$QUEUE_FILE.$$.tmp"
 jq -n \
   --arg sessionId "$SESSION_ID" \
   --arg transcriptPath "$TRANSCRIPT" \
@@ -146,7 +149,8 @@ jq -n \
   --arg project "$PROJECT" \
   --arg enqueuedAt "$(date -Iseconds)" \
   '{sessionId: $sessionId, transcriptPath: $transcriptPath, cwd: $cwd, project: $project, enqueuedAt: $enqueuedAt}' \
-  >"$QUEUE_FILE" 2>/dev/null || { log_hook "skipped: could not write queue entry session=$SESSION_ID"; exit 0; }
+  >"$QUEUE_TMP" 2>/dev/null && mv -f "$QUEUE_TMP" "$QUEUE_FILE" 2>/dev/null \
+  || { rm -f "$QUEUE_TMP" 2>/dev/null; log_hook "skipped: could not write queue entry session=$SESSION_ID"; exit 0; }
 
 if ! command -v node >/dev/null 2>&1; then
   log_hook "queued only: node not installed session=$SESSION_ID"

@@ -696,9 +696,11 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
           type: 'text' as const,
           text: `Consolidation complete: ${result.stored} stored, ${result.promoted} promoted, ${result.pruned} pruned${episodeMsg}.`
             + (named.leftOut ? ` ${named.leftOut} named id(s) were not replaced: not found in this project.` : '')
-            // One line per memory, in this exact shape: the transcript slicer
-            // reads them, and the pipeline then attributes each like a save.
-            + result.storedIds.map((id) => `\nStored: ${id}`).join(''),
+            // One line per memory, and one for the episode, in these exact shapes:
+            // the transcript slicer reads them, and the pipeline then attributes
+            // each like a save.
+            + result.storedIds.map((id) => `\nStored: ${id}`).join('')
+            + (result.episodeId ? `\nEpisode: ${result.episodeId}` : ''),
         }],
       };
     },
