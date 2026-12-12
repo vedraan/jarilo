@@ -548,7 +548,7 @@ export async function storeMemory(input: {
     id: memory.id,
     tier: memory.tier,
     importance: memory.importance,
-    tags: memory.tags,
+    tags: { length: memory.tags.length, first: memory.tags.slice(0, 3).map((tag) => tag.slice(0, LOG_CONTENT_LIMIT)) },
     content: input.redactLog ? '[redacted]' : memory.content.slice(0, LOG_CONTENT_LIMIT),
   });
   return memory;
@@ -656,7 +656,7 @@ export async function storeEpisode(input: {
 
   log.info('episode stored', {
     id: episode.id,
-    sessionId: episode.sessionId,
+    sessionId: episode.sessionId.slice(0, LOG_CONTENT_LIMIT),
     sentiment: episode.sentiment,
     memoryCount: episode.memoryIds.length,
     linksCreated: episode.memoryIds.length,

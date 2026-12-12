@@ -5,7 +5,7 @@
 //   npm run reconcile -- --project <name>          only records tagged project:<name>
 //   npm run reconcile -- --older-than <days>       only records written before that (default 7)
 //   npm run reconcile -- --apply <file>            mark exactly the records in that file as state
-//   npm run reconcile -- --undo <file>             put back what --apply <file> changed
+//   npm run reconcile -- --undo <file>             put back what --apply <file> changed, where it is still state
 //
 // Extraction marks a fact about how things stand right now as `state`, and such
 // a fact fades in days. Facts of that kind written before the mark existed are
@@ -16,8 +16,13 @@
 // model picked, with the tier each has, to $JARILO_HOME/reconcile/<stamp>.json.
 // --apply calls no model, so what is applied is what was reviewed. It sets
 // `state`, the short tier and `lastAccessed` = now, by id, and notes in the file
-// what it changed. Nothing is deleted here: from then on the ordinary rules for
-// state apply, and they delete a state fact nothing restates.
+// what it changed, with the tier and `lastAccessed` each had. Nothing is deleted
+// here: from then on the ordinary rules for state apply, and they delete a state
+// fact nothing restates.
+//
+// --undo holds the file to the same rule: it changes only the owner's own plain
+// facts that are state now, to a tier that is one, and counts the rest as
+// skipped.
 //
 // The records of a PRIVATE project are sent to the model only when --project
 // names that project.
@@ -74,6 +79,8 @@ interface Candidate {
 interface Picked {
   id: string;
   tier: string;
+  /** Noted by --apply, for --undo to put back. */
+  lastAccessed?: string;
 }
 
 /** What a run without --apply writes, and --apply and --undo read. */
@@ -118,13 +125,18 @@ function parseArgs(args: string[]): Options | null {
 const tagsOf = (p: Record<string, unknown>): string[] =>
   (Array.isArray(p.tags) ? p.tags.filter((t): t is string => typeof t === 'string') : []);
 
-/** An active plain fact of the owner's own words that is not state yet. */
-function isPlainFact(p: Record<string, unknown>): boolean {
+/** An active plain fact of the owner's own words, state or not. */
+function isOwnFact(p: Record<string, unknown>): boolean {
   const tags = tagsOf(p);
   if (!(Number(p.confidence ?? 0) > 0)) return false;
   if (p.kind === 'episode' || isGoalTagged(tags) || isPatternTagged(tags)) return false;
-  return !(p.origin === 'external' || p.publishedBy || p.state === true);
+  return !(p.origin === 'external' || p.publishedBy);
 }
+
+/** One that is not state yet: what --apply may mark. */
+const isPlainFact = (p: Record<string, unknown>): boolean => isOwnFact(p) && p.state !== true;
+
+const isTier = (tier: string): boolean => ['short', 'mid', 'long'].includes(tier);
 
 /**
  * The current owner's active plain facts that were written long enough ago and
@@ -208,13 +220,17 @@ function writeReviewed(reviewed: Reviewed): string {
   return path;
 }
 
-/** @throws when the file is not one a run of this command wrote. */
-function readReviewed(path: string): Reviewed {
+/**
+ * @param undoing - Leave the tiers noted under `applied` to --undo, which skips
+ *   and counts a record whose tier is not one.
+ * @throws when the file is not one a run of this command wrote.
+ */
+function readReviewed(path: string, undoing = false): Reviewed {
   const reviewed = JSON.parse(readFileSync(path, 'utf8')) as Partial<Reviewed> | null;
-  const isList = (list: unknown): boolean => Array.isArray(list) && list.every((r: Partial<Picked> | null) =>
+  const isList = (list: unknown, anyTier = false): boolean => Array.isArray(list) && list.every((r: Partial<Picked> | null) =>
     typeof r?.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r.id)
-    && typeof r.tier === 'string' && ['short', 'mid', 'long'].includes(r.tier));
-  if (!reviewed?.run || !isList(reviewed.records) || (reviewed.applied !== undefined && !isList(reviewed.applied))) {
+    && typeof r.tier === 'string' && (anyTier || isTier(r.tier)));
+  if (!reviewed?.run || !isList(reviewed.records) || (reviewed.applied !== undefined && !isList(reviewed.applied, undoing))) {
     throw new Error(`${path} is not a file written by npm run reconcile`);
   }
   return reviewed as Reviewed;
@@ -251,9 +267,12 @@ async function apply(path: string): Promise<number> {
   const reviewed = readReviewed(path);
   const now = await payloadsOf(reviewed.records.map((r) => r.id));
   // A record that has since been superseded, marked or removed is not the one that was reviewed.
-  const changed = reviewed.records
+  const changed: Picked[] = reviewed.records
     .filter((r) => isPlainFact(now.get(r.id) ?? {}))
-    .map((r) => ({ id: r.id, tier: String(now.get(r.id)!.tier) }));
+    .map((r) => {
+      const { tier, lastAccessed } = now.get(r.id)!;
+      return { id: r.id, tier: String(tier), ...(typeof lastAccessed === 'string' ? { lastAccessed } : {}) };
+    });
   const skipped = reviewed.records.length - changed.length;
 
   // Noted in the file BEFORE the store is changed: a run that stops half way can
@@ -277,7 +296,7 @@ async function apply(path: string): Promise<number> {
 }
 
 async function undo(path: string): Promise<number> {
-  const reviewed = readReviewed(path);
+  const reviewed = readReviewed(path, true);
   const applied = reviewed.applied ?? [];
   if (!applied.length) {
     console.log('Nothing in that file is applied: there is nothing to undo.');
@@ -285,15 +304,29 @@ async function undo(path: string): Promise<number> {
   }
   const now = await payloadsOf(applied.map((r) => r.id));
   const there = applied.filter((r) => now.has(r.id));
-  for (const tier of new Set(there.map((r) => r.tier))) {
-    // Setting a key to null removes it.
-    await setById(there.filter((r) => r.tier === tier).map((r) => r.id), { state: null, tier });
+  const back = there.filter((r) => isOwnFact(now.get(r.id)!) && now.get(r.id)!.state === true && isTier(r.tier));
+  // One call for the records that get the same values.
+  const groups = new Map<string, { payload: Record<string, unknown>; ids: string[] }>();
+  for (const r of back) {
+    // Setting a key to null removes it. A file from before `lastAccessed` was noted has none.
+    const payload = {
+      state: null,
+      tier: r.tier,
+      ...(Number.isFinite(Date.parse(r.lastAccessed ?? '')) ? { lastAccessed: r.lastAccessed } : {}),
+    };
+    const key = JSON.stringify(payload);
+    const group = groups.get(key) ?? { payload, ids: [] as string[] };
+    group.ids.push(r.id);
+    groups.set(key, group);
   }
+  for (const { payload, ids } of groups.values()) await setById(ids, payload);
   saveReviewed(path, { ...reviewed, applied: [] });
 
   const gone = applied.length - there.length;
-  console.log(`Put back the tier of ${there.length} record(s), no longer marked as state. Already gone: ${gone}.`);
-  logLine(`undone=${there.length} gone=${gone}`);
+  const skipped = there.length - back.length;
+  console.log(`Put back the tier of ${back.length} record(s), no longer marked as state. Already gone: ${gone}.`
+    + (skipped ? ` ${skipped} record(s) skipped: not a plain fact of yours that is state now, or no tier to restore.` : ''));
+  logLine(`undone=${back.length} gone=${gone} skipped=${skipped}`);
   return 0;
 }
 

@@ -423,6 +423,8 @@ async function testGateway(kit: TestKit, dir: string): Promise<void> {
 
     const load = { currentTask: 'what is planned', format: 'bundle' };
     const loaded = await call('memory_load', load, { 'X-Jarilo-Project': 'example-two' });
+    // Within five seconds of the write before it: it is written as the gateway exits.
+    await restart();
     kit.assert(!loaded.failed && entryOf('example-two')?.version === null,
       `a hook's memory_load without the header, asking for the bundle, is recorded as unversioned (${
         JSON.stringify(entryOf('example-two'))})`);
@@ -439,6 +441,7 @@ async function testGateway(kit: TestKit, dir: string): Promise<void> {
     await call('memory_load', load, { 'X-Jarilo-Cwd': '/home/someone/code/example-three', 'X-Jarilo-Hook-Version': '0.0.3' });
     await call('memory_load', { ...load, project: '/home/someone/a path' }, { 'X-Jarilo-Hook-Version': 'not a version /x' });
     await call('memory_search', { query: 'anything' }, { 'X-Jarilo-Project': 'example-four', 'X-Jarilo-Hook-Version': '0.0.4' });
+    await restart();
     kit.assert(entryOf('example-three')?.version === '0.0.3' && entryOf('unknown')?.version === null
       && !entryOf('example-four') && !read(clientsFile(gatewayHome)).includes('/home/'),
     `the project is the one the request resolved to, junk is not stored, and only memory_load counts (${
@@ -644,7 +647,7 @@ async function testDoctorCheck(kit: TestKit, dir: string): Promise<void> {
       recordClient('robin', 'example-open', '1.0.0', now),
       recordClient('robin', 'example-open', '2.0.0', now + 59_000),
       recordClient('alex', 'example-open', '1.0.0', now + 59_000),
-      recordClient('robin', 'example-open', '2.0.0', now + 61_000),
+      recordClient('robin', 'example-open', '2.0.0', now + 65_000),
     ];
     kit.assert(wrote.join(',') === 'true,false,true,true'
       && readClients(home).map((c) => `${c.owner}:${c.version}`).sort().join(',') === 'alex:1.0.0,robin:2.0.0',

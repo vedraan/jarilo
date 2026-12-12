@@ -93,6 +93,12 @@ const SWEEP_AGE_MS = 30 * 60 * 1000;
  */
 const UNPARSEABLE_GRACE_MS = 10 * 60 * 1000;
 
+/**
+ * How old a temporary file in the queue must be before a sweep removes it. A
+ * write-then-rename takes an instant: an older one's writer is gone.
+ */
+const ABANDONED_TEMPORARY_MS = 10 * 60 * 1000;
+
 /** How long a session's state file is kept before the sweep deletes it. */
 const STATE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -209,8 +215,9 @@ function logLine(line: string): void {
 // ─── Headless LLM calls ─────────────────────────────────────────────
 
 /**
- * The model call itself failed: it could not be started, exited non-zero or ran
- * out of time. A failure after the model answered is not this.
+ * The model call itself failed: it could not be started, exited non-zero or
+ * reported an error of its own. Running out of time is not this, nor is a
+ * failure after the model answered.
  */
 export class ModelCallError extends Error {}
 
@@ -305,7 +312,9 @@ export function runHeadless(prompt: string): Promise<string> {
 
     child.on('close', (code) => settle(() => {
       if (timedOut) {
-        reject(new ModelCallError(
+        // Not a ModelCallError: a slice the model never finishes is the entry's
+        // own trouble, so it uses one of the entry's attempts.
+        reject(new Error(
           `${cmd} exceeded JARILO_EXTRACT_TIMEOUT_MS (${EXTRACT_TIMEOUT_MS}ms) and was killed; ` +
           'the queue entry is left for --sweep to retry',
         ));
@@ -313,6 +322,11 @@ export function runHeadless(prompt: string): Promise<string> {
       }
       if (code !== 0) {
         reject(new ModelCallError(`${cmd} exited ${code}: ${stderr.slice(0, 500)}`));
+        return;
+      }
+      const failure = reportedError(stdout);
+      if (failure !== null) {
+        reject(new ModelCallError(`${cmd} reported an error: ${failure.slice(0, 500)}`));
         return;
       }
       resolve(stdout);
@@ -360,6 +374,20 @@ export function firstJsonObject(text: string): unknown {
   }
 
   throw new Error('unterminated JSON object in model output');
+}
+
+/**
+ * What the CLI says went wrong when it fails and still exits 0: its envelope,
+ * with `is_error: true`. Null for any other output.
+ */
+function reportedError(output: string): string | null {
+  try {
+    const envelope = firstJsonObject(output) as { is_error?: unknown; result?: unknown; subtype?: unknown };
+    if (envelope.is_error !== true) return null;
+    return String(envelope.result ?? envelope.subtype ?? 'no detail given');
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1431,6 +1459,12 @@ const CLAIM_LIVE_MS = 60 * 60 * 1000;
 /** How long a claim with nothing readable in it counts as one being written. */
 const CLAIM_WRITE_GRACE_MS = 60 * 1000;
 
+/**
+ * A takeover right is held for an instant. One dated longer ago than this was
+ * left by a run that was killed while it held it.
+ */
+const TAKEOVER_STALE_MS = 60 * 1000;
+
 /** Runs that did not finish, after which an entry is set aside. */
 const MAX_ATTEMPTS = 5;
 
@@ -1498,17 +1532,56 @@ function createExclusive(path: string, text: string): boolean {
   }
 }
 
+/** How long ago a file was written, in ms; null when it cannot be asked. */
+function ageOf(path: string): number | null {
+  try {
+    return Date.now() - statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Take the takeover right at `lock` by writing `text` there. False when another
+ * process holds it.
+ *
+ * A stale one is written over where it lies, not removed and created again: of
+ * two processes doing that, the second removes the first's new one. The right to
+ * write over it is taken with `wx` on a path of its own, and the lock is looked
+ * at again under that.
+ */
+function takeRight(lock: string, text: string): boolean {
+  if (createExclusive(lock, text)) return true;
+  const stale = () => (ageOf(lock) ?? 0) > TAKEOVER_STALE_MS;
+  if (!stale()) return false;
+  const breaker = `${lock}.break`;
+  if (!createExclusive(breaker, claimText())) return false;
+  try {
+    // Released meanwhile: whoever creates it first has it.
+    if (!existsSync(lock)) return createExclusive(lock, text);
+    if (!stale()) return false;
+    writeFileSync(lock, text);
+    return true;
+  } finally {
+    rmSync(breaker, { force: true });
+  }
+}
+
 /**
  * Run `fn` holding the right to rewrite or remove somebody else's claim. False,
  * without running it, when another process holds that right.
  */
 function underTakeover(claim: string, fn: () => boolean): boolean {
   const lock = `${claim}.takeover`;
-  if (!createExclusive(lock, claimText())) return false;
+  const text = claimText(randomUUID());
+  if (!takeRight(lock, text)) return false;
   try {
     return fn();
   } finally {
-    rmSync(lock, { force: true });
+    // Only its own: a run suspended past the minute may find another's here.
+    let found: string | undefined;
+    try { found = readFileSync(lock, 'utf8'); } catch { /* gone */ }
+    if (found === text) rmSync(lock, { force: true });
   }
 }
 
@@ -1549,15 +1622,18 @@ function holdsClaim(sessionId: string): boolean {
  *   nothing and leave the entry to whoever holds it.
  */
 function renewClaim(sessionId: string): void {
-  if (!holdsClaim(sessionId)) throw new ClaimLost('the claim on this entry was taken over');
+  const lost = () => new ClaimLost('the claim on this entry was taken over');
+  if (!holdsClaim(sessionId)) throw lost();
   const path = claimPath(sessionId);
   // Under the takeover right, so that this cannot write over one that is being
-  // taken over at this moment. Held by another, the claim keeps its old date.
-  underTakeover(path, () => {
+  // taken over at this moment. Held by another, that may be what is happening:
+  // the claim counts as lost, as it does when the look under it says so.
+  const renewed = underTakeover(path, () => {
     if (!holdsClaim(sessionId)) return false;
     writeWhole(path, claimText(claimTokens.get(sessionId)));
     return true;
   });
+  if (!renewed) throw lost();
 }
 
 /** Remove this process's claim — never one that has since been taken over. */
@@ -1565,7 +1641,10 @@ function releaseClaim(sessionId: string): void {
   if (holdsClaim(sessionId)) rmSync(claimPath(sessionId), { force: true });
 }
 
-/** What killed runs leave: a claim on no entry, or a takeover right never given back. */
+/**
+ * What killed runs leave: a claim on no entry, a takeover right never given
+ * back, or the temporary file of a write that was never renamed into place.
+ */
 function pruneDeadClaims(): void {
   let names: string[];
   try {
@@ -1578,8 +1657,15 @@ function pruneDeadClaims(): void {
     const path = join(QUEUE_DIR, name);
     try {
       if (name.endsWith('.claim.takeover')) {
-        // Held for an instant. One this old would block the takeover for ever.
-        if (Date.now() - statSync(path).mtimeMs > CLAIM_LIVE_MS) rmSync(path, { force: true });
+        // A stale one is cleared by whoever meets it. Under a live claim that is
+        // left to the claim's run: held here, the right to clear it could turn
+        // that run away at its renewal.
+        const claim = path.slice(0, -'.takeover'.length);
+        if ((ageOf(path) ?? 0) > TAKEOVER_STALE_MS && !claimIsLive(claim)) underTakeover(claim, () => true);
+      } else if (name.endsWith('.claim.takeover.break')) {
+        // Held for an instant too, with nothing above it to arbitrate who
+        // removes it: so only when it is very old.
+        if ((ageOf(path) ?? 0) > CLAIM_LIVE_MS) rmSync(path, { force: true });
       } else if (name.endsWith('.claim')) {
         const entry = queuePath(name.slice(0, -'.claim'.length));
         const dead = () => !existsSync(entry) && !claimIsLive(path);
@@ -1589,6 +1675,8 @@ function pruneDeadClaims(): void {
           rmSync(path, { force: true });
           return true;
         });
+      } else if (name.endsWith('.tmp')) {
+        if (Date.now() - statSync(path).mtimeMs > ABANDONED_TEMPORARY_MS) rmSync(path, { force: true });
       }
     } catch {
       // Vanished underneath us. Housekeeping, not our problem.

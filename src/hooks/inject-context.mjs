@@ -889,6 +889,24 @@ async function readResponse(res) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** The longest Retry-After, in seconds, that is waited for; and the one meant by none. */
+const MAX_RETRY_AFTER_S = 3;
+const DEFAULT_RETRY_AFTER_S = 2;
+
+/**
+ * How long to wait before asking a busy gateway again, in ms, or null when this
+ * answer is not to be retried: only a 429 or a 503 whose Retry-After is short.
+ * A longer one, or one that is not a number of seconds, is not waited for. The
+ * capture hook's rule.
+ */
+function retryDelay(res) {
+  if (res.status !== 429 && res.status !== 503) return null;
+  const header = (res.headers.get('retry-after') ?? '').trim();
+  if (header && !/^\d+$/.test(header)) return null;
+  const seconds = header ? Number(header) : DEFAULT_RETRY_AFTER_S;
+  return seconds <= MAX_RETRY_AFTER_S ? seconds * 1000 : null;
+}
+
 /**
  * Container sessions reach memory through the gateway, because the container has
  * no route to Qdrant and no copy of the repo.
@@ -910,33 +928,43 @@ async function fetchGateway(payload, query) {
   const cwd = gateway.project ? '' : cwdHeader(typeof payload?.cwd === 'string' ? payload.cwd : '');
   const version = hookVersion();
 
+  const ask = () => fetch(gateway.url, {
+    method: 'POST',
+    headers: {
+      Authorization: gateway.authorization,
+      'Content-Type': 'application/json',
+      // Both framings; parseRpcResponse handles whichever comes back.
+      Accept: 'application/json, text/event-stream',
+      ...(project ? { 'X-Jarilo-Project': project } : {}),
+      ...(cwd ? { 'X-Jarilo-Cwd': cwd } : {}),
+      ...(version ? { 'X-Jarilo-Hook-Version': version } : {}),
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'memory_load',
+        arguments: { currentTask: query, format: 'bundle', ...(project ? { project } : {}) },
+      },
+    }),
+    // A redirect is a failure and is never followed: the prompt, the project
+    // and possibly the token would go wherever it points.
+    redirect: 'error',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+
   let res;
   try {
-    res = await fetch(gateway.url, {
-      method: 'POST',
-      headers: {
-        Authorization: gateway.authorization,
-        'Content-Type': 'application/json',
-        // Both framings; parseRpcResponse handles whichever comes back.
-        Accept: 'application/json, text/event-stream',
-        ...(project ? { 'X-Jarilo-Project': project } : {}),
-        ...(cwd ? { 'X-Jarilo-Cwd': cwd } : {}),
-        ...(version ? { 'X-Jarilo-Hook-Version': version } : {}),
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: {
-          name: 'memory_load',
-          arguments: { currentTask: query, format: 'bundle', ...(project ? { project } : {}) },
-        },
-      }),
-      // A redirect is a failure and is never followed: the prompt, the project
-      // and possibly the token would go wherever it points.
-      redirect: 'error',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    res = await ask();
+    // A session half must not start without memory because a few calls happened
+    // to be in flight: a busy gateway is asked once more, within the same budget.
+    const wait = retryDelay(res);
+    if (wait !== null) {
+      await res.body?.cancel().catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      res = await ask();
+    }
   } catch (err) {
     // Connection refused, DNS, bridge down — all arrive as `TypeError: fetch
     // failed`. The gateway runs on the host, so this is not something a

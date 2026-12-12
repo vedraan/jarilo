@@ -118,7 +118,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
 }> {
   const { sessionId, memories } = input;
   log.info('consolidation started', {
-    sessionId,
+    sessionId: sessionId.slice(0, LOG_CONTENT_LIMIT),
     memoryCount: memories.length,
     hasEpisode: !!input.sessionSummary,
   });
@@ -331,10 +331,14 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     pruned = await pruneMemories();
     await pruneWeakLinks();
   } catch (err) {
-    log.warn('housekeeping after consolidation failed', { sessionId, error: err instanceof Error ? err.message : err });
+    log.warn('housekeeping after consolidation failed', {
+      sessionId: sessionId.slice(0, LOG_CONTENT_LIMIT), error: err instanceof Error ? err.message : err,
+    });
   }
 
-  log.info('consolidation complete', { sessionId, stored, converted, promoted, pruned, autoLinked, episodeId });
+  log.info('consolidation complete', {
+    sessionId: sessionId.slice(0, LOG_CONTENT_LIMIT), stored, converted, promoted, pruned, autoLinked, episodeId,
+  });
   return { stored, stateStored, promoted, pruned, episodeId, storedIds: storedMemoryIds, converted };
 }
 

@@ -146,7 +146,7 @@ function detectProject(defaultProject?: string): string {
  *
  * An explicit param that is not a project name (isProjectName) is ignored, as
  * an invalid header is: it would otherwise go into a tag and a log line as the
- * caller wrote it.
+ * caller wrote it. The empty string is the exception: it says "no project".
  *
  * Exported for testing.
  */
@@ -155,7 +155,7 @@ export function resolveProject(
   defaultProject: string | undefined,
 ): string {
   // A private project's name in another letter case is that project's name.
-  return declaredProjectName(isProjectName(explicit) ? explicit : detectProject(defaultProject));
+  return declaredProjectName(explicit === '' || isProjectName(explicit) ? explicit : detectProject(defaultProject));
 }
 
 /** The project of the session this server runs for, when it has a name that can stand in a tag. */

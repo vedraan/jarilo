@@ -13,7 +13,7 @@
 // log line. Neither is allowed to carry a separator or a traversal segment.
 
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { declaredProjectName } from '../scope.js';
 
 /**
@@ -173,8 +173,18 @@ export const clientsFile = (home: string = jariloHome()): string => join(home, '
 /** How long one client's entry stands before a request may rewrite it. */
 const CLIENT_WRITE_INTERVAL_MS = 60_000;
 
+/** How long, at the least, between two writes of clients.json. */
+const CLIENTS_FILE_INTERVAL_MS = 5_000;
+
 /** The most entries clients.json holds; past it the least recently seen are dropped. */
 export const MAX_CLIENTS = 500;
+
+/**
+ * The most of them one owner holds: that owner's least recently seen is dropped
+ * first. The project in an entry is the caller's word, so without this one token
+ * holder could push everyone else's entries out.
+ */
+export const MAX_CLIENTS_PER_OWNER = 50;
 
 /** The X-Jarilo-Hook-Version header, or null when it is absent or not a version. */
 export function hookVersionFrom(header: unknown): string | null {
@@ -203,17 +213,28 @@ export function readClients(home: string = jariloHome()): ClientSeen[] {
   });
 }
 
+/** One clients.json this process writes. */
+interface Book {
+  /** The one recorded longest ago first. */
+  entries: Map<string, ClientSeen>;
+  /** When a write was last tried. */
+  writtenAt: number;
+  /** Whether the entries hold a change the file does not. */
+  pending: boolean;
+  /** Set while a change waits for its write. */
+  timer?: NodeJS.Timeout;
+}
+
 /**
- * The entries of each clients.json this process writes, by path, the one
- * written longest ago first. Read from the file once; after that this is what
- * the file is written from.
+ * The entries of each clients.json this process writes, by path. Read from the
+ * file once; after that this is what the file is written from.
  */
-const books = new Map<string, Map<string, ClientSeen>>();
+const books = new Map<string, Book>();
 /** When a clients.json that could not be opened was last tried. */
 const unopened = new Map<string, number>();
 
 /** The entries for one home, or null while its file is not to be tried again. */
-function bookFor(home: string, now: number): Map<string, ClientSeen> | null {
+function bookFor(home: string, now: number): Book | null {
   const path = clientsFile(home);
   const known = books.get(path);
   if (known) return known;
@@ -233,15 +254,50 @@ function bookFor(home: string, now: number): Map<string, ClientSeen> | null {
     clients = [];
   }
   const seen = (c: ClientSeen): number => Date.parse(c.seenAt) || 0;
-  const book = new Map(clients.sort((a, b) => seen(a) - seen(b)).map((c) => [`${c.owner}\n${c.project}`, c]));
+  const entries = new Map(clients.sort((a, b) => seen(a) - seen(b)).map((c) => [`${c.owner}\n${c.project}`, c]));
+  const book: Book = { entries, writtenAt: -Infinity, pending: false };
   books.set(path, book);
   return book;
 }
 
+/** Write one book's file whole, renamed into place, readable by its owner only. */
+function writeBook(path: string, book: Book, now: number): void {
+  clearTimeout(book.timer);
+  book.timer = undefined;
+  // Dated before the write: one that fails is not tried again at once either.
+  book.writtenAt = now;
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(tmp, `${JSON.stringify({ clients: [...book.entries.values()] }, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (err) {
+    writeLater(path, book, CLIENTS_FILE_INTERVAL_MS);
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+  book.pending = false;
+}
+
+/** See that a waiting change is written `wait` ms from now, with no further call to bring it. */
+function writeLater(path: string, book: Book, wait: number): void {
+  // Unref'd: bookkeeping keeps no process alive.
+  book.timer ??= setTimeout(() => {
+    book.timer = undefined;
+    try {
+      writeBook(path, book, Date.now());
+    } catch {
+      // writeBook() has set the next try.
+    }
+  }, wait).unref();
+}
+
 /**
  * Put one client's request on record, at most once a minute — a rule answered
- * from memory, before the file is touched. Written whole and renamed into
- * place, readable by its owner only.
+ * from memory, before the file is touched. The file is written at most once in
+ * five seconds: a change made sooner waits in memory, and a timer writes it when
+ * the five seconds are up.
  *
  * @returns true when the file was written.
  * @throws when it cannot be written; the caller's request must not fail for it.
@@ -250,32 +306,41 @@ export function recordClient(owner: string, project: string, version: string | n
   const home = jariloHome();
   const book = bookFor(home, now);
   if (!book) return false;
+  const { entries } = book;
   const key = `${owner}\n${project}`;
-  const before = book.get(key);
+  const before = entries.get(key);
   const age = before ? now - Date.parse(before.seenAt) : NaN;
-  if (age >= 0 && age < CLIENT_WRITE_INTERVAL_MS) return false;
-
-  // Kept whether or not the write succeeds: a file that cannot be written is
-  // tried again for this client in a minute, not on its next request.
-  book.delete(key);
-  book.set(key, { owner, project, version, seenAt: new Date(now).toISOString() });
-  for (const oldest of book.keys()) {
-    if (book.size <= MAX_CLIENTS) break;
-    book.delete(oldest);
+  if (!(age >= 0 && age < CLIENT_WRITE_INTERVAL_MS)) {
+    entries.delete(key);
+    entries.set(key, { owner, project, version, seenAt: new Date(now).toISOString() });
+    const own = [...entries].filter(([, client]) => client.owner === owner);
+    for (const [oldest] of own.slice(0, Math.max(0, own.length - MAX_CLIENTS_PER_OWNER))) entries.delete(oldest);
+    for (const oldest of entries.keys()) {
+      if (entries.size <= MAX_CLIENTS) break;
+      entries.delete(oldest);
+    }
+    book.pending = true;
   }
-
-  mkdirSync(home, { recursive: true });
-  const path = clientsFile(home);
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmp, `${JSON.stringify({ clients: [...book.values()] }, null, 2)}\n`, { mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, path);
-  } catch (err) {
-    rmSync(tmp, { force: true });
-    throw err;
+  if (!book.pending) return false;
+  const since = now - book.writtenAt;
+  if (since >= 0 && since < CLIENTS_FILE_INTERVAL_MS) {
+    writeLater(clientsFile(home), book, CLIENTS_FILE_INTERVAL_MS - since);
+    return false;
   }
+  writeBook(clientsFile(home), book, now);
   return true;
+}
+
+/** Write what is still only in memory, for a process about to exit. Never throws. */
+export function flushClients(): void {
+  for (const [path, book] of books) {
+    if (!book.pending) continue;
+    try {
+      writeBook(path, book, Date.now());
+    } catch {
+      // Bookkeeping, and the process is leaving.
+    }
+  }
 }
 
 // ── what leaves this host, and what reaches its log ──────────────────
@@ -322,16 +387,23 @@ export function withoutHostPaths(text: string): string {
 export const REFUSALS_LOGGED_PER_MINUTE = 10;
 
 /**
- * The log of refused requests, for the whole gateway. Anyone who can reach the
- * port can be refused, as often as they like, so only so many a minute get a
+ * A log of refused requests of one kind (refusalBuckets()). Anyone who can reach
+ * the port can be refused, as often as they like, so only so many a minute get a
  * line of their own; the rest are counted, and the count is one line a minute
  * for as long as there is something to count.
  */
+export interface RefusalLog {
+  note(message: string, data: Record<string, unknown>): void;
+  flush(): void;
+}
+
 export function refusalLog(
   write: (message: string, data: Record<string, unknown>) => void,
   /** Milliseconds on a clock that does not go back. */
   clock: () => number = () => performance.now(),
-): { note(message: string, data: Record<string, unknown>): void; flush(): void } {
+  /** The line that gives the count of the rest. */
+  remainder = 'more requests were refused than are logged one by one',
+): RefusalLog {
   let began = -Infinity;
   let written = 0;
   let counted = 0;
@@ -339,7 +411,7 @@ export function refusalLog(
   const flush = (): void => {
     clearTimeout(timer);
     timer = undefined;
-    if (counted) write('more requests were refused than are logged one by one', { count: counted });
+    if (counted) write(remainder, { count: counted });
     counted = 0;
   };
   return {
@@ -359,6 +431,35 @@ export function refusalLog(
       timer ??= setTimeout(flush, began + 60_000 - now).unref();
     },
     flush,
+  };
+}
+
+/**
+ * The gateway's refusals by kind, each with its own lines a minute and its own
+ * count of the rest: ten knocks without a token a minute must not reduce a
+ * refused upload, which is a lost session, to a number.
+ */
+export function refusalBuckets(
+  log: {
+    warn(message: string, data: Record<string, unknown>): void;
+    error(message: string, data: Record<string, unknown>): void;
+  },
+  clock?: () => number,
+): { unauthenticated: RefusalLog; authenticated: RefusalLog; broken: RefusalLog; flush(): void } {
+  const warn = (message: string, data: Record<string, unknown>) => log.warn(message, data);
+  const unauthenticated = refusalLog(warn, clock,
+    'more unauthenticated requests were refused than are logged one by one');
+  const authenticated = refusalLog(warn, clock,
+    'more requests of authenticated callers were refused than are logged one by one');
+  const broken = refusalLog((message, data) => log.error(message, data), clock,
+    'authentication could not run more often than is logged one by one');
+  return {
+    unauthenticated,
+    authenticated,
+    broken,
+    flush() {
+      for (const bucket of [unauthenticated, authenticated, broken]) bucket.flush();
+    },
   };
 }
 

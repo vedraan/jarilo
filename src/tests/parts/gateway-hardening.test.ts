@@ -12,7 +12,7 @@ import { createServer } from 'node:net';
 import type { NetworkInterfaceInfo } from 'node:os';
 import { join, relative } from 'node:path';
 import {
-  clientsFile, cwdFromTarget, readClients, recordClient, refusalLog, sanitizeSessionId, withoutHostPaths,
+  clientsFile, cwdFromTarget, flushClients, readClients, recordClient, refusalLog, sanitizeSessionId, withoutHostPaths,
 } from '../../mcp/gateway-ingest.js';
 import { classifyBindAddress } from '../../mcp/gateway-listen.js';
 import { projectNameFromPath, resolveProject } from '../../mcp/server-core.js';
@@ -212,7 +212,7 @@ function testPure(kit: TestKit): void {
   kit.assert(written.length === 12, 'and with nothing left to count, nothing is written');
 
   const here = projectNameFromPath(process.cwd());
-  const ignored = ['bad name', '', '/home/x', 'a'.repeat(65), 'unknown'].map((value) => resolveProject(value, undefined));
+  const ignored = ['bad name', '/home/x', 'a'.repeat(65), 'unknown'].map((value) => resolveProject(value, undefined));
   kit.assert(ignored.every((name) => name === here) && resolveProject('webapp', undefined) === 'webapp',
     `a project argument that is no project name is ignored, on stdio too (${JSON.stringify(ignored)})`);
 }
@@ -231,10 +231,11 @@ function testClientRecords(kit: TestKit, dir: string): void {
     const again = recordClient('robin', 'example-one', '2.0.0', now + 1_000);
     kit.assert(!again && read(clientsFile(home)) === '{"clients":[]}',
       'within a minute the answer comes from memory: the file is not touched');
-    recordClient('robin', 'example-two', '1.0.0', now + 2_000);
+    recordClient('robin', 'example-two', '1.0.0', now + 6_000);
     kit.assert(readClients(home).map((c) => c.project).join() === 'example-one,example-two',
       'and the file is written from what is held, not read again');
-    for (let i = 0; i < 600; i += 1) recordClient('robin', `example-many-${i}`, null, now + 3_000 + i);
+    for (let i = 0; i < 600; i += 1) recordClient(`robin-${Math.floor(i / 50)}`, `example-many-${i}`, null, now + 7_000 + i);
+    flushClients();
     const kept = readClients(home);
     kit.assert(kept.length === 500 && kept[0].project === 'example-many-100' && kept.at(-1)?.project === 'example-many-599',
       `the file holds 500, the least recently seen dropped (${kept.length}, first ${kept[0]?.project})`);
@@ -475,7 +476,8 @@ async function testRequests(kit: TestKit, dir: string): Promise<void> {
     const file = clientsFile(gateway.home);
     let writes = 0;
     const watcher = watch(gateway.home, (_event, name) => { if (name === 'clients.json') writes += 1; });
-    const batch = JSON.stringify(Array.from({ length: 5_000 }, (_, i) => ({
+    // The most the SDK takes in one batch; a longer one is refused whole.
+    const batch = JSON.stringify(Array.from({ length: 100 }, (_, i) => ({
       jsonrpc: '2.0', id: i, method: 'tools/call',
       params: { name: 'memory_load', arguments: { currentTask: 'x', format: 'bundle', project: `example-arg-${i}` } },
     })));
@@ -485,7 +487,7 @@ async function testRequests(kit: TestKit, dir: string): Promise<void> {
     const entries = readClients(gateway.home);
     kit.assert(entries.filter((c) => c.project.startsWith('example-arg')).length === 0
       && entries.filter((c) => c.project === 'example-batch').length === 1 && writes <= 1,
-    `a batch of 5,000 loads naming 5,000 projects leaves the session's one entry and at most one write (${
+    `a batch of 100 loads naming 100 projects leaves the session's one entry and at most one write (${
       answered.status}, ${entries.length} entries, ${writes} writes)`);
 
     // ── H2, refused uploads ──
@@ -512,14 +514,16 @@ async function testFlood(kit: TestKit, dir: string): Promise<void> {
       const id = `gwhard-flood-${String(i).padStart(4, '0')}`;
       statuses.add((await gateway.upload(id, { 'X-Jarilo-Project': `example-flood-${i}` })).status);
     }
-    const entries = readClients(gateway.home);
-    kit.assert([...statuses].join() === '202' && entries.length === 500,
-      `600 uploads under 600 project names leave 500 entries (${[...statuses]}, ${entries.length})`);
     const over = await gateway.upload('gwhard-flood-over', { 'X-Jarilo-Project': 'example-over' });
-    kit.assert(over.status === 429 && !read(clientsFile(gateway.home)).includes('example-over'),
-      `one past the upload limit is still 429, and records nothing (${over.status})`);
     // The extractors it started find no store and end; let them, before the next test.
     await until(() => lines(join(gateway.home, 'pipeline.log')).filter((l) => l.includes('reason=store-unavailable')).length >= 60, 60_000);
+    // What still waited is written as the gateway exits.
+    await gateway.stop();
+    const entries = readClients(gateway.home);
+    kit.assert([...statuses].join() === '202' && entries.length === 50,
+      `600 uploads of one owner under 600 project names leave 50 entries (${[...statuses]}, ${entries.length})`);
+    kit.assert(over.status === 429 && !read(clientsFile(gateway.home)).includes('example-over'),
+      `one past the upload limit is still 429, and records nothing (${over.status})`);
   } finally {
     await gateway.stop();
   }

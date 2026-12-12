@@ -473,7 +473,8 @@ process.stdout.write(JSON.parse(readFileSync(${JSON.stringify(plan)}, 'utf8'))[c
     assert(applied.out.includes('Marked 1 record(s) as state') && applied.out.includes('removed in about 9 to 15 days unless something restates it')
       && applied.out.includes(`--undo ${path}`) && !applied.out.includes('Nothing was deleted'),
       'the closing line says how many were marked, what will happen to them and how to undo');
-    assert(JSON.stringify(planned().applied) === JSON.stringify([{ id: facts[1], tier: 'long' }]),
+    const noted = (planned().applied ?? []).map(({ id, tier }) => ({ id, tier }));
+    assert(JSON.stringify(noted) === JSON.stringify([{ id: facts[1], tier: 'long' }]),
       'and the file records what was changed');
     assert(/ reconcile considered=40 picked=4 applied=1 skipped=3 calls=2 failed=0 private_left_out=0$/m.test(text(join(recHome, 'pipeline.log'))),
       'one line of counts in pipeline.log');

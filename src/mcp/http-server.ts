@@ -56,13 +56,14 @@ import { declaredProjectName, privateProjects } from '../scope.js';
 import {
   cwdFromTarget,
   directoryProject,
+  flushClients,
   forLog,
   headerText,
   hookVersionFrom,
   ingestTranscript,
   projectCharacters,
   recordClient,
-  refusalLog,
+  refusalBuckets,
   sanitizeCwd,
   sanitizeProject,
   sanitizeSessionId,
@@ -83,8 +84,8 @@ process.env.JARILO_GATEWAY = '1';
 const { buildServer, projectFromCwd } = await import('./server-core.js');
 
 const log = createLogger('gateway');
-/** Refused requests are logged at a limited rate: see refusalLog(). */
-const refusals = refusalLog((message, data) => log.warn(message, data));
+/** Refused requests are logged at a limited rate, each kind apart: see refusalBuckets(). */
+const refusals = refusalBuckets(log);
 
 /** Default docker bridge gateway address — reachable from containers as the host. */
 const HOST = process.env.JARILO_GATEWAY_HOST ?? '172.17.0.1';
@@ -348,9 +349,9 @@ function sessionCwd(req: import('node:http').IncomingMessage): string | undefine
  * Note which hook version this client sends, for `npm run doctor`. It is
  * bookkeeping: nothing that goes wrong here reaches the request.
  */
-function noteClient(req: import('node:http').IncomingMessage, project: string): void {
+function noteClient(req: import('node:http').IncomingMessage, project: string, owner: string = currentOwner()): void {
   try {
-    recordClient(currentOwner(), project, hookVersionFrom(req.headers['x-jarilo-hook-version']));
+    recordClient(owner, project, hookVersionFrom(req.headers['x-jarilo-hook-version']));
   } catch (err) {
     log.warn('could not record the client version', { error: forLog(err instanceof Error ? err.message : String(err)) });
   }
@@ -362,17 +363,39 @@ function noteClient(req: import('node:http').IncomingMessage, project: string): 
  * Claude Code's own client, which sends no version: a call without one counts
  * only when it asks for the bundle, as the inject hook does.
  *
+ * The client is recorded when such a call is answered as a tool call: a body
+ * that only looks like one is refused before that, or answered with the SDK's
+ * own `MCP error` for its arguments. A call that ran and failed counts.
+ *
  * The client is the request's own session: the project its header or directory
  * names. A `project` argument is the caller's free text, and one body can hold
  * any number of them.
  */
-function noteLoads(req: import('node:http').IncomingMessage, body: unknown, defaultProject: string | undefined): void {
-  const aboutHooks = (Array.isArray(body) ? body : [body]).some((message) => {
-    const call = message as { method?: unknown; params?: { name?: unknown; arguments?: { format?: unknown } } } | null;
-    return call?.method === 'tools/call' && call.params?.name === 'memory_load'
-      && (req.headers['x-jarilo-hook-version'] !== undefined || call.params.arguments?.format === 'bundle');
-  });
-  if (aboutHooks) noteClient(req, defaultProject ?? 'unknown');
+function noteLoads(
+  req: import('node:http').IncomingMessage,
+  body: unknown,
+  defaultProject: string | undefined,
+  transport: StreamableHTTPServerTransport,
+): void {
+  const awaited = new Set<unknown>();
+  for (const message of Array.isArray(body) ? body : [body]) {
+    const call = message as { id?: unknown; method?: unknown; params?: { name?: unknown; arguments?: { format?: unknown } } } | null;
+    if (call?.method === 'tools/call' && call.params?.name === 'memory_load'
+      && (req.headers['x-jarilo-hook-version'] !== undefined || call.params.arguments?.format === 'bundle')) {
+      awaited.add(call.id);
+    }
+  }
+  if (!awaited.size) return;
+  const owner = currentOwner();
+  const send = transport.send.bind(transport);
+  transport.send = (message, options) => {
+    const { id, result } = message as { id?: unknown; result?: { isError?: unknown; content?: Array<{ text?: string }> } };
+    if (result && awaited.has(id) && !(result.isError === true && result.content?.[0]?.text?.startsWith('MCP error '))) {
+      awaited.clear();
+      noteClient(req, defaultProject ?? 'unknown', owner);
+    }
+    return send(message, options);
+  };
 }
 
 /** Put in place of an error whose own text is about this host. */
@@ -453,7 +476,7 @@ async function handleIngest(
   // each buffering up to 25 MB. A request that fails below gives its slot back.
   const owner = currentOwner();
   if (inWindow(uploadsTaken, owner).length >= INGEST_HARD_LIMIT) {
-    refusals.note('ingest refused: far too many uploads from one owner', { owner, limit: INGEST_HARD_LIMIT });
+    refusals.authenticated.note('ingest refused: far too many uploads from one owner', { owner, limit: INGEST_HARD_LIMIT });
     refuseUnread(req, res, 429, JSON.stringify({ error: 'Too many uploads; try again later' }),
       { 'Retry-After': String(INGEST_WINDOW_MS / 1000) });
     return;
@@ -461,7 +484,7 @@ async function handleIngest(
   // And only so many bodies arrive at once: each is held in memory as it does.
   const leave = takeUploadPlace(owner);
   if (!leave) {
-    refusals.note('ingest refused: too many uploads at once', { owner });
+    refusals.authenticated.note('ingest refused: too many uploads at once', { owner });
     refuseUnread(req, res, 429, JSON.stringify({ error: 'Too many uploads at once; try again shortly' }),
       { 'Retry-After': BUSY_RETRY_AFTER });
     return;
@@ -621,7 +644,7 @@ async function serve(
   const owner = currentOwner();
   const leave = takeCallPlace(owner);
   if (!leave) {
-    refusals.note('request refused: too many in flight', {
+    refusals.authenticated.note('request refused: too many in flight', {
       owner, limitPerOwner: MCP_IN_FLIGHT_PER_OWNER, limit: MCP_IN_FLIGHT,
     });
     refuseUnread(req, res, 503, jsonRpcError(-32000, 'The gateway is busy; try again shortly'),
@@ -672,8 +695,9 @@ async function serve(
       res.end(jsonRpcError(-32700, 'Bad request: the request could not be handled; see the gateway log'));
       return;
     }
-    noteLoads(req, body, defaultProject);
     withholdInternalErrors(transport);
+    // After it, so that it sees an answer as the tool gave it.
+    noteLoads(req, body, defaultProject, transport);
     await server.connect(transport);
     await transport.handleRequest(req, res, body);
   } catch (err) {
@@ -742,10 +766,10 @@ async function main(): Promise<void> {
     } catch (err) {
       // An installation whose own owner is misconfigured cannot say who anyone
       // is. Refuse the request, in the log too, rather than die on it.
-      refusals.note('authentication could not run', { error: forLog(err instanceof Error ? err.message : String(err)) });
+      refusals.broken.note('authentication could not run', { error: forLog(err instanceof Error ? err.message : String(err)) });
     }
     if (!identity) {
-      refusals.note('rejected unauthenticated request', {
+      refusals.unauthenticated.note('rejected unauthenticated request', {
         method: req.method,
         // Without the query: it can hold the caller's directory.
         url: req.url?.split('?')[0].slice(0, 200),
@@ -816,6 +840,9 @@ async function main(): Promise<void> {
       console.error(warning);
     }
   });
+
+  // What clients.json is still owed goes out with a clean exit.
+  process.on('exit', flushClients);
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
