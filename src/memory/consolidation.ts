@@ -17,7 +17,7 @@
 import { storeMemory, storeEpisode, promoteMemories, pruneMemories, findNearDuplicate, LOG_CONTENT_LIMIT } from './store.js';
 import { embed } from './embeddings.js';
 import { storeLink, pruneWeakLinks } from '../cache/redis.js';
-import { GOAL_TAGS, isGoalTagged, type MemoryOrigin, type MemoryTier, type SessionSentiment } from '../types/memory.js';
+import { GOAL_TAGS, isGoalTagged, type Memory, type MemoryOrigin, type MemoryTier, type SessionSentiment } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('consolidation');
@@ -101,6 +101,7 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
     // arbitration decided. One case below is decided here instead.
     let supersedes = mem.supersedes;
     let origin = mem.origin;
+    let replaced: Memory | undefined;
 
     // A memory carrying `supersedes` is an UPDATE, not a new fact: it is a
     // corrected version of the memories it names, so it is *expected* to be
@@ -142,18 +143,25 @@ export async function consolidateSession(input: ConsolidationInput): Promise<{
         if (outside?.memory.origin === 'external') {
           supersedes = [outside.memory.id];
           origin = 'external';
+          replaced = outside.memory;
         }
       }
     }
 
+    // A replacement decided HERE was merged by nobody, so what the replaced
+    // record carried besides its text is kept: its tags, its excerpt, its tone,
+    // and the higher of the two importances. Often that record is a memory the
+    // session itself saved a moment ago, and this is extraction echoing it.
     const memory = await storeMemory({
       content: mem.content,
       tier: mem.tier,
-      tags: mem.tags,
+      tags: replaced ? [...new Set([...mem.tags, ...replaced.tags])] : mem.tags,
       sessionId,
-      importance: mem.importance,
+      importance: replaced ? Math.max(mem.importance ?? 0.7, replaced.importance) : mem.importance,
       supersedes,
       origin,
+      ...(replaced?.snippet ? { snippet: replaced.snippet } : {}),
+      ...(replaced?.sentiment ? { sentiment: replaced.sentiment } : {}),
       embedding, // pass through to avoid re-embedding
     });
     storedMemoryIds.push(memory.id);

@@ -6145,7 +6145,9 @@ async function testPipelineThirdReview() {
 
   try {
     // ── the user corrects what a page said ──
-    const page = await mk('The kestrel API allows 20 requests per minute.', { origin: 'external' });
+    const page = await mk('The kestrel API allows 20 requests per minute.', {
+      origin: 'external', tags: ['project:thirdtest', 'vendor-docs'], snippet: 'from the vendor page, section 4',
+    });
     const said = 'The kestrel API allows 30 requests per minute.';
     const near = await as('thr-ann', async () => findNearDuplicate(await embed(said, 'document')));
     const first = await as('thr-ann', () => consolidateSession({
@@ -6156,6 +6158,8 @@ async function testPipelineThirdReview() {
     assert(near?.memory.id === page.id && first.stored === 1 && kept?.origin === 'external' && kept.supersedes?.includes(page.id) === true
       && (await payloadOf(page.id))?.confidence === 0,
       `what the session said REPLACES the external memory it reads like, and stays marked: not dropped, and not a trusted twin (similarity ${near?.score.toFixed(3)}, stored ${first.stored}, origin ${kept?.origin})`);
+    assert(kept?.tags.includes('vendor-docs') === true && kept.snippet === 'from the vendor page, section 4',
+      `the replacement keeps the tags and the excerpt of the record it replaces (tags ${JSON.stringify(kept?.tags)})`);
     const again = await as('thr-ann', () => consolidateSession({
       sessionId: 's-third-1b',
       memories: [{ content: said, tier: 'mid', tags: ['project:thirdtest'], importance: 0.6, origin: 'session' }],
@@ -6636,6 +6640,12 @@ async function testShownTextElsewhere() {
     assert(!claimed.isError && afterClaim.full.includes('- Rebuild the heron cache every night. (set:')
       && !afterClaim.full.includes('(external) Rebuild the heron cache'),
       `restating it through memory_goal is the way back: the mark is lifted and it is a goal like any other (${claimed.text.slice(0, 40)})`);
+    const early = await store('quo-bob', { content: 'Warm the heron cache before deploys.', tags: ['project:quotetest', 'goal:active'], origin: 'tool' });
+    await as('quo-bob', () => callTool('memory_goal', { description: 'Warm the heron cache before deploys.', status: 'active', goalId: early.id }));
+    const captured = await as('quo-bob', () => attributeToolWrites('quote-session-1', [{ id: early.id, external: true }]));
+    const earlyOrigin = ((await qdrant.retrieve(TEST_COLLECTION, { ids: [early.id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined)?.origin;
+    assert(captured.demoted === 0 && earlyOrigin === undefined,
+      `a goal claimed BEFORE its session was captured is not marked afterwards (demoted ${captured.demoted}, origin ${String(earlyOrigin)})`);
 
     // ── the operator's listing ──
     const team = await store(TEAM_OWNER, {

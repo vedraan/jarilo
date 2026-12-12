@@ -727,7 +727,11 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
   // the record may be attributed again, and attribution touches only `tool`.
   const claimGoal = async (id: string): Promise<void> => {
     const [point] = await db.retrieve({ ids: [id], with_payload: true, with_vector: false });
-    if ((point?.payload as Record<string, unknown> | undefined)?.origin === 'external') {
+    // `tool` too: a goal-tagged memory_save that has not been attributed yet
+    // would be marked external LATER, when its session is captured — undoing a
+    // claim the user had already made.
+    const origin = (point?.payload as Record<string, unknown> | undefined)?.origin;
+    if (origin === 'external' || origin === 'tool') {
       await db.setPayload({ points: [id], payload: { origin: null }, wait: true });
     }
   };
