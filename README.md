@@ -2755,7 +2755,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (19 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — The pipeline suite: set-up, helpers, the part loader and four order-bound tests (2545 with its parts)
+    pipeline.test.ts     — The pipeline suite: set-up, helpers, the part loader and four order-bound tests (2567 with its parts)
     parts/               — Its tests, one file per area, loaded and run by pipeline.test.ts
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
     image.test.ts        — The gateway image, end to end, in a second compose project (npm run test:image, opt-in)
@@ -2805,7 +2805,7 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 2545 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge, store passwords, files per owner, unattended sessions, container users
+npm run test:pipeline  # 2567 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge, store passwords, files per owner, unattended sessions, container users
 npm run test:scaling   # 19 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 19 checks — real Claude Code sessions against a scratch store (opt-in)

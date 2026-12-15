@@ -93,7 +93,7 @@ src/
   tests/
     scaling.test.ts      — Scaling limit validation (19 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — The pipeline suite: set-up, helpers, the kit, the part loader and four order-bound tests (2545 with its parts)
+    pipeline.test.ts     — The pipeline suite: set-up, helpers, the kit, the part loader and four order-bound tests (2567 with its parts)
     parts/               — Its tests: 01- to 15- are the former built-in ones in their old order, then named parts
     e2e.test.ts          — End-to-end acceptance: real Claude Code sessions against a scratch store (19 checks)
     image.test.ts        — The gateway image end to end, in compose project `jarilo-image-test` (52 checks; opt-in, Docker)
@@ -1196,7 +1196,7 @@ src/
 
 ## Testing
 ```bash
-npm run test:pipeline  # 2545 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge, store passwords, files per owner, unattended sessions, container users
+npm run test:pipeline  # 2567 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge, store passwords, files per owner, unattended sessions, container users
 npm run test:scaling   # 19 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
 npm run test:e2e       # 19 checks — real Claude Code sessions, this checkout's hooks, a scratch store (opt-in)

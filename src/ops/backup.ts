@@ -74,6 +74,16 @@ export interface DrillResult {
 /** Another backup holds the lock. Not a failure: that run is doing the work. */
 class BackupBusy extends Error {}
 
+/**
+ * The collection does not exist and nothing was ever backed up: a new install, where the
+ * collection is made on first use. Not a failure, and nothing to write.
+ */
+export class NothingToBackUp extends Error {
+  constructor() {
+    super('there is nothing to back up yet: the collection does not exist, because nothing has been stored');
+  }
+}
+
 function envInt(name: string, fallback: number): number {
   const value = Number(process.env[name]);
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
@@ -137,6 +147,22 @@ async function countPoints(collection: string): Promise<number> {
   return result.count;
 }
 
+/**
+ * Does the collection exist? Asked of the collection itself, never inferred from the
+ * snapshot call. Only a 404 whose body says the collection is missing is `false`: a
+ * refusal of the credentials, an answer that is not HTTP, and a 404 for any other
+ * reason (a wrong URL, a proxy) throw, so the caller reports a failure.
+ */
+async function collectionExists(collection: string): Promise<boolean> {
+  const res = await qdrantFetch(`/collections/${encodeURIComponent(collection)}`);
+  if (res.ok) return true;
+  if (res.status === 404) {
+    const body = await res.text().catch(() => '');
+    if (/collection.{0,80}doesn't exist|does not exist/i.test(body)) return false;
+  }
+  throw httpFailure(`qdrant GET /collections/${collection} answered HTTP ${res.status}`, res.status);
+}
+
 /** One backup at a time. A lock older than an hour was left by a run that died. */
 function acquireLock(): void {
   mkdirSync(BACKUP_ROOT, { recursive: true, mode: 0o700 });
@@ -171,6 +197,11 @@ export async function runBackup(opts: { now?: Date; keep?: number } = {}): Promi
   const workDir = `${finalDir}.partial`;
   const snapshotFile = `qdrant-${COLLECTION}.snapshot`;
   const redisFile = `redis-${REDIS_PREFIX}.jsonl`;
+
+  // A new install has no collection until something is stored. With no earlier backup
+  // that is nothing to back up; with earlier backups a missing collection is a loss, and
+  // goes on to fail below. Before the lock and the directories, so nothing is left behind.
+  if (completeBackups().length === 0 && !(await collectionExists(COLLECTION))) throw new NothingToBackUp();
 
   acquireLock();
   try {
@@ -268,6 +299,10 @@ export async function maybeBackup(
     return 'done';
   } catch (err) {
     if (err instanceof BackupBusy) return 'skipped';
+    if (err instanceof NothingToBackUp) {
+      log.info('backup skipped: the collection does not exist yet, so there is nothing to back up');
+      return 'skipped';
+    }
     log.error('backup failed', { error: err instanceof Error ? err.message : String(err) });
     return 'failed';
   }
@@ -362,7 +397,14 @@ if (invokedDirectly) {
         + `${drill.redisKeys} redis keys readable`);
       return drill.ok ? 0 : 1;
     }
-    const result = await runBackup();
+    let result: BackupResult;
+    try {
+      result = await runBackup();
+    } catch (err) {
+      if (!(err instanceof NothingToBackUp)) throw err;
+      console.log('There is nothing to back up yet: the collection does not exist until something has been stored.');
+      return 1;
+    }
     await verifyBackup(result.dir, restoreDrill);
     console.log(`backup written to ${result.dir} and verified by a restore drill: `
       + `${result.points} points, ${result.redisKeys} redis keys, ${result.bytes} bytes`);
