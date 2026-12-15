@@ -14,6 +14,8 @@
 
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { configuredOwner } from '../owner.js';
 import { declaredProjectName } from '../scope.js';
 
 /**
@@ -53,6 +55,28 @@ const jariloHome = (): string => process.env.JARILO_HOME ?? `${process.env.HOME}
 export function sanitizeSessionId(v: unknown): string | null {
   if (typeof v !== 'string') return null;
   return /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/.test(v) ? v : null;
+}
+
+/**
+ * What begins a file key that is not a session id. A session id may not hold an
+ * underscore (sanitizeSessionId), so no session id, and no upload, can equal one.
+ */
+export const FILE_KEY_PREFIX = 'o_';
+
+/**
+ * The name of the queue entry, uploaded transcript, state file and claim of one
+ * owner's session: a session id alone is not enough where several people share a
+ * gateway, since anyone with a token who learns another's session id could
+ * replace their waiting upload and move their state.
+ *
+ * For the configured owner (and an entry with no owner) it IS the session id: the
+ * host's own hook, a single-user install and every file written before owners
+ * existed keep their names. For anyone else it is the prefix and 48 hex digits
+ * of a hash of both, so it is of fixed length and safe as a filename.
+ */
+export function fileKey(owner: string | undefined, sessionId: string): string {
+  if (owner === undefined || owner === configuredOwner()) return sessionId;
+  return FILE_KEY_PREFIX + createHash('sha256').update(`${owner}\0${sessionId}`).digest('hex').slice(0, 48);
 }
 
 /**
@@ -511,8 +535,9 @@ export function ingestTranscript(
   deferred?: boolean,
   /** The directory `project` was derived from, when the upload named none. */
   cwd?: string,
-): { transcriptPath: string } {
+): { transcriptPath: string; key: string } {
   const home = jariloHome();
+  const key = fileKey(owner, sessionId);
   const ingestDir = join(home, 'ingest');
   const queueDir = join(home, 'queue');
   // Transcripts are whole conversations, and on a shared gateway they are
@@ -521,7 +546,7 @@ export function ingestTranscript(
   ensurePrivateDir(ingestDir);
   ensurePrivateDir(queueDir);
 
-  const transcriptPath = join(ingestDir, `${sessionId}.jsonl`);
+  const transcriptPath = join(ingestDir, `${key}.jsonl`);
 
   // Write-then-rename, not a plain overwrite. PreCompact posts a prefix and
   // spawns an extractor; SessionEnd can post the full file while that run is
@@ -549,7 +574,7 @@ export function ingestTranscript(
   };
   // Write-then-rename for the entry too: a sweep that reads it half written
   // takes it for one nobody can use.
-  const entryPath = join(queueDir, `${sessionId}.json`);
+  const entryPath = join(queueDir, `${key}.json`);
   const entryTmp = `${entryPath}.${process.pid}.tmp`;
   try {
     writeFileSync(entryTmp, JSON.stringify(entry), { mode: 0o600 });
@@ -564,5 +589,5 @@ export function ingestTranscript(
     `${owner ? `owner=${owner} ` : ''}bytes=${Buffer.byteLength(body)}`,
   );
 
-  return { transcriptPath };
+  return { transcriptPath, key };
 }

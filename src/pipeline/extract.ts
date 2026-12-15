@@ -30,7 +30,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { appendFileSync, chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { ensureCollection, searchByEmbedding, getMemoriesByTag, promoteMemories, pruneMemories } from '../memory/store.js';
@@ -44,6 +44,7 @@ import { db, QDRANT_URL } from '../memory/db.js';
 import { createLogger } from '../logger.js';
 import { maybeBackup } from '../ops/backup.js';
 import { isMain } from '../is-main.js';
+import { fileKey } from '../mcp/gateway-ingest.js';
 import { configuredOwner, isValidOwner, runAsOwner, TEAM_OWNER } from '../owner.js';
 import { followPublished, setPublishedSession } from '../memory/team.js';
 import { strictWhenShared } from '../identity.js';
@@ -165,12 +166,22 @@ function ensureDirs(): void {
   }
 }
 
-function queuePath(sessionId: string): string {
-  return join(QUEUE_DIR, `${sessionId}.json`);
+// The functions below that name a file take its KEY, not a session id: the
+// session id itself for the configured owner, a hash of owner and session id for
+// anyone else (fileKey). One person's session id then cannot name another's
+// files. What an entry records, logs and stores under is still the session id.
+
+function queuePath(key: string): string {
+  return join(QUEUE_DIR, `${key}.json`);
 }
 
-function statePath(sessionId: string): string {
-  return join(STATE_DIR, `${sessionId}.json`);
+function statePath(key: string): string {
+  return join(STATE_DIR, `${key}.json`);
+}
+
+/** The key of an entry's own files: where its state is kept, and where it is queued from now on. */
+function keyOf(entry: Pick<QueueEntry, 'owner' | 'sessionId'>): string {
+  return fileKey(entry.owner, entry.sessionId);
 }
 
 function readQueueEntry(sessionId: string): QueueEntry | null {
@@ -181,9 +192,9 @@ function readQueueEntry(sessionId: string): QueueEntry | null {
   }
 }
 
-function readState(sessionId: string): SessionState | null {
+function readState(key: string): SessionState | null {
   try {
-    return JSON.parse(readFileSync(statePath(sessionId), 'utf8')) as SessionState;
+    return JSON.parse(readFileSync(statePath(key), 'utf8')) as SessionState;
   } catch {
     return null;
   }
@@ -197,12 +208,62 @@ function readState(sessionId: string): SessionState | null {
  * processSession() is called directly by tests and could be called by any future
  * caller, and a module function should not depend on a CLI entry point.
  */
-function writeState(sessionId: string, lastProcessedLine: number): void {
+export function writeState(key: string, lastProcessedLine: number, transcriptPath: string): void {
   mkdirSync(STATE_DIR, { recursive: true });
+  // Never backwards for one and the same file: a run that started from less than
+  // another run finished (a re-upload, a session captured twice at once) would
+  // otherwise have its turns extracted again. A transcript now SHORTER than the
+  // recorded line is another one, and starts over.
+  const recorded = readState(key)?.lastProcessedLine ?? 0;
+  if (recorded > lastProcessedLine && transcriptLines(transcriptPath) >= recorded) return;
   writeFileSync(
-    statePath(sessionId),
+    statePath(key),
     JSON.stringify({ lastProcessedLine, completedAt: new Date().toISOString() }, null, 2),
   );
+}
+
+/** How many lines the transcript has, counted as the slicer numbers them. 0 when it cannot be read. */
+function transcriptLines(path: string): number {
+  try {
+    const raw = readFileSync(path, 'utf8');
+    return raw.split('\n').length - (raw.endsWith('\n') ? 1 : 0);
+  } catch {
+    return 0;
+  }
+}
+
+/** Is everything in `shorter` the start of `longer`, byte for byte? Both must exist; an empty one is not. */
+function isPrefixOfFile(shorter: string, longer: string): boolean {
+  try {
+    const head = readFileSync(shorter);
+    if (!head.length) return false;
+    const fd = openSync(longer, 'r');
+    try {
+      const buf = Buffer.alloc(head.length);
+      const got = readSync(fd, buf, 0, head.length, 0);
+      return got === head.length && buf.equals(head);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The state of a session whose entry is queued under its KEY but that was
+ * started before files were named per owner. A PreCompact run before the upgrade
+ * left `state/<session>.json`, and the upload it extracted is still at
+ * `ingest/<session>.jsonl`; the entry's transcript begins with exactly those
+ * bytes when it is the same conversation, which is also the same person's. Then
+ * that state is theirs. Anything else — no upload, another conversation — and
+ * nothing says whose a state file under a bare session id is: it is taken to be
+ * the configured owner's, and not read.
+ */
+function adoptedState(entry: QueueEntry): SessionState | null {
+  const old = readState(entry.sessionId);
+  if (!old) return null;
+  return isPrefixOfFile(join(INGEST_DIR, `${entry.sessionId}.jsonl`), entry.transcriptPath) ? old : null;
 }
 
 /** Append one line to the operator-facing pipeline log. Never throws. */
@@ -1257,12 +1318,22 @@ export async function processSession(
      * entry to claim leaves it out.
      */
     holdClaim?: () => void;
+    /**
+     * The entry was queued under its bare session id by another owner, before
+     * files were named per owner: a state file under that name is read as the
+     * entry's owner's. Without it a state file under the bare id is read only
+     * when the earlier upload it belongs to is the start of this transcript
+     * (adoptedState); otherwise it is taken to be the configured owner's.
+     */
+    legacyName?: boolean;
   },
 ): Promise<ProcessResult> {
   // The session's project, for everything below: what a session of a private
   // project leaves is stamped, compared and narrated as that project's.
   const entry: QueueEntry = { ...queued, project: capturedProject(queued) };
-  const prior = readState(entry.sessionId);
+  const stateKey = keyOf(entry);
+  const prior = readState(stateKey)
+    ?? (deps.legacyName ? readState(entry.sessionId) : stateKey !== entry.sessionId ? adoptedState(entry) : null);
   const slice: TranscriptSlice = sliceTranscript(entry.transcriptPath, prior?.lastProcessedLine ?? 0);
 
   const empty: ArbitrationCounts = { add: 0, update: 0, delete: 0, noop: 0 };
@@ -1445,7 +1516,7 @@ export async function processSession(
       // worth one has nowhere to put them. Counted here so the loss is visible.
       log.info('pattern outcomes not recorded: no episode', { signals: patternOutcomes.length });
     }
-    writeState(entry.sessionId, slice.lastLine);
+    writeState(stateKey, slice.lastLine, entry.transcriptPath);
     return {
       status: 'empty', extracted: facts.length, counts, goalsUpdated, goalsNew, patternOutcomes: 0, external, ...toolWrites, state: 0,
       ...calls, converted: 0,
@@ -1470,7 +1541,7 @@ export async function processSession(
     retiredExternal: arbitrated.retiredExternal,
   });
 
-  writeState(entry.sessionId, slice.lastLine);
+  writeState(stateKey, slice.lastLine, entry.transcriptPath);
 
   return {
     status: 'stored',
@@ -1877,7 +1948,7 @@ function setAside(sessionId: string, entry: QueueEntry, label: string, message: 
   writeWhole(join(FAILED_DIR, `${sessionId}.json`), JSON.stringify(entry));
   rmSync(queuePath(sessionId), { force: true });
   logLine(
-    `${label} session=${sessionId} status=abandoned attempts=${entry.attempts ?? 0} ` +
+    `${label} session=${entry.sessionId} status=abandoned attempts=${entry.attempts ?? 0} ` +
     `error=${message.slice(0, 300).replace(/\s+/g, ' ')} project=${entry.project}`,
   );
 }
@@ -1920,6 +1991,26 @@ function requeueFailed(): { moved: number; left: number; gone: string[] } {
   return { moved, left: names.length - moved - gone.length, gone };
 }
 
+/**
+ * The claim of the same owner's same session under its other name: a session
+ * queued under its bare id before files were named per owner and again under its
+ * key since. Null when there is no other name — the configured owner's has one
+ * only — or when the entry under the bare id is somebody else's.
+ */
+function otherNameClaim(stem: string): string | null {
+  const entry = readQueueEntry(stem);
+  if (!entry || entry.owner === undefined) return null;
+  try {
+    if (entry.owner === configuredOwner()) return null;
+    const key = keyOf(entry);
+    if (stem === key) return readQueueEntry(entry.sessionId)?.owner === entry.owner ? claimPath(entry.sessionId) : null;
+    return stem === entry.sessionId ? claimPath(key) : null;
+  } catch {
+    // The configured owner cannot be read: the run itself fails on that, and says so.
+    return null;
+  }
+}
+
 /** 'skipped' is not a failure: somebody else has the entry, or it is gone. */
 type RunOutcome = 'done' | 'failed' | 'skipped';
 
@@ -1929,7 +2020,18 @@ type RunOutcome = 'done' | 'failed' | 'skipped';
  */
 async function runOne(sessionId: string, label: 'run' | 'sweep'): Promise<RunOutcome> {
   if (!takeClaim(sessionId)) {
-    logLine(`${label} session=${sessionId} status=skipped reason=claimed project=${readQueueEntry(sessionId)?.project ?? 'unknown'}`);
+    const held = readQueueEntry(sessionId);
+    logLine(`${label} session=${held?.sessionId ?? sessionId} status=skipped reason=claimed project=${held?.project ?? 'unknown'}`);
+    return 'skipped';
+  }
+
+  // With our own claim taken, the other name of this session: of two runs that
+  // each take their own and then look at the other's, at least one sees it.
+  const other = otherNameClaim(sessionId);
+  if (other && claimIsLive(other)) {
+    releaseClaim(sessionId);
+    const held = readQueueEntry(sessionId);
+    logLine(`${label} session=${held?.sessionId ?? sessionId} status=skipped reason=claimed project=${held?.project ?? 'unknown'}`);
     return 'skipped';
   }
 
@@ -1983,8 +2085,8 @@ async function runEntry(
   // An entry naming an owner that cannot be one will never succeed, and must
   // not be retried at every sweep for ever.
   if (entry.owner !== undefined && !isValidOwner(entry.owner)) {
-    log.error('queue entry names an invalid owner, dropping it', { sessionId });
-    logLine(`${label} session=${sessionId} status=failed error=invalid-owner project=${entry.project}`);
+    log.error('queue entry names an invalid owner, dropping it', { sessionId: entry.sessionId });
+    logLine(`${label} session=${entry.sessionId} status=failed error=invalid-owner project=${entry.project}`);
     rmSync(queuePath(sessionId), { force: true });
     return 'failed';
   }
@@ -2005,6 +2107,7 @@ async function runEntry(
         return runArbitrationViaClaude(prompt);
       },
       holdClaim,
+      legacyName: sessionId !== keyOf(entry),
     }));
 
     logLine(
@@ -2111,7 +2214,7 @@ async function sweep(skipSessionId?: string): Promise<void> {
     if (!dueForSweep(held ? { ...entry, lastAttemptAt: undefined } : entry)) continue;
 
     const age = Date.now() - new Date(entry.enqueuedAt).getTime();
-    log.info('sweeping stale queue entry', { sessionId, ageMinutes: Math.round(age / 60000) });
+    log.info('sweeping stale queue entry', { sessionId: entry.sessionId, ageMinutes: Math.round(age / 60000) });
     await runOne(sessionId, 'sweep');
   }
 
@@ -2432,8 +2535,9 @@ async function main(): Promise<number> {
   // and nothing to count against any entry.
   if (!await storeAvailable()) {
     pruneFiles();
+    const waiting = sessionId && !sweepOnly ? readQueueEntry(sessionId) : null;
     logLine(sessionId && !sweepOnly
-      ? `run session=${sessionId} status=skipped reason=store-unavailable project=${readQueueEntry(sessionId)?.project ?? 'unknown'}`
+      ? `run session=${waiting?.sessionId ?? sessionId} status=skipped reason=store-unavailable project=${waiting?.project ?? 'unknown'}`
       : 'sweep status=skipped reason=store-unavailable');
     log.warn('the store or the embedding endpoint did not answer; nothing was processed');
     return 1;
@@ -2457,8 +2561,8 @@ async function main(): Promise<number> {
   }
 
   if (!existsSync(entry.transcriptPath)) {
-    log.error('transcript missing, dropping queue entry', { sessionId, path: entry.transcriptPath });
-    logLine(`run session=${sessionId} status=failed error=transcript-missing project=${entry.project}`);
+    log.error('transcript missing, dropping queue entry', { sessionId: entry.sessionId, path: entry.transcriptPath });
+    logLine(`run session=${entry.sessionId} status=failed error=transcript-missing project=${entry.project}`);
     rmSync(queuePath(sessionId), { force: true });
     return 1;
   }

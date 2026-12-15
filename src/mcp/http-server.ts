@@ -298,12 +298,12 @@ function plainError(res: import('node:http').ServerResponse, status: number, mes
  * host-side capture hook uses, and the reason the endpoint can answer 202
  * before the extractor has done anything.
  */
-function spawnExtractor(sessionId: string): void {
+function spawnExtractor(sessionId: string, key: string): void {
   let logFd: number | undefined;
   try {
     mkdirSync(JARILO_HOME, { recursive: true });
     logFd = openSync(join(JARILO_HOME, 'pipeline.log'), 'a');
-    const child = spawn(process.execPath, [EXTRACTOR, '--session', sessionId], {
+    const child = spawn(process.execPath, [EXTRACTOR, '--session', key], {
       detached: true,
       stdio: ['ignore', logFd, logFd],
     });
@@ -569,8 +569,9 @@ async function handleIngest(
   // read-only $JARILO_HOME, a broken permission. Answering 400 would tell a
   // container to stop retrying something that is not its fault, and the raw
   // errno text hands it the host's absolute filesystem layout.
+  let key: string;
   try {
-    ingestTranscript(sessionId, project, body, currentOwner(), deferred, cwd);
+    ({ key } = ingestTranscript(sessionId, project, body, currentOwner(), deferred, cwd));
   } catch (err) {
     log.error('could not land ingested transcript', {
       sessionId,
@@ -590,7 +591,7 @@ async function handleIngest(
     log.warn('extractor not started: too many started for one owner; queued for the next sweep', { sessionId, owner });
   } else {
     note(extractorsStarted, owner);
-    spawnExtractor(sessionId);
+    spawnExtractor(sessionId, key);
   }
 
   log.info('transcript ingested', { sessionId, project, owner: currentOwner(), bytes: Buffer.byteLength(body), deferred });

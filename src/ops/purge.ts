@@ -33,6 +33,7 @@ import { configuredOwner, currentOwner, isValidOwner, runAsOwner, TEAM_OWNER } f
 import { copiesOfPurged, followPublished, unshareMemory } from '../memory/team.js';
 import { loadUsers, strictWhenShared } from '../identity.js';
 import { claimIsLive } from '../pipeline/extract.js';
+import { FILE_KEY_PREFIX } from '../mcp/gateway-ingest.js';
 import { getIncomingLinks, getOutgoingLinks, getRedis, LINK_IN_PREFIX, LINK_OUT_PREFIX, LINK_PREFIX, PREFIX as CACHE_PREFIX } from '../cache/redis.js';
 
 export interface SessionMemory {
@@ -329,7 +330,7 @@ async function removeTraces(ids: string[]): Promise<number> {
  * session's entry names Claude Code's own file, which is not ours to delete.
  * An entry with no owner is the configured owner's, who is never removed.
  */
-function queuedFor(owner: string): Array<{ entry: string; claim: string; upload?: string }> {
+function queuedFor(owner: string): Array<{ entry: string; claim: string; upload?: string; state?: string }> {
   const home = process.env.JARILO_HOME || join(homedir(), '.jarilo');
   const queueDir = join(home, 'queue');
   const ingestDir = resolve(home, 'ingest');
@@ -341,7 +342,7 @@ function queuedFor(owner: string): Array<{ entry: string; claim: string; upload?
       throw err;
     }
   });
-  const found: Array<{ entry: string; claim: string; upload?: string }> = [];
+  const found: Array<{ entry: string; claim: string; upload?: string; state?: string }> = [];
   for (const entry of entries) {
     let parsed: { owner?: unknown; transcriptPath?: unknown } | null;
     try {
@@ -352,8 +353,14 @@ function queuedFor(owner: string): Array<{ entry: string; claim: string; upload?
     if (parsed?.owner !== owner) continue;
     const path = typeof parsed.transcriptPath === 'string' ? resolve(parsed.transcriptPath) : '';
     // A run claims its session in queue/, whichever directory the entry is in.
-    const claim = join(queueDir, `${basename(entry, '.json')}.claim`);
-    found.push({ entry, claim, ...(path && dirname(path) === ingestDir ? { upload: path } : {}) });
+    const name = basename(entry, '.json');
+    const claim = join(queueDir, `${name}.claim`);
+    // The state file is named like the entry. Only one named by a key is this
+    // owner's alone: under a bare session id it may be the operator's.
+    const state = name.startsWith(FILE_KEY_PREFIX) ? join(home, 'state', `${name}.json`) : undefined;
+    found.push({
+      entry, claim, ...(path && dirname(path) === ingestDir ? { upload: path } : {}), ...(state ? { state } : {}),
+    });
   }
   return found;
 }
@@ -408,8 +415,9 @@ export async function purgeOwner(owner: string, opts: { delete?: boolean } = {})
 
   // The queue first: a sweep that ran meanwhile would store these sessions
   // under the removed id again.
-  for (const { entry, upload } of waiting) {
+  for (const { entry, upload, state } of waiting) {
     if (upload) rmSync(upload, { force: true });
+    if (state) rmSync(state, { force: true });
     rmSync(entry, { force: true });
   }
 
