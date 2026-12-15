@@ -196,11 +196,20 @@ export async function guardPrivateProjects(opts: {
   home: string;
   /** Which store this is: storeLabel(url, collection). */
   store?: string;
-  count: () => Promise<number | null>;
+  /** `refused`: the store ANSWERED and did not accept the gateway's credentials. */
+  count: () => Promise<number | 'refused' | null>;
 }): Promise<{ ok: true; wrote: boolean } | { ok: false; message: string }> {
   if (opts.env.JARILO_CONTAINER !== '1') return { ok: true, wrote: false };
   if (privateProjectsDeclared(opts.env, opts.home, opts.store)) return { ok: true, wrote: false };
   const records = await opts.count();
+  if (records === 'refused') {
+    // Not a missing declaration, and not a store that is down: the cure is a different one, and
+    // advising the private-projects declaration here would send the operator to the wrong file.
+    return { ok: false, message: 'Refusing to start the gateway: a store answered and REFUSED the credentials this container holds '
+      + '(JARILO_QDRANT_API_KEY, JARILO_REDIS_PASSWORD: docker-compose.gateway.yml passes them from the .env of the checkout). '
+      + 'On the HOST, in the checkout: run `npm run stores:secure` (it writes .env back from stores.json), then '
+      + '`docker compose -f docker-compose.yml -f docker-compose.gateway.yml up -d`.' };
+  }
   const ways = 'Say which projects are private, either way: set JARILO_PRIVATE_PROJECTS in gateway.env '
     + '(comma-separated; an empty value means none), or put "privateProjects": [...] in config.json '
     + `in the JARILO_HOME volume (${opts.home}). Copy the declaration of the install that filled the store.`;

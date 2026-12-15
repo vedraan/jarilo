@@ -17,6 +17,8 @@ import { join } from 'node:path';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { Redis } from 'ioredis';
 import { v4 as uuid } from 'uuid';
+import './suite-credentials.js';
+import { qdrantClientOptions, redisAuthOptions } from '../store-credentials.js';
 import { EMBEDDING_DIM, MAX_ACTIVE_MEMORIES, MEMORY_CAP_WARNING_THRESHOLD } from '../types/memory.js';
 
 const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
@@ -37,8 +39,8 @@ process.env.JARILO_LOG = join(logDir, 'jarilo.log');
 process.env.JARILO_LOG_SOURCE = LOG_TAG;
 const { embed } = await import('../memory/embeddings.js');
 
-const qdrant = new QdrantClient({ url: QDRANT_URL });
-const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3 });
+const qdrant = new QdrantClient(qdrantClientOptions(QDRANT_URL));
+const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3, ...redisAuthOptions(REDIS_URL) });
 
 let passed = 0;
 let failed = 0;

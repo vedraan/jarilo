@@ -22,6 +22,7 @@
     "export": "JARILO_LOG_SOURCE=export node dist/ops/export.js",
     "import": "JARILO_LOG_SOURCE=export node dist/ops/export.js --import",
     "doctor": "JARILO_LOG_SOURCE=doctor node dist/ops/doctor.js",
+    "stores:secure": "JARILO_LOG_SOURCE=stores node dist/ops/stores-secure.js",
     "purge": "JARILO_LOG_SOURCE=purge node dist/ops/purge.js",
     "reconcile": "JARILO_LOG_SOURCE=reconcile node dist/ops/reconcile.js",
     "user": "JARILO_LOG_SOURCE=users node dist/ops/users.js",
@@ -31,7 +32,8 @@
     "eval": "JARILO_LOG_SOURCE=eval node dist/ops/eval.js",
     "test:pipeline": "JARILO_LOG_SOURCE=test npx tsx src/tests/pipeline.test.ts",
     "test:e2e": "JARILO_LOG_SOURCE=test npx tsx src/tests/e2e.test.ts",
-    "test:image": "JARILO_LOG_SOURCE=test npx tsx src/tests/image.test.ts"
+    "test:image": "JARILO_LOG_SOURCE=test npx tsx src/tests/image.test.ts",
+    "test:secure-stores": "JARILO_LOG_SOURCE=test npx tsx src/tests/secure-stores.test.ts"
   },
   "keywords": [
     "ai",

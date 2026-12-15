@@ -21,6 +21,7 @@
 //   curl -X POST http://localhost:6333/collections/jarilo_memories/snapshots
 
 import { QdrantClient } from '@qdrant/js-client-rest';
+import { qdrantClientOptions } from '../store-credentials.js';
 import { embed, EMBED_VERSION } from '../memory/embeddings.js';
 import { searchMemories } from '../memory/store.js';
 import { getEmbedVersion, setEmbedVersion, closeRedis } from '../cache/redis.js';
@@ -68,7 +69,7 @@ async function runProbes(label: string): Promise<ProbeResult[]> {
 
 async function main(): Promise<void> {
   const force = process.argv.includes('--force');
-  const qdrant = new QdrantClient({ url: QDRANT_URL });
+  const qdrant = new QdrantClient(qdrantClientOptions(QDRANT_URL));
 
   // ── Idempotency guard ──
   // The marker lives in Redis, which can be flushed. An unset marker is

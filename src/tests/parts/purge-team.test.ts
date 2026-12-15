@@ -10,6 +10,7 @@ import { QdrantClient } from '@qdrant/js-client-rest';
 import { getIncomingLinks, getOutgoingLinks, getRedis, storeLink } from '../../cache/redis.js';
 import { addUser } from '../../identity.js';
 import { withSocketRetry } from '../../memory/db.js';
+import { qdrantClientOptions } from '../../store-credentials.js';
 import { embed } from '../../memory/embeddings.js';
 import { buildContextBundle } from '../../memory/inject.js';
 import { storeEpisode, storeMemory } from '../../memory/store.js';
@@ -25,7 +26,7 @@ export default async function (kit: TestKit): Promise<void> {
   console.log('\n[purge-team] Purge and the team space: withdrawn copies are named and found, an owner is removed whole, shown.log is bounded');
 
   const assert: TestKit['assert'] = kit.assert;
-  const qdrant = withSocketRetry(new QdrantClient({ url: process.env.QDRANT_URL ?? 'http://localhost:6333' }));
+  const qdrant = withSocketRetry(new QdrantClient(qdrantClientOptions(process.env.QDRANT_URL ?? 'http://localhost:6333')));
   const redis = getRedis();
   const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
   const run = (script: string, args: string[], env: Record<string, string> = {}) =>

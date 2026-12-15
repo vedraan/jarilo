@@ -7,9 +7,10 @@
 # so could any other host on the network.
 #
 # Loopback binding leaves the host's own processes (the MCP server, the capture
-# pipeline, the gateway) working unchanged, while containers lose direct access.
-# Sandbox containers reach memory only through the authenticated HTTP gateway
-# (npm run gateway).
+# pipeline, the gateway) working unchanged, while containers on plain Linux lose
+# direct access. Sandbox containers are meant to reach memory only through the
+# authenticated HTTP gateway (npm run gateway) — which on Docker Desktop is
+# enforced by the passwords below, not by the loopback binding.
 #
 # The host side of each published port is a variable with today's value as its
 # default, so that a second stack can run beside the first:
@@ -22,10 +23,33 @@
 # Image versions are pinned on purpose. `latest` means the next `docker compose
 # pull` can change the storage engine under the data without anyone deciding to;
 # upgrade by editing the tag, after taking a backup.
+#
+# A loopback port is NOT a boundary everywhere: on Docker Desktop (Windows/WSL2,
+# macOS) every container reaches the host's loopback through
+# host.docker.internal. So Qdrant and Redis take passwords of their own, from the
+# `.env` next to this file (git-ignored; `npm run stores:secure` writes it), as
+# JARILO_QDRANT_API_KEY and JARILO_REDIS_PASSWORD — prefixed, because a bare
+# QDRANT_API_KEY or REDIS_PASSWORD in the shell would win over `.env` here and lock
+# the install out.
+# Unset, they run without one, exactly as before.
+#
+# Qdrant treats an EMPTY QDRANT__SERVICE__API_KEY as a key (every request is
+# answered 401), so the variable is exported only when there is a value: the
+# wrapper below does that and starts the image's own entrypoint. Redis gets its
+# password from a config file written inside the container, never from the
+# command line, which `docker ps` and a process list would show.
 services:
   qdrant:
     image: qdrant/qdrant:v1.17.1
     restart: unless-stopped
+    environment:
+      JARILO_QDRANT_API_KEY: ${JARILO_QDRANT_API_KEY:-}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -n "$$JARILO_QDRANT_API_KEY" ]; then export QDRANT__SERVICE__API_KEY="$$JARILO_QDRANT_API_KEY"; fi
+        exec ./entrypoint.sh
     ports:
       - "127.0.0.1:${JARILO_QDRANT_PUBLISH_PORT:-6333}:6333"
       - "127.0.0.1:${JARILO_QDRANT_GRPC_PUBLISH_PORT:-6334}:6334"
@@ -35,6 +59,23 @@ services:
   redis:
     image: redis:7.4.8-alpine
     restart: unless-stopped
+    environment:
+      JARILO_REDIS_PASSWORD: ${JARILO_REDIS_PASSWORD:-}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        # Fails closed: with a password set, any step that goes wrong ends the container instead of
+        # starting a Redis without one. A plain restart finds the old file, owned by redis, so it goes first.
+        set -e
+        if [ -n "$$JARILO_REDIS_PASSWORD" ]; then
+          umask 077
+          rm -f /tmp/jarilo-auth.conf
+          printf 'requirepass %s\n' "$$JARILO_REDIS_PASSWORD" > /tmp/jarilo-auth.conf
+          chown redis /tmp/jarilo-auth.conf
+          exec docker-entrypoint.sh redis-server /tmp/jarilo-auth.conf
+        fi
+        exec docker-entrypoint.sh redis-server
     ports:
       - "127.0.0.1:${JARILO_REDIS_PUBLISH_PORT:-6379}:6379"
     volumes:

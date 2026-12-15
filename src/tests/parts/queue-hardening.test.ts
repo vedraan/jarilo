@@ -18,6 +18,7 @@ import { getRedis, LINK_PREFIX } from '../../cache/redis.js';
 import { ingestTranscript } from '../../mcp/gateway-ingest.js';
 import { consolidateSession } from '../../memory/consolidation.js';
 import { withSocketRetry } from '../../memory/db.js';
+import { qdrantClientOptions } from '../../store-credentials.js';
 import { ensureCollection, pruneMemories, storeMemory } from '../../memory/store.js';
 import { recordShown } from '../../memory/team.js';
 import { purgeOwner, purgeSession } from '../../ops/purge.js';
@@ -38,7 +39,7 @@ export default async function (kit: TestKit): Promise<void> {
   console.log('\n[queue-hardening] A half-written entry, a slice stored twice, a model outage, reconcile, and loose ends');
 
   const assert: TestKit['assert'] = kit.assert;
-  const qdrant = withSocketRetry(new QdrantClient({ url: process.env.QDRANT_URL ?? 'http://localhost:6333' }));
+  const qdrant = withSocketRetry(new QdrantClient(qdrantClientOptions(process.env.QDRANT_URL ?? 'http://localhost:6333')));
   const redis = getRedis();
   const payloadOf = async (id: string) =>
     ((await qdrant.retrieve(kit.TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Payload | undefined);

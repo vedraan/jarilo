@@ -73,6 +73,7 @@ import {
 } from './gateway-ingest.js';
 import { exposureNotice, guardPrivateProjects, PLAIN_HTTP, readTlsSettings, storeLabel, sweepSettings } from './gateway-listen.js';
 import { createLogger } from '../logger.js';
+import { isStoreAuthError, probeRedis, redisAuthOptions } from '../store-credentials.js';
 import { COLLECTION, QDRANT_URL, rawQdrant } from '../memory/db.js';
 import { authenticate, loadUsers, strictWhenShared, usersFile } from '../identity.js';
 import { configuredOwner, currentOwner, runAsOwner } from '../owner.js';
@@ -790,10 +791,14 @@ async function main(): Promise<void> {
         // The store may still be starting beside this container: ask for up to 30 s.
         for (let attempt = 0; attempt < 15; attempt++) {
           try {
+            // A store that answers and refuses is not one to wait for: said at once, and said as what it is.
+            const redisUrl = process.env.REDIS_URL ?? 'redis://localhost:6379';
+            if (await probeRedis(redisAuthOptions(redisUrl), redisUrl, 3_000) === 'refused') return 'refused';
             const qdrant = rawQdrant();
             if (!(await qdrant.collectionExists(COLLECTION)).exists) return 0;
             return (await qdrant.count(COLLECTION, { exact: true })).count;
-          } catch {
+          } catch (err) {
+            if (isStoreAuthError(err)) return 'refused';
             await new Promise((resolve) => setTimeout(resolve, 2_000));
           }
         }

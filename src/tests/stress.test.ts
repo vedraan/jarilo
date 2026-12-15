@@ -22,6 +22,8 @@
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { Redis } from 'ioredis';
 import { v4 as uuid } from 'uuid';
+import './suite-credentials.js';
+import { qdrantClientOptions, redisAuthOptions } from '../store-credentials.js';
 import { embed } from '../memory/embeddings.js';
 import { EMBEDDING_DIM, MAX_ACTIVE_MEMORIES } from '../types/memory.js';
 
@@ -29,8 +31,8 @@ const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://localhost:6379';
 const TEST_COLLECTION = 'jarilo_stress_test';
 
-const qdrant = new QdrantClient({ url: QDRANT_URL });
-const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3 });
+const qdrant = new QdrantClient(qdrantClientOptions(QDRANT_URL));
+const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3, ...redisAuthOptions(REDIS_URL) });
 
 let passed = 0;
 let failed = 0;

@@ -27,6 +27,7 @@
 
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { currentOwner, isValidOwner, TEAM_OWNER } from '../owner.js';
+import { qdrantClientOptions, withStoreAuthErrors } from '../store-credentials.js';
 
 export const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
 export const COLLECTION = process.env.QDRANT_COLLECTION ?? 'jarilo_memories';
@@ -79,7 +80,7 @@ let client: QdrantClient | null = null;
  * writes points uses `db`, or it bypasses the owner filter.
  */
 export function rawQdrant(): QdrantClient {
-  if (!client) client = withSocketRetry(new QdrantClient({ url: QDRANT_URL }));
+  if (!client) client = withStoreAuthErrors(withSocketRetry(new QdrantClient(qdrantClientOptions(QDRANT_URL))), 'qdrant');
   return client;
 }
 

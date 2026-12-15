@@ -642,7 +642,7 @@ async function testDoctorCheck(kit: TestKit, dir: string): Promise<void> {
   process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
   try {
     const findings = await runDoctor();
-    kit.assert(findings.length === 14 && findings.at(-1)?.check === 'client hooks',
+    kit.assert(findings.length === 15 && findings.at(-1)?.check === 'client hooks',
       `doctor: the examination includes it (${findings.length} checks)`);
   } finally {
     process.env.HOME = saved.home;

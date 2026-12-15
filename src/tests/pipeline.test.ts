@@ -21,6 +21,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { EMBEDDING_DIM } from '../types/memory.js';
+// First: sets the stores' passwords in the environment, when the stores have any (see the module).
+import { suiteStoreEnv } from './suite-credentials.js';
 
 // Two runs on one machine destroy each other's data unless each names its own
 // collection and prefix. Without JARILO_TEST_SUFFIX the names are the usual ones.
@@ -66,7 +68,8 @@ delete process.env.JARILO_PIPELINE;
 // like the product's: a connection the store dropped while idle fails the next
 // request sent on it, and one unhandled failure ends the whole run with no result.
 const { withSocketRetry } = await import('../memory/db.js');
-const qdrant = withSocketRetry(new QdrantClient({ url: QDRANT_URL }));
+const { qdrantClientOptions } = await import('../store-credentials.js');
+const qdrant = withSocketRetry(new QdrantClient(qdrantClientOptions(QDRANT_URL)));
 
 const { getActiveMemoryCount } = await import('../memory/store.js');
 const { embed } = await import('../memory/embeddings.js');
@@ -92,7 +95,7 @@ function assert(condition: boolean, message: string) {
 // inheritance: a child given an environment object of its own would otherwise
 // fall back to the real ~/.jarilo.
 function childEnv() {
-  return { JARILO_LOG: FIXTURE_LOG, JARILO_HOME: FIXTURE_HOME, JARILO_LOG_SOURCE: LOG_TAG };
+  return { JARILO_LOG: FIXTURE_LOG, JARILO_HOME: FIXTURE_HOME, JARILO_LOG_SOURCE: LOG_TAG, ...suiteStoreEnv() };
 }
 
 /** A hook's: a temporary directory inside the fixture too. A test with its own says so after this. */
@@ -321,6 +324,8 @@ const ALLOWED_CATEGORIES = [
   'timeout', 'store error', 'build error', 'gateway unreachable', 'registration',
   // Local mode only, and asserted so below: the stage in flight when the budget ran out.
   'timeout (import)', 'timeout (store)', 'timeout (embed)', 'timeout (gather)',
+  // A store answered and refused the credentials (T110).
+  'store credentials',
 ];
 
 export interface HookRun {
@@ -382,7 +387,7 @@ function makeStubDist(
   name: string,
   behavior: 'ok' | 'hang' | 'throw' | 'empty' | 'huge'
     | 'hang-import' | 'hang-store' | 'hang-embed' | 'hang-after-embed' | 'slow-embed' | 'embed-refused'
-    | 'embed-http-error',
+    | 'embed-http-error' | 'store-refused',
   opts: {
     /** The patterns snapshot the bundle carries (v0.4). Default '[]'; null omits it, as a stale dist would. */
     patterns?: string | null;
@@ -433,6 +438,8 @@ function makeStubDist(
     'embed-http-error': `const res = await fetch("http://stub.invalid/api/embed", { method: "POST" });
       if (!res.ok) throw new Error("Ollama embed failed (404)"); ${OK}`,
     throw: 'throw new Error("qdrant is down");',
+    // What src/store-credentials.ts throws when a store answers 401 / NOAUTH.
+    'store-refused': 'const refused = new Error("Store credentials refused: stub"); refused.name = "StoreAuthError"; throw refused;',
     empty: bundle('"   \\n "', COMPACT),
     // Past the pipe buffer by a wide margin: measured intact to ~200 KB and
     // truncated at 256 KB before the flush was awaited. The COMPACT head is what
@@ -473,7 +480,7 @@ function makeStubDist(
 async function startStubGateway(behavior:
   | 'ok' | 'unauthorized' | 'malformed' | 'rpc-error' | 'hang'
   | 'tool-error' | 'no-text' | 'blank-text' | 'notification-after-result' | 'legacy-single'
-  | 'two-part',
+  | 'two-part' | 'tool-error-credentials',
   opts: {
     /** Third part of an 'ok' bundle (v0.4). Default '[]'. */
     patterns?: string;
@@ -519,6 +526,18 @@ async function startStubGateway(behavior:
           result: {
             isError: true,
             content: [{ type: 'text', text: 'Qdrant unreachable: connect ECONNREFUSED 127.0.0.1:6333' }],
+          },
+        }));
+        return;
+      }
+
+      if (behavior === 'tool-error-credentials') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: 'Store credentials refused: the vector store (Qdrant) did not accept the credentials this process holds (HTTP 401).' }],
           },
         }));
         return;

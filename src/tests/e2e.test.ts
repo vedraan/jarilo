@@ -22,6 +22,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Redis } from 'ioredis';
+import { suiteQdrantHeaders, suiteStoreEnv } from './suite-credentials.js';
+import { redisAuthOptions } from '../store-credentials.js';
 
 const REPO = new URL('../..', import.meta.url).pathname.replace(/\/$/, '');
 const QDRANT_URL = process.env.QDRANT_URL ?? 'http://localhost:6333';
@@ -54,7 +56,7 @@ function precondition(ok: boolean, message: string): void {
 precondition(spawnSync('claude', ['--version'], { encoding: 'utf8' }).status === 0, 'the `claude` CLI is not on PATH');
 precondition(existsSync(join(REPO, 'dist', 'pipeline', 'extract.js')), 'dist is not built — run `npm run build` first');
 try {
-  precondition((await fetch(`${QDRANT_URL}/collections`)).ok, `the vector store at ${QDRANT_URL} did not answer`);
+  precondition((await fetch(`${QDRANT_URL}/collections`, { headers: suiteQdrantHeaders() })).ok, `the vector store at ${QDRANT_URL} did not answer`);
 } catch {
   precondition(false, `the vector store at ${QDRANT_URL} is not reachable — run \`docker compose up -d\``);
 }
@@ -74,6 +76,8 @@ const storeEnv = {
   JARILO_HOME: home,
   JARILO_LOG: join(scratch, 'jarilo.log'),
   JARILO_OWNER: OWNER,
+  // Dropped from the caller's environment with the rest of JARILO_*; the scratch home has no stores.json.
+  ...suiteStoreEnv(),
 };
 const captureHook = { hooks: [{ type: 'command', command: `"${REPO}/src/hooks/capture-session.sh"`, timeout: 10 }] };
 const settings = JSON.stringify({
@@ -196,7 +200,7 @@ function injectedSection(sessionId: string, heading: string): string {
 async function storedPoints(): Promise<Array<Record<string, unknown>>> {
   const res = await fetch(`${QDRANT_URL}/collections/${COLLECTION}/points/scroll`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: suiteQdrantHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ limit: 200, with_payload: true, with_vector: false }),
   });
   if (!res.ok) return [];
@@ -365,8 +369,8 @@ async function teardown() {
   console.log('\n--- Teardown ---');
   // Give a still-running detached extractor a moment before its store vanishes.
   await new Promise((resolve) => setTimeout(resolve, 3_000));
-  await fetch(`${QDRANT_URL}/collections/${COLLECTION}`, { method: 'DELETE' }).catch(() => undefined);
-  const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3 });
+  await fetch(`${QDRANT_URL}/collections/${COLLECTION}`, { method: 'DELETE', headers: suiteQdrantHeaders() }).catch(() => undefined);
+  const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3, ...redisAuthOptions(REDIS_URL) });
   try {
     const keys = await redis.keys(`${REDIS_PREFIX}:*`);
     if (keys.length) await redis.del(...keys);

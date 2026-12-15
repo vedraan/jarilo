@@ -649,8 +649,8 @@ export default async function (kit: TestKit): Promise<void> {
       kit.assert(rendered.includes('invented-token-for-the-render-0000'),
         'WHAT THIS COVERS: the rendered config contains whatever gateway.env holds (here an invented token), which is why the example file warns that `docker compose config` must not be pasted anywhere');
       const committed = ['docker-compose.yml', 'docker-compose.gateway.yml', 'Dockerfile', 'gateway.env.example'].map(read).join('\n');
-      kit.assert(!/sk-ant-|invented-token/.test(committed) && !/TOKEN|SECRET|API_KEY|OAUTH/.test(read('docker-compose.gateway.yml').replace(/^\s*#.*$/gm, '')),
-        'the committed files hold no secret, and the compose file names no secret variable (the rendered environment does, through env_file: see above)');
+      kit.assert(!/sk-ant-|invented-token/.test(committed) && !/TOKEN|SECRET|API_KEY|OAUTH/.test(read('docker-compose.gateway.yml').replace(/^\s*#.*$/gm, '').replace(/^\s*JARILO_(QDRANT_API_KEY|REDIS_PASSWORD): \$\{JARILO_\1:-\}$/gm, '')),
+        'the committed files hold no secret, and the compose file names no secret variable but the two store passwords it passes on from .env, with no value (the rendered environment holds the rest, through env_file: see above)');
     }
   }
 }

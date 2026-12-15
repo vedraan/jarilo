@@ -149,6 +149,13 @@ const REMEDIES = {
     + '(see README: keep the model loaded).',
   'timeout (gather)': TIMEOUT_REMEDY,
   'store error': 'The memory store could not be reached; offer `cd {repo} && docker compose up -d`.',
+  // A store ANSWERED and refused the credentials: a different cure from a store that is
+  // down. Both stores are secured by `npm run stores:secure`; a session that started
+  // before that holds none, and the hook of the NEXT prompt reads them afresh.
+  'store credentials': 'A memory store refused the credentials held here, or they cannot be used (stores.json). '
+    + 'Offer, in this order: `cd {repo} && docker compose up -d` if the secrets were just changed; a restart of '
+    + 'this session and of a running gateway if it is older than that; `cd {repo} && npm run stores:secure` '
+    + 'if stores.json is gone.',
   'build error': 'The memory code is not built; offer `cd {repo} && npm run build`.',
   'gateway unreachable': 'The Jarilo gateway is not answering. It runs on the HOST, not in this '
     + 'container — {operator} needs to start it there.',
@@ -280,6 +287,8 @@ function categorize(err) {
   // undici rejects an AbortSignal.timeout with this, so it never passes
   // through fail() but is still plainly a timeout.
   if (err?.name === 'TimeoutError') return 'timeout';
+  // A store that answered and refused the credentials (StoreAuthError, src/store-credentials.ts).
+  if (err?.name === 'StoreAuthError') return 'store credentials';
   // Everything unforeseen — a TypeError from a dist export that moved, a
   // SyntaxError from a mangled body — is reported as a store problem rather
   // than as its own JavaScript shape.
@@ -1186,6 +1195,10 @@ async function fetchGateway(payload, query, external) {
   // tell the model not to call memory_load again. This is a failure and has to
   // leave by the failure path.
   if (result?.isError) {
+    // The gateway's own stores refused ITS credentials: not an outage, and not this container's to fix.
+    if (/Store credentials (refused|unusable):/.test(firstText(result.content))) {
+      throw fail('store credentials', 'the stores refused the gateway\'s credentials');
+    }
     throw fail('store error', `memory_load failed on the gateway: ${firstText(result.content).slice(0, 200) || 'no detail given'}`);
   }
 

@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync 
 import { join } from 'node:path';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { withSocketRetry } from '../../memory/db.js';
+import { qdrantClientOptions } from '../../store-credentials.js';
 import { consolidateSession } from '../../memory/consolidation.js';
 import { embed } from '../../memory/embeddings.js';
 import { searchByEmbedding, storeMemory } from '../../memory/store.js';
@@ -31,7 +32,7 @@ export default async function (kit: TestKit): Promise<void> {
   console.log('\n[pipeline-ends] The run line, undoing a DELETE, memory_consolidate attribution, and loose ends');
 
   const assert: TestKit['assert'] = kit.assert;
-  const qdrant = withSocketRetry(new QdrantClient({ url: process.env.QDRANT_URL ?? 'http://localhost:6333' }));
+  const qdrant = withSocketRetry(new QdrantClient(qdrantClientOptions(process.env.QDRANT_URL ?? 'http://localhost:6333')));
   const payloadOf = async (id: string) =>
     ((await qdrant.retrieve(kit.TEST_COLLECTION, { ids: [id], with_payload: true }))[0]?.payload as Record<string, unknown> | undefined);
 

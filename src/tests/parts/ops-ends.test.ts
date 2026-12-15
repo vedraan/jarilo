@@ -13,6 +13,7 @@ import { QdrantClient } from '@qdrant/js-client-rest';
 import { getIncomingLinks, getOutgoingLinks, getRedis, storeLink } from '../../cache/redis.js';
 import { ingestTranscript, MAX_INGEST_BODY_BYTES, MAX_MCP_BODY_BYTES } from '../../mcp/gateway-ingest.js';
 import { withSocketRetry } from '../../memory/db.js';
+import { qdrantClientOptions } from '../../store-credentials.js';
 import { storeMemory } from '../../memory/store.js';
 import { shareMemory } from '../../memory/team.js';
 import { checkQdrantVersion } from '../../ops/doctor.js';
@@ -86,7 +87,7 @@ export default async function (kit: TestKit): Promise<void> {
   console.log('\n[ops-ends] Timeline and team space, directory modes, chunked 413, purge of queue and Redis, Qdrant version');
 
   const assert: TestKit['assert'] = kit.assert;
-  const qdrant = withSocketRetry(new QdrantClient({ url: process.env.QDRANT_URL ?? 'http://localhost:6333' }));
+  const qdrant = withSocketRetry(new QdrantClient(qdrantClientOptions(process.env.QDRANT_URL ?? 'http://localhost:6333')));
   const redis = getRedis();
   const as = <T>(owner: string, fn: () => Promise<T>): Promise<T> => runAsOwner(owner, fn);
   const exists = async (id: string) => (await qdrant.retrieve(kit.TEST_COLLECTION, { ids: [id] })).length === 1;

@@ -18,9 +18,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeRedis, getEmbedVersion, getRedis } from '../cache/redis.js';
+import {
+  isStoreAuthError, probeRedis, qdrantFetch, redisAuthOptions, redisConnectionOf, STORE_CURES, storeCredentials,
+} from '../store-credentials.js';
 import { isMain } from '../is-main.js';
 import { clientsFile, readClients, type ClientSeen } from '../mcp/gateway-ingest.js';
 import { EMBED_VERSION } from '../memory/embeddings.js';
+import { multiUser } from '../identity.js';
 import { currentOwner } from '../owner.js';
 import { PAYLOAD_INDEXES } from '../types/memory.js';
 import { privateProjects } from '../scope.js';
@@ -332,14 +336,35 @@ export function checkClientHooks(root: string, jariloHome: string, now: number):
 
 // ── checks that ask a service ────────────────────────────────────────
 
-export async function checkVectorStore(): Promise<Finding> {
+/** The compose command that recreates the stack with the gateway container: BOTH files. */
+export const GATEWAY_COMPOSE_UP = 'docker compose -f docker-compose.yml -f docker-compose.gateway.yml up -d';
+
+/**
+ * What to do about a store that refuses this machine's credentials: the cures in the order to try
+ * them. In a gateway container the cure runs on the HOST — the container has no checkout of the
+ * host's and does not hold the secrets' source (the checkout's .env) — and recreates the stack with
+ * both compose files, or the gateway would be left out of it.
+ */
+function refusedRemedy(container = false): string {
+  if (container) {
+    return 'On the HOST, in the checkout: if the secrets were just changed, recreate the stack with '
+      + `\`${GATEWAY_COMPOSE_UP}\`; if .env lost them, run \`npm run stores:secure\` first (it writes .env back `
+      + 'from stores.json) and then that command.';
+  }
+  return `${STORE_CURES.replace(/^In this order: /, 'In this order, in ' + repoRoot() + ': ')}`;
+}
+
+export async function checkVectorStore(container = false): Promise<Finding> {
   const check = 'vector store';
   const remedy = `cd ${repoRoot()} && docker compose up -d`;
+  const secureRemedy = refusedRemedy(container);
+  const refusedDetail = `${QDRANT_URL} refused the credentials this machine holds (HTTP 401)`;
   try {
-    const res = await fetch(`${QDRANT_URL}/collections/${COLLECTION}`);
+    const res = await qdrantFetch(`${QDRANT_URL}/collections/${COLLECTION}`);
     if (res.status === 404) {
       return warn(check, `reachable, but the collection ${COLLECTION} does not exist yet`, 'it is created on first use');
     }
+    if (res.status === 401 || res.status === 403) return fail(check, refusedDetail, secureRemedy);
     if (!res.ok) return fail(check, `${QDRANT_URL} answered HTTP ${res.status}`, remedy);
     const info = ((await res.json()) as {
       result: { points_count?: number; payload_schema?: Record<string, unknown> };
@@ -363,7 +388,7 @@ export async function checkQdrantVersion(url: string = QDRANT_URL): Promise<Find
   const check = 'qdrant version';
   let version: unknown;
   try {
-    const res = await fetch(`${url}/`);
+    const res = await qdrantFetch(`${url}/`);
     if (res.ok) version = ((await res.json()) as { version?: unknown } | null)?.version;
   } catch {
     // The vector-store check reports an unreachable store; no need to say it twice.
@@ -375,8 +400,9 @@ export async function checkQdrantVersion(url: string = QDRANT_URL): Promise<Find
     : ok(check, `Qdrant ${version}`);
 }
 
-export async function checkRedis(): Promise<Finding> {
+export async function checkRedis(container = false): Promise<Finding> {
   const check = 'redis';
+  const refused = (): Finding => fail(check, 'Redis refused the credentials this machine holds', refusedRemedy(container));
   try {
     await getRedis().ping();
     const version = await getEmbedVersion();
@@ -386,8 +412,107 @@ export async function checkRedis(): Promise<Finding> {
     }
     return ok(check, version === null ? 'reachable (no embedding-scheme marker yet)' : `reachable; embedding scheme ${version}`);
   } catch (err) {
+    if (isStoreAuthError(err)) return refused();
+    // A refusal can arrive as nothing but "Connection is closed". Ask again, and listen for what the server said.
+    const url = process.env.REDIS_URL ?? 'redis://localhost:6379';
+    try {
+      if (await probeRedis(redisAuthOptions(url), url) === 'refused') return refused();
+    } catch {
+      // Fall through to the plain report.
+    }
     return fail(check, `not reachable (${reason(err)})`, `cd ${repoRoot()} && docker compose up -d`);
   }
+}
+
+/**
+ * Can anyone who reaches the stores' ports use them WITHOUT credentials? Both are
+ * asked the way a container on Docker Desktop would ask: no key, no password.
+ *
+ * Refused is the good answer. On Docker Desktop (WSL2, macOS) a container reaches
+ * the host's loopback through host.docker.internal, past the gateway's token and
+ * every owner filter, so a store that answers here lets any container read and
+ * write all memory. With users on record that is not a warning: their memory is
+ * in the same collection.
+ */
+export async function checkStoreAccess(
+  qdrantUrl: string = QDRANT_URL,
+  redisUrl: string = process.env.REDIS_URL ?? 'redis://localhost:6379',
+  users: boolean | null = null,
+  held: { qdrant: boolean; redis: boolean } | null = null,
+  container = false,
+): Promise<Finding> {
+  const check = 'store access';
+  type Answer = 'answered' | 'refused' | 'unasked';
+
+  let qdrant: Answer = 'unasked';
+  try {
+    const res = await fetch(`${qdrantUrl}/collections`, { signal: AbortSignal.timeout(5_000) });
+    if (res.ok) qdrant = 'answered';
+    else if (res.status === 401 || res.status === 403) qdrant = 'refused';
+  } catch {
+    // Not reachable: said below, and by the vector-store check.
+  }
+
+  // The one connection made deliberately without credentials: it asks what a container would be
+  // answered. The URL is read the way ioredis reads it (a scheme-less host:port included), and
+  // only where to connect is kept.
+  let redis: Answer = 'unasked';
+  try {
+    const { host, port, tls } = redisConnectionOf(redisUrl);
+    const answer = await probeRedis({ host, port, ...(tls ? { tls } : {}) }, null);
+    redis = answer === 'ok' ? 'answered' : answer === 'refused' ? 'refused' : 'unasked';
+  } catch {
+    // Not parseable or not reachable: unasked.
+  }
+
+  const answered = [qdrant === 'answered' ? 'Qdrant' : '', redis === 'answered' ? 'Redis' : ''].filter(Boolean);
+  const unasked = [qdrant === 'unasked' ? 'Qdrant' : '', redis === 'unasked' ? 'Redis' : ''].filter(Boolean);
+  const secure = container
+    ? `On the HOST, in the checkout: npm run stores:secure, then npm run backup, then \`${GATEWAY_COMPOSE_UP}\` (BOTH files), and restart sessions`
+    : `cd ${repoRoot()} && npm run stores:secure   (then npm run backup, docker compose up -d, and restart sessions and the gateway)`;
+
+  if (answered.length === 0) {
+    if (unasked.length) {
+      return warn(check, `${unasked.join(' and ')} could not be asked (not reachable): whether a container could read ${unasked.length === 2 ? 'them' : 'it'} is unknown`,
+        container ? `On the HOST, in the checkout: \`${GATEWAY_COMPOSE_UP}\`, then run the doctor again`
+          : `cd ${repoRoot()} && docker compose up -d   (then run the doctor again)`);
+    }
+    return ok(check, 'both stores refuse a request without credentials');
+  }
+
+  // Secrets are on record here, and a store answers without them: it was recreated without its
+  // password (a lost or moved .env), and what looks secured is not.
+  let holds = held;
+  if (holds === null) {
+    try {
+      const credentials = storeCredentials();
+      holds = { qdrant: credentials.qdrantApiKey !== undefined, redis: credentials.redisPassword !== undefined };
+    } catch {
+      holds = { qdrant: false, redis: false };
+    }
+  }
+  const lost = answered.filter((name) => (name === 'Qdrant' ? holds.qdrant : holds.redis));
+  if (lost.length) {
+    return fail(check, `stores.json holds a secret for ${lost.join(' and ')}, but ${lost.length === 2 ? 'they answer' : 'it answers'} without one: `
+      + 'the container was recreated without its password (a lost or moved .env?), so every container can read and write all memory',
+    container
+      ? `On the HOST, in the checkout: npm run stores:secure (it writes .env back from stores.json), then \`${GATEWAY_COMPOSE_UP}\``
+      : `cd ${repoRoot()} && npm run stores:secure   (it writes .env back from stores.json), then docker compose up -d`);
+  }
+
+  let usersOn = users;
+  if (usersOn === null) {
+    try {
+      usersOn = multiUser(process.env.JARILO_HOME || join(homedir(), '.jarilo'));
+    } catch {
+      usersOn = false;
+    }
+  }
+  const detail = `${answered.join(' and ')} answer${answered.length === 1 ? 's' : ''} without credentials: on Docker Desktop `
+    + 'every container can read and write all memory through host.docker.internal'
+    + (usersOn ? ', and other people\'s memory is in the same store' : '')
+    + (unasked.length ? `; ${unasked.join(' and ')} could not be asked` : '');
+  return usersOn ? fail(check, detail, secure) : warn(check, detail, secure);
 }
 
 export async function checkEmbedding(): Promise<Finding> {
@@ -424,7 +549,7 @@ export async function checkOwner(): Promise<Finding> {
     return fail(check, reason(err), 'fix JARILO_OWNER, or `owner` in config.json');
   }
   try {
-    const res = await fetch(`${QDRANT_URL}/collections/${COLLECTION}/points/count`, {
+    const res = await qdrantFetch(`${QDRANT_URL}/collections/${COLLECTION}/points/count`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ exact: true, filter: { must: [{ is_empty: { key: 'owner' } }] } }),
@@ -515,6 +640,8 @@ export function containerRemedy(remedy: string, root: string): string {
 }
 
 function forContainer(finding: Finding, root: string): Finding {
+  // Already written for the host's shell.
+  if (finding.remedy?.startsWith('On the HOST')) return finding;
   return finding.remedy ? { ...finding, remedy: containerRemedy(finding.remedy, root) } : finding;
 }
 
@@ -536,9 +663,12 @@ export async function runDoctor(now: number = Date.now(), opts: { gateway?: bool
     // No hooks, directive, MCP registration or build: those belong to a
     // workstation, and a container has no source tree to compare dist with.
     const findings = [
-      await checkVectorStore(),
+      await checkVectorStore(true),
       await checkQdrantVersion(),
-      await checkRedis(),
+      await checkRedis(true),
+      // From inside the stack's network, asked the way any other container would be answered; users.json
+      // is the one in this container's own home.
+      await checkStoreAccess(undefined, undefined, null, null, true),
       await checkEmbedding(),
       checkClaudeCli(),
       checkModelLogin(process.env, claudeDir),
@@ -554,6 +684,7 @@ export async function runDoctor(now: number = Date.now(), opts: { gateway?: bool
     await checkVectorStore(),
     await checkQdrantVersion(),
     await checkRedis(),
+    await checkStoreAccess(),
     await checkEmbedding(),
     checkBuild(root),
     checkClaudeCli(),

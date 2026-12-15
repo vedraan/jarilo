@@ -14,8 +14,10 @@
 # Published on loopback only. Anything outside this machine reaches it through a TLS proxy
 # on the host in front of 127.0.0.1.
 #
-# Two networks. `default` carries Qdrant, Redis and Ollama, which have no password, and the
-# gateway reaches them there. `clients` carries the gateway ONLY, plus whatever you attach:
+# Two networks. `default` carries Qdrant, Redis and Ollama, and the gateway reaches them there
+# (Qdrant and Redis have a password when `npm run stores:secure` has been run; the gateway is
+# given it below, and on Docker Desktop that is also what keeps any other container out of
+# them through host.docker.internal). `clients` carries the gateway ONLY, plus whatever you attach:
 # a client container on this machine joins `clients` (docker run --network <project>_clients,
 # or `networks: clients: external: true, name: <project>_clients` in its own compose file)
 # and uses http://gateway:8801. On Linux a container cannot reach the host's 127.0.0.1, and
@@ -37,6 +39,10 @@ services:
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379
       OLLAMA_URL: http://ollama:11434
+      # The stores' passwords, from the .env of the checkout (`npm run stores:secure` writes it): the same
+      # two values docker-compose.yml hands Qdrant and Redis. Empty means the stores have none.
+      JARILO_QDRANT_API_KEY: ${JARILO_QDRANT_API_KEY:-}
+      JARILO_REDIS_PASSWORD: ${JARILO_REDIS_PASSWORD:-}
       # Only loopback or a TLS proxy is in front of the published port.
       JARILO_GATEWAY_PLAIN_HTTP: behind-proxy
       # Here and not in gateway.env: the published mapping below needs the same number, and

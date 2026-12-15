@@ -93,6 +93,9 @@ const ports = {
   JARILO_OLLAMA_PUBLISH_PORT: String(await freePort()),
   JARILO_GATEWAY_PUBLISH_PORT: String(await freePort()),
 };
+// The second stack runs WITH both passwords (T110): the gateway has to work against stores that
+// want them, and a container on this machine must be refused by those stores. Made up here, like the token.
+const storeSecrets = { JARILO_QDRANT_API_KEY: randomBytes(24).toString('hex'), JARILO_REDIS_PASSWORD: randomBytes(24).toString('hex') };
 const GATEWAY = `http://127.0.0.1:${ports.JARILO_GATEWAY_PUBLISH_PORT}`;
 
 // The stand-in model: a facts answer carrying one fact the test then looks for. The fact is
@@ -131,7 +134,7 @@ function compose(args: string[], opts: { input?: string; timeout?: number; env?:
     '-f', join(work, 'override.yml'), ...args,
   ], {
     encoding: 'utf8', input: opts.input, timeout: opts.timeout ?? 600_000, maxBuffer: 64 * 1024 * 1024,
-    env: { ...process.env, ...ports, ...opts.env },
+    env: { ...process.env, ...ports, ...storeSecrets, ...opts.env },
   });
   return { status: run.status, out: `${run.stdout ?? ''}`, err: `${run.stderr ?? ''}` };
 }
@@ -255,6 +258,40 @@ try {
   assert(networks.join(' ') === `${PROJECT}_clients ${PROJECT}_default` && storeNets.every((n) => n === `${PROJECT}_default`),
     `the gateway is on both networks and the stores on the default one only (${networks.join(',')} | ${storeNets.join(',')})`);
 
+  // ── the stores have passwords: a container on this machine is refused ──
+  console.log('\n[image] Store passwords');
+  // The same client container as above, asking through host.docker.internal, which is where Docker Desktop
+  // lets any container reach the host's loopback and so the published store ports.
+  const throughHost = spawnSync('docker', [
+    'run', '--rm', '-e', `RIGHT=${storeSecrets.JARILO_QDRANT_API_KEY}`, '--network', `${PROJECT}_clients`, '--add-host', 'host.docker.internal:host-gateway', '--entrypoint', 'node', IMAGE, '-e', `
+      const net = require('net');
+      const ask = (port, text) => new Promise((resolve) => {
+        const s = net.connect({ host: 'host.docker.internal', port, timeout: 4000 });
+        s.on('connect', () => s.write(text));
+        s.on('data', (d) => { s.destroy(); resolve(String(d).split('\\r\\n')[0]); });
+        s.on('timeout', () => { s.destroy(); resolve('timeout'); });
+        s.on('error', (e) => resolve(e.code || 'error'));
+      });
+      (async () => {
+        const out = {};
+        for (const [label, key] of [['none', null], ['wrong', 'wrong-key-0000000000'], ['right', process.env.RIGHT]]) {
+          try { const r = await fetch('http://host.docker.internal:${ports.JARILO_QDRANT_PUBLISH_PORT}/collections', { headers: key ? { 'api-key': key } : {} }); out['qdrant_' + label] = r.status; } catch (e) { out['qdrant_' + label] = 'none'; }
+        }
+        out.redis = await ask(${ports.JARILO_REDIS_PUBLISH_PORT}, 'PING\\r\\n');
+        console.log(JSON.stringify(out));
+      })();`,
+  ], { encoding: 'utf8', timeout: 120_000 });
+  let hostSeen: Record<string, unknown> = {};
+  try { hostSeen = JSON.parse(throughHost.stdout.trim().split('\n').pop() ?? '{}'); } catch { /* asserted below */ }
+  assert(hostSeen.qdrant_none === 401 && hostSeen.qdrant_wrong === 401 && hostSeen.qdrant_right === 200,
+    `a container on the clients network, through host.docker.internal, is answered 401 by Qdrant without the key and with a wrong one — and the right one still opens it, so the port was reachable (${throughHost.stdout.trim().slice(0, 200)} ${throughHost.stderr.slice(0, 120)})`);
+  assert(typeof hostSeen.redis === 'string' && /^-NOAUTH/.test(hostSeen.redis as string), `and Redis answers it NOAUTH (${String(hostSeen.redis)})`);
+  const gatewayEnv = spawnSync('docker', ['inspect', '--format', '{{json .Config.Env}}', containerId()], { encoding: 'utf8' }).stdout;
+  assert(gatewayEnv.includes(storeSecrets.JARILO_QDRANT_API_KEY) && gatewayEnv.includes(storeSecrets.JARILO_REDIS_PASSWORD),
+    'the gateway container was given both values by docker-compose.gateway.yml');
+  const psText = spawnSync('docker', ['ps', '--no-trunc', '--format', '{{.Names}} {{.Command}}'], { encoding: 'utf8' }).stdout;
+  assert(!psText.includes(storeSecrets.JARILO_QDRANT_API_KEY) && !psText.includes(storeSecrets.JARILO_REDIS_PASSWORD), 'neither value is in what `docker ps` shows');
+
   // ── tools ──
   console.log('\n[image] Memory');
   const saved = await mcp(token, 'memory_save', { content: FACT_B, tier: 'mid', tags: ['project:image-test'], importance: 0.7 });
@@ -374,6 +411,12 @@ try {
   const linesAfter = Number(compose(['run', '--rm', '--no-deps', '-T', 'gateway', 'sh', '-c', 'wc -l < /data/pipeline.log'], { timeout: 120_000 }).out.trim().split('\n').pop());
   assert(refused.status === 1 && /already holds \d+ records/.test(refused.err) && /JARILO_PRIVATE_PROJECTS/.test(refused.err) && /config\.json/.test(refused.err),
     `a gateway started on a store that holds records, with no declaration, refuses and names both ways out (${refused.status} ${refused.err.trim().split('\n').pop()?.slice(0, 160)})`);
+  // The same start with a store that REFUSES this container's key: not a missing declaration, and not a store that is down.
+  const wrongKey = compose(['run', '--rm', '--no-deps', '-T', '-e', 'JARILO_QDRANT_API_KEY=wrong-key-0000000000', 'gateway'], { timeout: 180_000 });
+  assert(wrongKey.status === 1 && /REFUSED the credentials/.test(wrongKey.err) && /npm run stores:secure/.test(wrongKey.err)
+    && wrongKey.err.includes('-f docker-compose.yml -f docker-compose.gateway.yml') && !/JARILO_PRIVATE_PROJECTS|privateProjects|cannot be asked/.test(wrongKey.err)
+    && !wrongKey.err.includes('wrong-key-0000000000') && !wrongKey.err.includes(storeSecrets.JARILO_QDRANT_API_KEY),
+    `a gateway whose key the store refuses says so, names the host cure with both compose files, and does not advise the private-projects declaration (${wrongKey.status} ${wrongKey.err.trim().split('\n').pop()?.slice(0, 160)})`);
   assert(Number.isInteger(linesBefore) && linesAfter === linesBefore, `and ran nothing first: no sweep line was added to pipeline.log (${linesBefore} -> ${linesAfter})`);
   const declared = compose(['run', '--rm', '--no-deps', '-T', '-e', 'JARILO_PRIVATE_PROJECTS=', 'gateway', 'node', '-e',
     `import('/app/dist/mcp/gateway-listen.js').then(async (m) => { const r = await m.guardPrivateProjects({ env: process.env, home: '/data', count: async () => 5 }); console.log(JSON.stringify(r)); })`], { timeout: 120_000 });

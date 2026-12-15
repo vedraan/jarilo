@@ -25,6 +25,7 @@ import {
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { closeRedis, getRedis } from '../cache/redis.js';
+import { asStoreError, qdrantFetch as authedFetch } from '../store-credentials.js';
 import { createLogger } from '../logger.js';
 import { isMain } from '../is-main.js';
 
@@ -107,7 +108,7 @@ function completeBackups(): string[] {
  */
 async function qdrantFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
   try {
-    return await fetch(`${QDRANT_URL}${path}`, init);
+    return await authedFetch(`${QDRANT_URL}${path}`, init);
   } catch (err) {
     const code = (err as { cause?: { code?: string } })?.cause?.code;
     if (retry && (code === 'UND_ERR_SOCKET' || code === 'ECONNRESET')) return qdrantFetch(path, init, false);
@@ -115,12 +116,19 @@ async function qdrantFetch(path: string, init: RequestInit = {}, retry = true): 
   }
 }
 
+/** An HTTP failure from the vector store; a refusal of the credentials is said as one. */
+function httpFailure(message: string, status: number): unknown {
+  return asStoreError(Object.assign(new Error(message), { status }), 'qdrant');
+}
+
 async function qdrantJson(method: string, path: string, body?: unknown): Promise<unknown> {
   const res = await qdrantFetch(path, {
     method,
     ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   });
-  if (!res.ok) throw new Error(`qdrant ${method} ${path} answered HTTP ${res.status}`);
+  if (!res.ok) {
+    throw httpFailure(`qdrant ${method} ${path} answered HTTP ${res.status}`, res.status);
+  }
   return ((await res.json()) as { result: unknown }).result;
 }
 
@@ -175,7 +183,7 @@ export async function runBackup(opts: { now?: Date; keep?: number } = {}): Promi
     let snapshot: Buffer;
     try {
       const res = await qdrantFetch(snapshotPath);
-      if (!res.ok) throw new Error(`snapshot download answered HTTP ${res.status}`);
+      if (!res.ok) throw httpFailure(`snapshot download answered HTTP ${res.status}`, res.status);
       snapshot = Buffer.from(await res.arrayBuffer());
     } finally {
       await qdrantFetch(`${snapshotPath}?wait=true`, { method: 'DELETE' }).catch((err) => {
@@ -316,7 +324,7 @@ export async function restoreDrill(name?: string): Promise<DrillResult> {
     const form = new FormData();
     form.append('snapshot', new Blob([new Uint8Array(snapshot)]), manifest.snapshot.file);
     const res = await qdrantFetch(`/collections/${scratch}/snapshots/upload?priority=snapshot&wait=true`, { method: 'POST', body: form });
-    if (!res.ok) throw new Error(`snapshot upload answered HTTP ${res.status}`);
+    if (!res.ok) throw httpFailure(`snapshot upload answered HTTP ${res.status}`, res.status);
     restored = await countPoints(scratch);
   } finally {
     await qdrantFetch(`/collections/${scratch}`, { method: 'DELETE' }).catch(() => undefined);

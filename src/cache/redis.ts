@@ -21,6 +21,7 @@ import { v4 as uuid } from 'uuid';
 import type { Memory } from '../types/memory.js';
 import type { MemoryLink, LinkType } from '../types/memory.js';
 import { createLogger } from '../logger.js';
+import { redisAuthOptions, withStoreAuthErrors } from '../store-credentials.js';
 
 const log = createLogger('redis');
 
@@ -35,7 +36,10 @@ let client: Redis | null = null;
  */
 export function getRedis(): Redis {
   if (!client) {
-    client = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3 });
+    client = withStoreAuthErrors(
+      new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 3, ...redisAuthOptions(REDIS_URL) }),
+      'redis',
+    );
   }
   return client;
 }

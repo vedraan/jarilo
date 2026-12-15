@@ -156,7 +156,7 @@ async function testSocketRetry() {
     && !isDroppedSocket(new Error('Not found')),
     'a refused connection — the store being down — is not mistaken for a dropped socket');
   const source = readFileSync(new URL('../../memory/db.ts', import.meta.url).pathname, 'utf8');
-  assert(source.includes('client = withSocketRetry(new QdrantClient({ url: QDRANT_URL }));'),
+  assert(source.includes('withSocketRetry(new QdrantClient(qdrantClientOptions(QDRANT_URL)))'),
     'the one vector-store client is created wrapped');
 }
 

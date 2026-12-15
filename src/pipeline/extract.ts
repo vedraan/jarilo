@@ -37,10 +37,10 @@ import { ensureCollection, searchByEmbedding, getMemoriesByTag, promoteMemories,
 import { embed } from '../memory/embeddings.js';
 import { consolidateSession, type ExtractedMemory } from '../memory/consolidation.js';
 import { updateGoal, createOrUpdateGoal } from '../memory/goals.js';
-import { Redis } from 'ioredis';
 import { closeRedis } from '../cache/redis.js';
 import { SESSION_FILE_PREFIX, currentUid, sessionDirectory } from '../session-files.js';
 import { db, QDRANT_URL } from '../memory/db.js';
+import { probeRedis, qdrantFetch, redisAuthOptions, redisUrlHasPassword } from '../store-credentials.js';
 import { createLogger } from '../logger.js';
 import { maybeBackup } from '../ops/backup.js';
 import { isMain } from '../is-main.js';
@@ -330,6 +330,10 @@ export function runHeadless(prompt: string): Promise<string> {
   // everyone's memory.
   const env: NodeJS.ProcessEnv = { ...process.env, JARILO_PIPELINE: '1' };
   delete env.JARILO_GATEWAY_TOKEN;
+  // Likewise the stores' own credentials: the model's process opens no store.
+  delete env.JARILO_QDRANT_API_KEY;
+  delete env.JARILO_REDIS_PASSWORD;
+  if (env.REDIS_URL && redisUrlHasPassword(env.REDIS_URL)) delete env.REDIS_URL;
 
   return new Promise((resolve, reject) => {
     const cannotStart = (err: unknown) =>
@@ -2450,40 +2454,33 @@ const PROBE_TIMEOUT_MS = 5_000;
  * Redis is asked through a client of its own, which does not retry: the shared
  * one would be left reconnecting, and could not then be closed cleanly.
  */
-async function storeAvailable(): Promise<boolean> {
-  const answers = async (url: string): Promise<boolean> => {
+async function storeAvailable(): Promise<'ok' | 'down' | 'refused'> {
+  // A store that ANSWERS and refuses the credentials is not down: nothing is run
+  // and no attempt is spent, but the log says which it is.
+  let refused = false;
+  const answers = async (url: string, authed = false): Promise<boolean> => {
     try {
-      return (await fetch(url, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })).ok;
+      const res = await (authed ? qdrantFetch : fetch)(url, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+      if (res.status === 401 || res.status === 403) refused = true;
+      return res.ok;
     } catch {
       return false;
     }
   };
   const redisAnswers = async (): Promise<boolean> => {
-    const probe = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379', {
-      lazyConnect: true, maxRetriesPerRequest: 0, retryStrategy: () => null, connectTimeout: PROBE_TIMEOUT_MS,
-    });
-    probe.on('error', () => { /* the answer below says it */ });
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([
-        probe.connect().then(() => probe.ping()),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), PROBE_TIMEOUT_MS); }),
-      ]);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      clearTimeout(timer);
-      probe.disconnect();
-    }
+    const url = process.env.REDIS_URL ?? 'redis://localhost:6379';
+    const answer = await probeRedis(redisAuthOptions(url), url, PROBE_TIMEOUT_MS);
+    if (answer === 'refused') refused = true;
+    return answer === 'ok';
   };
 
   const up = await Promise.all([
-    answers(`${QDRANT_URL}/collections`),
+    answers(`${QDRANT_URL}/collections`, true),
     redisAnswers(),
     answers(`${process.env.OLLAMA_URL ?? 'http://localhost:11435'}/api/version`),
   ]);
-  return up.every(Boolean);
+  if (up.every(Boolean)) return 'ok';
+  return refused ? 'refused' : 'down';
 }
 
 const USAGE = 'usage: extract.js --session <id> | --sweep | --requeue';
@@ -2533,13 +2530,17 @@ async function main(): Promise<number> {
 
   // Asked once, before anything is run: with no store there is nothing to do,
   // and nothing to count against any entry.
-  if (!await storeAvailable()) {
+  const available = await storeAvailable();
+  if (available !== 'ok') {
+    const reason = available === 'refused' ? 'store-credentials' : 'store-unavailable';
     pruneFiles();
     const waiting = sessionId && !sweepOnly ? readQueueEntry(sessionId) : null;
     logLine(sessionId && !sweepOnly
-      ? `run session=${waiting?.sessionId ?? sessionId} status=skipped reason=store-unavailable project=${waiting?.project ?? 'unknown'}`
-      : 'sweep status=skipped reason=store-unavailable');
-    log.warn('the store or the embedding endpoint did not answer; nothing was processed');
+      ? `run session=${waiting?.sessionId ?? sessionId} status=skipped reason=${reason} project=${waiting?.project ?? 'unknown'}`
+      : `sweep status=skipped reason=${reason}`);
+    log.warn(available === 'refused'
+      ? 'a store refused the credentials this machine holds (run `npm run stores:secure`); nothing was processed'
+      : 'the store or the embedding endpoint did not answer; nothing was processed');
     return 1;
   }
 
