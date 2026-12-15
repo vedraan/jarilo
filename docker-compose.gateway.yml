@@ -1,0 +1,66 @@
+# The Jarilo gateway as a container, added to the stack the way docker-compose.gpu.yml is:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gateway.yml up -d --build
+#
+# A file of its own, not a profile in docker-compose.yml: it uses nothing newer than the
+# short forms every Compose 2 parses, and the default stack must keep working on installs
+# whose Compose is older than the one this was tested with (see README: Run the gateway
+# in a container). `docker compose up -d` with docker-compose.yml alone starts what it always did.
+#
+# Secrets come from gateway.env (git-ignored; see gateway.env.example). The file has to
+# exist when this one is used. `docker compose config` PRINTS what env_file holds: do not
+# paste its output anywhere.
+#
+# Published on loopback only. Anything outside this machine reaches it through a TLS proxy
+# on the host in front of 127.0.0.1.
+#
+# Two networks. `default` carries Qdrant, Redis and Ollama, which have no password, and the
+# gateway reaches them there. `clients` carries the gateway ONLY, plus whatever you attach:
+# a client container on this machine joins `clients` (docker run --network <project>_clients,
+# or `networks: clients: external: true, name: <project>_clients` in its own compose file)
+# and uses http://gateway:8801. On Linux a container cannot reach the host's 127.0.0.1, and
+# putting a client on `default` would hand it the stores.
+services:
+  gateway:
+    build:
+      context: .
+    restart: unless-stopped
+    # The extractors are detached children of the gateway and need a reaper.
+    init: true
+    depends_on:
+      - qdrant
+      - redis
+      - ollama
+    env_file:
+      - gateway.env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6379
+      OLLAMA_URL: http://ollama:11434
+      # Only loopback or a TLS proxy is in front of the published port.
+      JARILO_GATEWAY_PLAIN_HTTP: behind-proxy
+      # Here and not in gateway.env: the published mapping below needs the same number, and
+      # Compose reads variables for the mapping from the shell or .env, not from env_file.
+      JARILO_GATEWAY_PORT: ${JARILO_GATEWAY_PORT:-8801}
+    ports:
+      - "127.0.0.1:${JARILO_GATEWAY_PUBLISH_PORT:-8801}:${JARILO_GATEWAY_PORT:-8801}"
+    volumes:
+      - jarilo_home:/data
+      - jarilo_backups:/data/backups
+    networks:
+      - default
+      - clients
+    healthcheck:
+      test: ["CMD", "node", "dist/ops/healthcheck.js"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+networks:
+  # Named <project>_clients, so that a second stack (-p second) has its own.
+  clients: {}
+
+volumes:
+  jarilo_home:
+  jarilo_backups:

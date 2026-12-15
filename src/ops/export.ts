@@ -10,7 +10,7 @@
 //     manifest.json    format, versions and counts, written last
 //
 //   npm run export -- [--out <dir>] [--owner <id>]
-//   npm run import -- <dir> [--skip-existing] [--dry-run]
+//   npm run import -- <dir> [--skip-existing] [--dry-run] [--allow-undeclared]
 //
 // Vectors are left out because they are derived: an import computes them again.
 // An import REPRODUCES, it does not judge — no deduplication, no tag stripping,
@@ -35,6 +35,7 @@ import { embed } from '../memory/embeddings.js';
 import { embedAll } from '../memory/patterns.js';
 import { ensureCollection } from '../memory/store.js';
 import { configuredOwner, isValidOwner, runAsOwner } from '../owner.js';
+import { privateProjects } from '../scope.js';
 import { isGoalTagged, isPatternTagged } from '../types/memory.js';
 
 const log = createLogger('export');
@@ -72,6 +73,12 @@ export interface ExportManifest {
   createdAt: string;
   embedModel: string;
   embedVersion: number | null;
+  /**
+   * The projects the source declared private. The export holds their records in plain text
+   * already, so naming them adds nothing; an import into a store that does not declare them
+   * would show those records everywhere. Absent in an export made before this field.
+   */
+  privateProjects?: string[];
   counts: {
     records: number;
     owners: Record<string, number>;
@@ -88,6 +95,8 @@ export interface ImportResult {
   links: number;
   linksPresent: number;
   linksOrphaned: number;
+  /** Things to say that are not refusals: the export names no private projects, say. */
+  warnings: string[];
   owners: Record<string, number>;
   kinds: Record<string, number>;
 }
@@ -206,6 +215,7 @@ export async function runExport(
     createdAt: now.toISOString(),
     embedModel: process.env.EMBED_MODEL ?? 'nomic-embed-text',
     embedVersion: await getEmbedVersion(),
+    privateProjects: privateProjects(),
     counts: {
       records: records.length,
       owners: tally(records.map((r) => r.owner)),
@@ -281,11 +291,18 @@ function readLines<T>(dir: string, file: string, valid: (value: unknown) => valu
 }
 
 /** Read and validate a whole export. Touches no store. */
-function readExport(dir: string): { records: ExportRecord[]; links: Link[] } {
+function readExport(dir: string): { records: ExportRecord[]; links: Link[]; privates: string[] | null } {
   if (!existsSync(join(dir, MANIFEST_FILE))) throw new ImportRefused(`${dir} has no ${MANIFEST_FILE}: not a complete export`);
   let format: unknown;
+  let privates: string[] | null = null;
   try {
-    format = (JSON.parse(readText(dir, MANIFEST_FILE)) as { format?: unknown } | null)?.format;
+    const manifest = JSON.parse(readText(dir, MANIFEST_FILE)) as { format?: unknown; privateProjects?: unknown } | null;
+    format = manifest?.format;
+    if (Array.isArray(manifest?.privateProjects) && manifest.privateProjects.every((n) => typeof n === 'string')) {
+      privates = manifest.privateProjects as string[];
+    } else if (manifest?.privateProjects !== undefined) {
+      throw new ImportRefused(`${MANIFEST_FILE}: privateProjects is not a list of names`);
+    }
   } catch (err) {
     if (err instanceof ImportRefused) throw err;
     throw new ImportRefused(`${MANIFEST_FILE} does not parse`);
@@ -298,7 +315,7 @@ function readExport(dir: string): { records: ExportRecord[]; links: Link[] } {
     // The second line would overwrite the first.
     throw new ImportRefused(`${RECORDS_FILE} names one id more than once`);
   }
-  return { records, links: readLines(dir, LINKS_FILE, isLink) };
+  return { records, links: readLines(dir, LINKS_FILE, isLink), privates };
 }
 
 /** Which of these ids are in the target, under any owner. */
@@ -330,9 +347,26 @@ async function writeRecord(record: ExportRecord): Promise<void> {
  */
 export async function runImport(
   dir: string,
-  opts: { skipExisting?: boolean; dryRun?: boolean; onProgress?: (done: number, total: number) => void } = {},
+  opts: { skipExisting?: boolean; dryRun?: boolean; allowUndeclared?: boolean; onProgress?: (done: number, total: number) => void } = {},
 ): Promise<ImportResult> {
-  const { records, links } = readExport(resolve(dir));
+  const { records, links, privates } = readExport(resolve(dir));
+
+  // A project the source kept private must be private here too, or its records are shown in every
+  // other project. Before anything is read from the store, so nothing has been written.
+  const warnings: string[] = [];
+  if (privates === null) {
+    warnings.push('this export does not say which projects were private (it was made before that was recorded): '
+      + 'check that the target declares them, or their records are shown everywhere');
+  } else {
+    const declared = new Set(privateProjects().map((name) => name.toLowerCase()));
+    const missing = privates.filter((name) => !declared.has(name.toLowerCase()));
+    if (missing.length && !opts.allowUndeclared) {
+      throw new ImportRefused(`the export calls ${missing.map((n) => `"${n}"`).join(', ')} private, and the target does not declare `
+        + `${missing.length === 1 ? 'it' : 'them'} private, so ${missing.length === 1 ? 'its' : 'their'} records would be shown in every project. `
+        + `Declare ${missing.length === 1 ? 'it' : 'them'} first: JARILO_PRIVATE_PROJECTS=${privates.join(',')} in the environment, or `
+        + `"privateProjects": ${JSON.stringify(privates)} in config.json in JARILO_HOME. Nothing was changed; --allow-undeclared imports anyway.`);
+    }
+  }
 
   const exists = await collectionExists();
   const inExport = new Set(records.map((r) => String(r.id)));
@@ -359,6 +393,7 @@ export async function runImport(
     links: newLinks.length,
     linksPresent: joinable.length - newLinks.length,
     linksOrphaned: links.length - joinable.length,
+    warnings,
     owners: tally(fresh.map((r) => r.owner)),
     kinds: tally(fresh.map((r) => kindOf(r.payload))),
   };
@@ -386,7 +421,7 @@ export async function runImport(
 // ─── CLI ────────────────────────────────────────────────────────────
 
 const USAGE = 'usage: npm run export -- [--out <dir>] [--owner <id>]\n'
-  + '       npm run import -- <dir> [--skip-existing] [--dry-run]';
+  + '       npm run import -- <dir> [--skip-existing] [--dry-run] [--allow-undeclared]';
 
 /** A command line that was not understood. An unknown flag must not be ignored:
  *  a misspelled --dry-run would otherwise import for real. */
@@ -419,17 +454,19 @@ async function exportCommand(args: string[]): Promise<void> {
 async function importCommand(args: string[]): Promise<void> {
   const flags = args.filter((a) => a.startsWith('--'));
   const dirs = args.filter((a) => !a.startsWith('--'));
-  if (dirs.length !== 1 || flags.some((f) => f !== '--skip-existing' && f !== '--dry-run')) usage();
+  if (dirs.length !== 1 || flags.some((f) => f !== '--skip-existing' && f !== '--dry-run' && f !== '--allow-undeclared')) usage();
 
   const dryRun = flags.includes('--dry-run');
   console.log(`target: collection ${COLLECTION}, redis prefix ${process.env.REDIS_PREFIX ?? 'jarilo'}`);
   const result = await runImport(dirs[0], {
     skipExisting: flags.includes('--skip-existing'),
     dryRun,
+    allowUndeclared: flags.includes('--allow-undeclared'),
     onProgress: (done, total) => console.log(`  ${done}/${total} records`),
   });
   console.log(`${dryRun ? 'dry run, nothing changed. Would write' : 'imported'}: `
     + `${result.written} record(s), ${result.links} link(s)`);
+  for (const warning of result.warnings) console.log(`WARNING: ${warning}`);
   console.log(`  by owner: ${counted(result.owners)}`);
   console.log(`  by kind:  ${counted(result.kinds)}`);
   console.log(`  skipped: ${result.skipped} record(s) already there, ${result.linksPresent} link(s) already there, `

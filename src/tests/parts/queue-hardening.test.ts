@@ -220,7 +220,7 @@ export default async function (kit: TestKit): Promise<void> {
     assert(after5.attempts === 2 && after5.modelFailures === 5 && typeof after5.lastAttemptAt === 'string'
       && linesOf(outage).length === 5,
       `five model failures leave the entry queued with attempts as they were and modelFailures: 5 (attempts ${String(after5.attempts)}, ${String(after5.modelFailures)})`);
-    assert(/ sweep session=\S+ status=failed error=model-unavailable \S+ exited 1: Invalid API key, please log in project=qhard$/.test(lineOf(outage)),
+    assert(/ sweep session=\S+ status=failed error=model-unavailable login rejected \(see: npm run doctor -- --gateway\): \S+ exited 1: Invalid API key, please log in project=qhard$/.test(lineOf(outage)),
       `the run line says error=model-unavailable and the cause, on one line (${lineOf(outage).slice(25)})`);
     await run(['--sweep'], { QH_EXIT: '1' });
     assert(entry(outage).modelFailures === 5, 'the 30-minute spacing applies to it too');

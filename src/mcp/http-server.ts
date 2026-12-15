@@ -71,8 +71,9 @@ import {
   MAX_MCP_BODY_BYTES,
   MAX_INGEST_BODY_BYTES,
 } from './gateway-ingest.js';
-import { exposureWarning, readTlsSettings } from './gateway-listen.js';
+import { exposureNotice, guardPrivateProjects, PLAIN_HTTP, readTlsSettings, storeLabel, sweepSettings } from './gateway-listen.js';
 import { createLogger } from '../logger.js';
+import { COLLECTION, QDRANT_URL, rawQdrant } from '../memory/db.js';
 import { authenticate, loadUsers, strictWhenShared, usersFile } from '../identity.js';
 import { configuredOwner, currentOwner, runAsOwner } from '../owner.js';
 
@@ -330,6 +331,45 @@ function spawnExtractor(sessionId: string): void {
     // so the parent's copy is dead weight. Node does not close it for us, and a
     // long-lived gateway would otherwise leak one descriptor per ingest until
     // it hit its file limit and stopped being able to serve anything.
+    if (logFd !== undefined) {
+      try { closeSync(logFd); } catch { /* already gone */ }
+    }
+  }
+}
+
+/** The sweep this gateway started and has not seen end. At most one. */
+let sweeping = false;
+
+/**
+ * Start `extract.js --sweep`, unless one of this gateway's own is still running.
+ *
+ * Without it an entry that waits (an upload past the ingest limit, a failed
+ * run's retry) is picked up only when some other extractor starts, which on a
+ * quiet server is never — and the sweep is also what takes the daily backup.
+ * Output goes where an ingest's extractor's does.
+ */
+function startSweep(): void {
+  if (sweeping) return;
+  let logFd: number | undefined;
+  try {
+    mkdirSync(JARILO_HOME, { recursive: true });
+    logFd = openSync(join(JARILO_HOME, 'pipeline.log'), 'a');
+    const child = spawn(process.execPath, [EXTRACTOR, '--sweep'], {
+      detached: true,
+      stdio: ['ignore', logFd, logFd],
+    });
+    sweeping = true;
+    const over = () => { sweeping = false; };
+    child.once('close', over);
+    child.once('error', (err) => {
+      over();
+      log.error('sweep failed to spawn', { error: err.message });
+    });
+    child.unref();
+  } catch (err) {
+    sweeping = false;
+    log.error('could not spawn the sweep', { error: err instanceof Error ? err.message : String(err) });
+  } finally {
     if (logFd !== undefined) {
       try { closeSync(logFd); } catch { /* already gone */ }
     }
@@ -738,6 +778,34 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // In the image: no start on a store that holds records while nobody has said which projects
+  // are private. Before the port is bound, so before anything runs, the start-up sweep included.
+  {
+    const guard = await guardPrivateProjects({
+      env: process.env,
+      home: JARILO_HOME,
+      store: storeLabel(QDRANT_URL, COLLECTION),
+      count: async () => {
+        // The store may still be starting beside this container: ask for up to 30 s.
+        for (let attempt = 0; attempt < 15; attempt++) {
+          try {
+            const qdrant = rawQdrant();
+            if (!(await qdrant.collectionExists(COLLECTION)).exists) return 0;
+            return (await qdrant.count(COLLECTION, { exact: true })).count;
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 2_000));
+          }
+        }
+        return null;
+      },
+    });
+    if (!guard.ok) {
+      console.error(guard.message);
+      process.exit(1);
+    }
+    if (guard.wrote) log.info('the store is empty: config.json now says no project is private', { home: JARILO_HOME });
+  }
+
   // Read once, here: a new certificate takes a restart.
   const tls = readTlsSettings(process.env);
   if (tls.mode === 'error') {
@@ -757,6 +825,14 @@ async function main(): Promise<void> {
     req: import('node:http').IncomingMessage,
     res: import('node:http').ServerResponse,
   ): Promise<void> => {
+    // The container's health check, and a proxy's. No token, no work, no log
+    // line, and nothing in the answer about stores, users or version.
+    if (req.method === 'GET' && (req.url ?? '').split('?')[0] === '/healthz') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok\n');
+      return;
+    }
+
     const auth = req.headers.authorization ?? '';
     const presented = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
 
@@ -834,10 +910,20 @@ async function main(): Promise<void> {
     // universe — so these print the effective values, not a warning.
     console.error(`  collection: ${collection}`);
     console.error(`  redis prefix: ${redisPrefix}`);
-    const warning = exposureWarning(HOST, tls.mode === 'on');
-    if (warning) {
-      log.warn(warning);
-      console.error(warning);
+    const notice = exposureNotice(HOST, tls.mode === 'on', process.env[PLAIN_HTTP]);
+    if (notice) {
+      if (notice.level === 'warn') log.warn(notice.message);
+      else log.info(notice.message);
+      console.error(notice.message);
+    }
+
+    // Once now, and then on a timer: what waits in the queue does not need the
+    // next upload to be found.
+    const sweep = sweepSettings(process.env.JARILO_GATEWAY_SWEEP_MS, process.env.JARILO_GATEWAY_SWEEP_FLOOR_MS);
+    if (sweep.note) log.warn(sweep.note);
+    if (sweep.ms > 0) {
+      startSweep();
+      setInterval(startSweep, sweep.ms).unref();
     }
   });
 

@@ -30,7 +30,8 @@
     "scope": "JARILO_LOG_SOURCE=scope node dist/ops/scope.js",
     "eval": "JARILO_LOG_SOURCE=eval node dist/ops/eval.js",
     "test:pipeline": "JARILO_LOG_SOURCE=test npx tsx src/tests/pipeline.test.ts",
-    "test:e2e": "JARILO_LOG_SOURCE=test npx tsx src/tests/e2e.test.ts"
+    "test:e2e": "JARILO_LOG_SOURCE=test npx tsx src/tests/e2e.test.ts",
+    "test:image": "JARILO_LOG_SOURCE=test npx tsx src/tests/image.test.ts"
   },
   "keywords": [
     "ai",

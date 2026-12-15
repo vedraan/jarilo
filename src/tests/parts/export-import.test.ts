@@ -301,9 +301,52 @@ export default async function (kit: TestKit): Promise<void> {
     assert(isDeepStrictEqual(owners, [...owners].sort())
       && lines<Link>(whole, 'links.jsonl').some((l) => l.sourceId === ids.current && l.targetId === teamId),
       'its lines are grouped by owner, and it has the links that cross owners');
+
+    // ── A project the source called private must be private in the target ──
+    const withPrivate = join(work, 'private');
+    const declaredHere = { JARILO_PRIVATE_PROJECTS: 'example-private-a,example-private-b' };
+    const made = run(['--out', withPrivate, '--owner', owner], undefined, declaredHere);
+    const manifestOf = (dir: string) => JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as Record<string, unknown>;
+    assert(made.code === 0 && isDeepStrictEqual(manifestOf(withPrivate).privateProjects, ['example-private-a', 'example-private-b']),
+      `the manifest names the projects the source declared private${said(made.code === 0, made.out)}`);
+    assert(Array.isArray(manifestOf(first).privateProjects), 'and holds the field, as a list, when there are none');
+
+    const priv = { collection: `${kit.TEST_COLLECTION}_priv_import`, prefix: `${kit.TEST_REDIS_PREFIX}-priv` };
+    const scratchPrivate = async () => { await rawQdrant().deleteCollection(priv.collection).catch(() => undefined); };
+    await scratchPrivate();
+    const none = importFrom(priv, withPrivate);
+    assert(none.code === 1 && none.out.includes('refused') && none.out.includes('"example-private-a"') && none.out.includes('"example-private-b"')
+      && none.out.includes('JARILO_PRIVATE_PROJECTS=example-private-a,example-private-b') && none.out.includes('--allow-undeclared')
+      && !(await wrote(priv)),
+    `an import into a target that declares nothing is refused before anything is written, naming the projects and how to declare them${said(none.code === 1, none.out)}`);
+    const dryNone = importFrom(priv, withPrivate, '--dry-run');
+    assert(dryNone.code === 1 && dryNone.out.includes('refused') && !(await wrote(priv)), 'a dry run is refused too');
+    const partly = run(['--import', withPrivate], priv, { JARILO_PRIVATE_PROJECTS: 'example-private-a' });
+    assert(partly.code === 1 && /the export calls "example-private-b" private/.test(partly.out) && !(await wrote(priv)),
+      'one declared and one not: refused, naming only the one that is not');
+    const allowed = run(['--import', withPrivate, '--allow-undeclared'], priv);
+    assert(allowed.code === 0 && allowed.out.includes('imported:'), `--allow-undeclared imports anyway${said(allowed.code === 0, allowed.out)}`);
+    await scratchPrivate();
+    for (const key of await keysOf(priv.prefix)) await getRedis().del(key);
+    const declared = run(['--import', withPrivate], priv, { JARILO_PRIVATE_PROJECTS: 'Example-Private-A, example-private-b' });
+    assert(declared.code === 0 && declared.out.includes('imported:'), `declared in the target (in any letter case), it imports${said(declared.code === 0, declared.out)}`);
+    await scratchPrivate();
+    for (const key of await keysOf(priv.prefix)) await getRedis().del(key);
+
+    // An export made before the field existed: one warning line, and the import goes on.
+    const old = join(work, 'private-old');
+    cpSync(withPrivate, old, { recursive: true });
+    const oldManifest = manifestOf(old);
+    delete oldManifest.privateProjects;
+    writeFileSync(join(old, 'manifest.json'), `${JSON.stringify(oldManifest, null, 2)}\n`);
+    const warned = importFrom(priv, old);
+    assert(warned.code === 0 && warned.out.split('\n').filter((l) => l.startsWith('WARNING:')).length === 1 && warned.out.includes('does not say which projects were private'),
+      `a manifest without the field gives one warning line and imports${said(warned.code === 0, warned.out)}`);
+    await scratchPrivate();
+    for (const key of await keysOf(priv.prefix)) await getRedis().del(key);
   } finally {
     // The scratch target, and this part's own records in the suite's store.
-    for (const scratch of [target, untouched]) {
+    for (const scratch of [target, untouched, { collection: `${kit.TEST_COLLECTION}_priv_import`, prefix: `${kit.TEST_REDIS_PREFIX}-priv` }]) {
       await rawQdrant().deleteCollection(scratch.collection).catch(() => undefined);
       const keys = await keysOf(scratch.prefix);
       if (keys.length) await getRedis().del(...keys);

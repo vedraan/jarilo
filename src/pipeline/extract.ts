@@ -30,7 +30,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { appendFileSync, chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { ensureCollection, searchByEmbedding, getMemoriesByTag, promoteMemories, pruneMemories } from '../memory/store.js';
@@ -324,12 +324,14 @@ export function runHeadless(prompt: string): Promise<string> {
         return;
       }
       if (code !== 0) {
-        reject(new ModelCallError(`${cmd} exited ${code}: ${stderr.slice(0, 500)}`));
+        // `claude -p` says why on stdout, in its envelope, when it has nothing on stderr.
+        const said = reportedError(stdout) ?? '';
+        reject(new ModelCallError(withLoginCause(`${cmd} exited ${code}: ${(stderr.trim() ? stderr : said).slice(0, 500)}`, `${stderr} ${said}`)));
         return;
       }
       const failure = reportedError(stdout);
       if (failure !== null) {
-        reject(new ModelCallError(`${cmd} reported an error: ${failure.slice(0, 500)}`));
+        reject(new ModelCallError(withLoginCause(`${cmd} reported an error: ${failure.slice(0, 500)}`, failure)));
         return;
       }
       resolve(stdout);
@@ -377,6 +379,25 @@ export function firstJsonObject(text: string): unknown {
   }
 
   throw new Error('unterminated JSON object in model output');
+}
+
+/**
+ * What `claude -p` says when its login is missing, expired or refused. It is
+ * matched on the CLI's own words, so a failure that only mentions the word
+ * "token" somewhere is not taken for one.
+ */
+const LOGIN_REJECTED = /not logged in|please run \/login|invalid api key|invalid x-api-key|oauth (?:access )?token (?:has )?(?:expired|revoked|is (?:invalid|not valid))|invalid (?:oauth )?(?:bearer )?token|authentication[_ ]error|failed to authenticate|\b401\b/i;
+
+/**
+ * A model failure's text, led by the login as its cause when `evidence` says so.
+ * The cause is cut to 200 characters when it is logged, so the lead goes first;
+ * anything shaped like a key is cut out, though the CLI does not print one.
+ */
+export function withLoginCause(message: string, evidence: string): string {
+  const text = message.replace(/sk-ant-[A-Za-z0-9_-]+/g, '<key>');
+  return LOGIN_REJECTED.test(evidence)
+    ? `login rejected (see: npm run doctor -- --gateway): ${text}`
+    : text;
 }
 
 /**
@@ -1472,6 +1493,9 @@ export async function processSession(
 /** A claim this old is not live, whatever its pid says. */
 const CLAIM_LIVE_MS = 60 * 60 * 1000;
 
+/** A claim dated further ahead than this is not believed where its pid cannot be checked. */
+const CLAIM_FUTURE_MS = 5 * 60 * 1000;
+
 /** How long a claim with nothing readable in it counts as one being written. */
 const CLAIM_WRITE_GRACE_MS = 60 * 1000;
 
@@ -1506,13 +1530,84 @@ const claimTokens = new Map<string, string>();
 /** The claim was taken over: the entry is another run's now. */
 class ClaimLost extends Error {}
 
-function claimText(token?: string): string {
-  return JSON.stringify({ pid: process.pid, at: new Date().toISOString(), ...(token ? { token } : {}) });
+/**
+ * Where a process runs and when it started, on Linux: the pid namespace and the
+ * start time `/proc` gives it (field 22 of its stat, in clock ticks since boot).
+ * A pid means something only inside its namespace, and in a container pids are
+ * small and come back after a restart. Absent where `/proc` has no such thing.
+ */
+export interface ProcessIdentity {
+  ns?: string;
+  start?: number;
+  /** The kernel's id of this boot: pids and start times mean nothing across two of them. */
+  boot?: string;
 }
 
-/** Live: its pid is a running process on this machine AND it is under an hour old. */
+/** The start time in `/proc/<pid>/stat`, or null when that process is not there or it cannot be read. */
+function startTimeOf(pid: number | 'self'): number | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // `pid (comm) state ppid …`: comm may hold spaces and brackets, so count from the LAST ")".
+    // After it the fields begin at the third; the start time is the twenty-second.
+    const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    const start = Number(rest[19]);
+    return Number.isInteger(start) && start >= 0 ? start : null;
+  } catch {
+    return null;
+  }
+}
+
+let ownIdentity: ProcessIdentity | undefined;
+
+/** This process's namespace and start time; an empty object where `/proc` does not say. */
+export function processIdentity(): ProcessIdentity {
+  if (ownIdentity) return ownIdentity;
+  const identity: ProcessIdentity = {};
+  try {
+    const ns = readlinkSync('/proc/self/ns/pid');
+    const start = startTimeOf('self');
+    if (ns && start !== null) {
+      identity.ns = ns;
+      identity.start = start;
+      try {
+        const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+        if (boot) identity.boot = boot;
+      } catch {
+        // Without it, two boots cannot be told apart: the claim is judged as before.
+      }
+    }
+  } catch {
+    // No /proc: claims are written, and read, as they always were.
+  }
+  ownIdentity = identity;
+  return identity;
+}
+
+function claimText(token?: string): string {
+  return JSON.stringify({
+    pid: process.pid, at: new Date().toISOString(), ...processIdentity(), ...(token ? { token } : {}),
+  });
+}
+
+/**
+ * Live: under an hour since it was last dated, and its pid is a running process.
+ *
+ * Where the claim and this process both record a pid namespace and a start time,
+ * the pid can be judged: in the same namespace it must also have STARTED at that
+ * time (a pid reused after a restart is another process). It cannot be judged,
+ * and the claim is live while it is fresh, when
+ *   - the namespaces differ (another container),
+ *   - the boot ids differ (another boot of this machine; the host's own namespace
+ *     has the same inode on every Linux machine, so after a reboot the namespace
+ *     alone cannot say — the hour is accepted there), or
+ *   - only ONE side has a namespace on record: a claim without one read inside a
+ *     container (JARILO_CONTAINER=1: its writer was somewhere else), or a claim
+ *     with one read where this process has none.
+ * Claims without a namespace read outside a container, and machines without
+ * `/proc`, keep the older rule: the pid exists.
+ */
 export function claimIsLive(path: string): boolean {
-  let claim: { pid?: unknown; at?: unknown };
+  let claim: { pid?: unknown; at?: unknown; ns?: unknown; start?: unknown; boot?: unknown };
   try {
     const text = readFileSync(path, 'utf8');
     try {
@@ -1527,7 +1622,24 @@ export function claimIsLive(path: string): boolean {
   }
   const { pid, at } = claim;
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
-  if (!(Date.now() - Date.parse(String(at)) < CLAIM_LIVE_MS)) return false;
+  const age = Date.now() - Date.parse(String(at));
+  if (!(age < CLAIM_LIVE_MS)) return false;
+
+  const here = processIdentity();
+  const claimHasNs = typeof claim.ns === 'string' && typeof claim.start === 'number';
+  const hereHasNs = here.ns !== undefined;
+  // Dated in the future (a clock set back, or another machine's): "fresh" would then last for
+  // longer than an hour. Where the pid cannot be checked, that is not a live claim.
+  const unchecked = age < -CLAIM_FUTURE_MS ? false : true;
+  if (claimHasNs && !hereHasNs) return unchecked;
+  if (!claimHasNs && hereHasNs && process.env.JARILO_CONTAINER === '1') return unchecked;
+  if (claimHasNs && hereHasNs) {
+    if (claim.ns !== here.ns) return unchecked;
+    if (typeof claim.boot === 'string' && here.boot !== undefined && claim.boot !== here.boot) return unchecked;
+    const start = startTimeOf(pid);
+    if (start !== null) return start === claim.start;
+    // The start time could not be read: the pid's existence is all there is to go by.
+  }
   try {
     process.kill(pid, 0);
     return true;

@@ -104,7 +104,8 @@ function hookEnv() {
 const NO_GATEWAY_TLS = { JARILO_GATEWAY_TLS_CERT: undefined, JARILO_GATEWAY_TLS_KEY: undefined };
 
 function gatewayEnv() {
-  return { ...childEnv(), ...NO_GATEWAY_TLS };
+  // No sweep of the gateway's own: a test that wants one says so after this.
+  return { ...childEnv(), ...NO_GATEWAY_TLS, JARILO_GATEWAY_SWEEP_MS: '0' };
 }
 
 async function setup() {

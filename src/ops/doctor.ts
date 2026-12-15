@@ -5,6 +5,9 @@
 //
 //   npm run doctor             a checklist; exits 1 if anything FAILs
 //   npm run doctor -- --json   the same findings as JSON
+//   npm run doctor -- --gateway   for a gateway container (the default where
+//                                 JARILO_CONTAINER=1): leaves out what belongs
+//                                 to a workstation, adds `model login`
 //
 // It only reads. Nothing here creates, repairs or deletes anything: every
 // finding that is not "ok" names the command that fixes it.
@@ -463,15 +466,90 @@ export function checkClaudeCli(): Finding {
     : fail('claude cli', 'the `claude` command is not available', 'extraction needs it on PATH for the user the hooks run as');
 }
 
+/**
+ * Which login `claude -p` would use, by NAME. A value is never read into a
+ * finding, so nothing here can print a secret.
+ *
+ * The CLI takes an API key before an OAuth token, and a token before a stored
+ * login: with both variables set the token is ignored without a word.
+ */
+export function checkModelLogin(
+  env: Record<string, string | undefined> = process.env,
+  claudeDir: string = env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'),
+): Finding {
+  const check = 'model login';
+  const set = (name: string) => (env[name] ?? '').trim() !== '';
+  const apiKey = set('ANTHROPIC_API_KEY');
+  const token = set('CLAUDE_CODE_OAUTH_TOKEN');
+  const stored = existsSync(join(claudeDir, '.credentials.json'));
+  const edit = 'edit gateway.env on the host, then `docker compose -f docker-compose.yml -f docker-compose.gateway.yml up -d gateway`';
+  if (apiKey && token) {
+    return warn(check, 'ANTHROPIC_API_KEY and CLAUDE_CODE_OAUTH_TOKEN are both set: claude -p uses ANTHROPIC_API_KEY and ignores the token',
+      `${edit}: remove the one you do not mean`);
+  }
+  if (apiKey) return ok(check, 'claude -p will use ANTHROPIC_API_KEY');
+  if (token) return ok(check, 'claude -p will use CLAUDE_CODE_OAUTH_TOKEN');
+  if (stored) return ok(check, `claude -p will use the login stored in ${claudeDir}`);
+  return warn(check, 'no ANTHROPIC_API_KEY, no CLAUDE_CODE_OAUTH_TOKEN and no stored login: extraction cannot run',
+    `${edit}: set CLAUDE_CODE_OAUTH_TOKEN (made with \`claude setup-token\`)`);
+}
+
+/**
+ * A remedy written for a workstation, said for someone at the host's shell with a
+ * gateway container: what runs in the container goes through
+ * `docker compose exec gateway`, what is a compose command stays one, and a path of
+ * the checkout inside the image (which is not the host's) is not printed. The line
+ * is labelled as a host command only when it holds a compose command that is not
+ * an exec.
+ */
+export function containerRemedy(remedy: string, root: string): string {
+  const exec = 'docker compose exec gateway';
+  const segments = remedy.replace(`cd ${root} && `, '').split(' && ').map((segment) => {
+    if (/^npm run /.test(segment)) return `${exec} ${segment}`;
+    if (segment.startsWith(`node ${root}/`)) return `${exec} node ${segment.slice(`node ${root}/`.length)}`;
+    return segment;
+  });
+  const text = segments.join(' && ').split(`${root}/`).join('<checkout>/');
+  const onHost = segments.some((segment) => segment.startsWith('docker compose ') && !segment.startsWith(exec));
+  return onHost ? `on the host, in the compose project: ${text}` : text;
+}
+
+function forContainer(finding: Finding, root: string): Finding {
+  return finding.remedy ? { ...finding, remedy: containerRemedy(finding.remedy, root) } : finding;
+}
+
 // ── the whole examination ────────────────────────────────────────────
 
-export async function runDoctor(now: number = Date.now()): Promise<Finding[]> {
+/** For a gateway container: the flag, or the image's own JARILO_CONTAINER=1. */
+export function gatewayMode(argv: string[] = process.argv.slice(2), env: Record<string, string | undefined> = process.env): boolean {
+  return argv.includes('--gateway') || env.JARILO_CONTAINER === '1';
+}
+
+export async function runDoctor(now: number = Date.now(), opts: { gateway?: boolean } = {}): Promise<Finding[]> {
   const root = repoRoot();
   const home = homedir();
   const claudeDir = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude');
   const jariloHome = process.env.JARILO_HOME || join(home, '.jarilo');
   const configured = Number(process.env.JARILO_BACKUP_INTERVAL_MS);
   const interval = Number.isFinite(configured) && configured > 0 ? configured : 86_400_000;
+  if (opts.gateway) {
+    // No hooks, directive, MCP registration or build: those belong to a
+    // workstation, and a container has no source tree to compare dist with.
+    const findings = [
+      await checkVectorStore(),
+      await checkQdrantVersion(),
+      await checkRedis(),
+      await checkEmbedding(),
+      checkClaudeCli(),
+      checkModelLogin(process.env, claudeDir),
+      await checkOwner(),
+      checkPrivateProjects(),
+      checkPipeline(jariloHome, now),
+      checkBackups(jariloHome, now, interval),
+      checkClientHooks(root, jariloHome, now),
+    ];
+    return findings.map((finding) => forContainer(finding, root));
+  }
   return [
     await checkVectorStore(),
     await checkQdrantVersion(),
@@ -507,7 +585,7 @@ export function formatFindings(findings: Finding[]): string {
 
 // Only when run as a script — importing this module must examine nothing.
 if (isMain(import.meta.url)) {
-  const findings = await runDoctor();
+  const findings = await runDoctor(Date.now(), { gateway: gatewayMode() });
   console.log(process.argv.includes('--json') ? JSON.stringify(findings, null, 2) : formatFindings(findings));
   await closeRedis();
   process.exit(findings.some((finding) => finding.level === 'fail') ? 1 : 0);

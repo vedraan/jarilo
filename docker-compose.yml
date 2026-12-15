@@ -11,6 +11,11 @@
 # Sandbox containers reach memory only through the authenticated HTTP gateway
 # (npm run gateway).
 #
+# The host side of each published port is a variable with today's value as its
+# default, so that a second stack can run beside the first:
+#   JARILO_QDRANT_PUBLISH_PORT=7333 ... docker compose -p second up -d
+# Still 127.0.0.1 only, whatever the value.
+#
 # Applying a change to these port bindings recreates the container, which is
 # safe — all state lives in the named volumes below, not in the containers.
 #
@@ -22,8 +27,8 @@ services:
     image: qdrant/qdrant:v1.17.1
     restart: unless-stopped
     ports:
-      - "127.0.0.1:6333:6333"
-      - "127.0.0.1:6334:6334"
+      - "127.0.0.1:${JARILO_QDRANT_PUBLISH_PORT:-6333}:6333"
+      - "127.0.0.1:${JARILO_QDRANT_GRPC_PUBLISH_PORT:-6334}:6334"
     volumes:
       - qdrant_storage:/qdrant/storage
 
@@ -31,7 +36,7 @@ services:
     image: redis:7.4.8-alpine
     restart: unless-stopped
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${JARILO_REDIS_PUBLISH_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
 
@@ -45,7 +50,7 @@ services:
       # "timeout (embed)" incident class. -1 means never unload.
       - OLLAMA_KEEP_ALIVE=-1
     ports:
-      - "127.0.0.1:11435:11434"
+      - "127.0.0.1:${JARILO_OLLAMA_PUBLISH_PORT:-11435}:11434"
     volumes:
       - ollama_data:/root/.ollama
     # CPU-only by default: nomic-embed-text is a 137M-parameter model and embeds
