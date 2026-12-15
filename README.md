@@ -1719,8 +1719,19 @@ one (the doctor warns). A login that is missing, expired or refused shows in the
 pipeline log as
 `error=model-unavailable login rejected (see: npm run doctor -- --gateway): …`
 followed by what the CLI said, and the entries stay queued and are retried (up to 48
-times) once the login is fixed. Not tested: a real, valid one-year token. The real
-CLI only ever saw a made-up one, which it rejected as expected.
+times) once the login is fixed. A real, valid one-year token was tested on 2026-12-15
+(Docker Desktop on WSL2, the trial stack): `claude -p "Reply with ok"` answered, and an
+uploaded conversation of eight messages was extracted, stored (3 facts and an episode)
+and found by a search, 27 s from upload to the run line. `npm run test:image` still
+uses a made-up token, which the real CLI rejects as expected.
+
+A terminal may wrap the token when it is copied, so check that it is on one line with no
+space in it: `grep -cE '^CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-[A-Za-z0-9_-]+$' gateway.env`
+prints `1` when it is.
+
+**A server needs no GPU.** Extraction time is the model call, not the hardware. The
+same conversation on a host with a GPU took 41.7 s, of which 39.6 s were two model calls
+and 2.1 s everything else (start, embeddings, writes); one run each, 2026-12-15.
 
 **Adding people.** The token in `gateway.env` is the operator's. Each other person
 gets one of their own:
@@ -1877,8 +1888,9 @@ store with records and no declaration, the start-up check naming the host cure w
 store refuses the gateway's key, the doctor, a backup into the second volume, `user
 add`, the CLI version, and a real `claude -p` with a made-up token logged as a
 rejected login. It removes its own containers, networks, volumes and image by that
-project name only. Last run: 52 checks passed, image 587 MB. Not tested: a real,
-valid `CLAUDE_CODE_OAUTH_TOKEN`; a runtime that gives a restarted container a new
+project name only. Last run: 52 checks passed, image 587 MB. That suite uses a
+made-up token; a real one-year token was tried by hand (see "The one-year token").
+Not tested: a runtime that gives a restarted container a new
 pid namespace; a Compose older than v5.5.1; a TLS proxy; the GPU file together with
 the gateway file; plain Linux; the archive command above on a host uid other than 1000.
 
@@ -2595,8 +2607,9 @@ reasoning about what it might need.
   of a plain Linux machine the host's own namespace looks the same as before, and the hour
   is accepted there too.
 - *Compose was tested as v5.5.1 only*, and the gateway image's CLI is pinned to 2.1.346,
-  the base image by tag, not digest. A real one-year login token, a TLS proxy, plain Linux
-  Docker and the GPU file together with the gateway file were not tested.
+  the base image by tag, not digest. A TLS proxy, plain Linux
+  Docker and the GPU file together with the gateway file were not tested. A real one-year
+  login token was, by hand, on 2026-12-15.
 
 ### Left as they are
 

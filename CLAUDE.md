@@ -1208,7 +1208,9 @@ The two Docker suites each start a compose project of their own (`jarilo-image-t
 `jarilo-secure-test`), run EVERY compose call through one function that names it, remove nothing
 except by that name, and compare the containers of the live project `jarilo` before and after. Last
 run on Docker Compose v5.5.1 and Docker on WSL2: 52 and 39 passed. Plain Linux, a TLS
-proxy, a real one-year `CLAUDE_CODE_OAUTH_TOKEN` and a Compose older than v5.5.1 were not tested.
+proxy and a Compose older than v5.5.1 were not tested. A real one-year `CLAUDE_CODE_OAUTH_TOKEN` was, by hand on
+2026-12-15 (the trial stack: extraction, storage and a search worked, 27 s from upload to the run line); the suites
+still use a made-up one.
 The suites read the stores' passwords through `src/tests/suite-credentials.ts`: environment, else
 the `.env` of the checkout, else the main checkout's (a worktree has none), and set nothing when no
 store has a password.
