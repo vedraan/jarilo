@@ -5,3 +5,7 @@ dist/
 .env.local
 .claude/
 gateway.env
+# A backup or an export holds all memory in plain text: keep it out of the checkout (README, "Backups")
+jarilo-backups/
+jarilo-backups.tgz
+jarilo-export/

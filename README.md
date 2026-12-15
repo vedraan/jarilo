@@ -1560,6 +1560,9 @@ empty, so it needs no private-projects declaration. It does use the same `.env`,
 the same store passwords. The commands, from the checkout:
 
 ```bash
+# 0. A built checkout (only `npm run stores:secure` in the next step needs it)
+npm install && npm run build
+
 # 1. Passwords, if the first install does not have them yet (the trial reads the same .env).
 #    If it gets them HERE, finish its own steps first: backup, `docker compose up -d`, restart,
 #    doctor ("An existing install", steps 2 to 5 in "Port lockdown and store passwords") BEFORE step 4.
@@ -1593,15 +1596,36 @@ trial exec gateway npm run doctor
 
 The first install keeps running on its ports (check: `docker compose ls` shows two
 projects). `trial exec gateway npm run doctor` is the gateway's own doctor; the
-`npm run doctor` you run on the host asks the *first* install. Expect `model login`
-to warn while the token is empty. Use `trial` for every later command, `trial up -d`
-included: it carries the ports, and without them Compose would map the default ports,
-which the first install holds. The trial uses about 600 MB more memory for its own
-Ollama.
+`npm run doctor` you run on the host asks the *first* install. On a new, empty stack
+expect four warnings: `vector store` (the collection is created on first use),
+`embedding model` (the doctor loaded it itself, if the warm-up sidecar had not yet),
+`backups` (none yet) and `model login` (while the token is empty). Only a `FAIL` is a
+problem; once something is stored and a backup has run, only `model login` is left.
+Use `trial` for every later command, `trial up -d` included: it carries the ports, and
+without them Compose would map the default ports, which the first install holds. That
+includes the remedies the doctor prints: they are written for a plain
+`docker compose`, so as printed each one means the *first* install. Run
+`docker compose exec gateway npm run backup` as `trial exec gateway npm run backup`, and
+the `docker compose -f … up -d gateway` line as `trial up -d gateway`. The trial uses about
+600 MB more memory for its own Ollama.
 
-To use it from a client, register `http://127.0.0.1:7801/mcp` with the token from
-`gateway.env`, as in [Register it in each container](#register-it-in-each-container),
-in a container or a scratch directory, not in the Claude Code you use every day.
+To use it from a client on the host, register `http://127.0.0.1:7801/mcp` with the
+token from `gateway.env`, as in [Register it in each container](#register-it-in-each-container),
+in a scratch directory, not in the Claude Code you use every day (the `172.17.0.1`
+check there is not needed for the trial). From a container, `127.0.0.1` is the
+container itself and the connection is refused: join the trial's client network and use
+the service name, `docker run --rm --network jarilo-trial_clients …`, and register
+`http://gateway:8801/mcp`. To check the gateway without Claude Code, from the host:
+
+```bash
+curl -s -X POST http://127.0.0.1:7801/mcp \
+  -H "Authorization: Bearer $(grep '^JARILO_GATEWAY_TOKEN=' gateway.env | cut -d= -f2-)" \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_search","arguments":{"query":"test"}}}'
+```
+
+It answers with an SSE `event: message` carrying the result (`No matching memories found.` while
+the store is empty); without the `Authorization` header it answers 401.
 
 Clean up when you are done:
 
@@ -1724,13 +1748,24 @@ restore drill. A volume on the same disk is not an off-site backup: copy them of
 the machine, for example
 
 ```bash
-mkdir -p jarilo-backups && docker compose cp gateway:/data/backups/. ./jarilo-backups/
+mkdir -m 700 -p ~/jarilo-backups && docker compose cp gateway:/data/backups/. ~/jarilo-backups/
 ```
 
-or `docker run --rm -v <project>_jarilo_backups:/b:ro -v "$PWD":/out alpine tar czf /out/jarilo-backups.tgz -C /b .`
-(`<project>` is the compose project name, `jarilo` by default), and from there with
-whatever you use for off-site copies. A backup holds all memory in plain text: treat
-the copy like the store. Neither copy command was run for this README.
+or, as one archive (`<project>` is the compose project name, `jarilo` by default):
+
+```bash
+docker run --rm -v <project>_jarilo_backups:/b:ro -v "$HOME/jarilo-backups":/out alpine \
+  sh -c 'umask 077 && tar czf /out/jarilo-backups.tgz -C /b . && chown "$0" /out/jarilo-backups.tgz' "$(id -u):$(id -g)"
+```
+
+and from there with whatever you use for off-site copies. A backup holds all memory in
+plain text: treat the copy like the store. **Never put a backup or an export in the
+checkout**: `git add .` or an image build would take it (`.gitignore` and `.dockerignore`
+name `jarilo-backups/`, `jarilo-backups.tgz` and `jarilo-export/` as a second line of
+defence only). Both commands were run once, against a trial stack: the first copies the
+stamp directory (files 0600, directory 0700, yours); the archive command needs the
+`umask` and `chown`, because without them the archive is `root`'s and world-readable
+(`--user` instead works only if your uid is 1000, the gateway's own).
 
 **Health, and sweeping.** `GET /healthz` answers 200 and `ok` with no token, says
 nothing else and logs nothing; the image's health check
@@ -1763,13 +1798,18 @@ as an assumption about that store, so that later starts pass:
    `npm run export -- --out /home/someone/jarilo-export`. The directory is the whole
    personal memory in plain text, private projects included; its manifest lists the
    names of the private projects (names only). Copy it to the server, 0700, and delete
-   it afterwards.
+   it afterwards. (From a stack on other ports, give `npm run export` the same
+   `QDRANT_URL`, `REDIS_URL` and `OLLAMA_URL` as in step 4, and the old install's
+   `JARILO_PRIVATE_PROJECTS`: the manifest lists only the private projects the
+   exporting process declares.)
 2. Write the old install's declaration into `gateway.env` *before the gateway first
    starts*: `JARILO_PRIVATE_PROJECTS=example-private,example-open` (the same list
    `JARILO_PRIVATE_PROJECTS` or `privateProjects` in `config.json` gives the old
    install; an empty value is allowed and means none). If the old install runs as an
    owner other than `local` (`JARILO_OWNER`, or `owner` in its `config.json`), set the
-   same `JARILO_OWNER` there: a gateway shows the records of one owner.
+   same `JARILO_OWNER` there: a gateway shows the records of one owner. A second stack
+   started from the same checkout reads the same `gateway.env` and `.env`: the same
+   token, passwords and declaration.
 3. Start only the stores, and give Ollama its model:
    `docker compose up -d qdrant redis ollama ollama-warmup`, then
    `docker compose exec ollama ollama pull nomic-embed-text`.
@@ -1787,7 +1827,9 @@ as an assumption about that store, so that later starts pass:
    ```
 
    (For a second stack on the same machine, point the import at its ports:
-   `QDRANT_URL=http://127.0.0.1:7333 REDIS_URL=redis://127.0.0.1:7379 OLLAMA_URL=http://127.0.0.1:7435`.)
+   `QDRANT_URL=http://127.0.0.1:7333 REDIS_URL=redis://127.0.0.1:7379 OLLAMA_URL=http://127.0.0.1:7435`.
+   The output names the collection and the Redis prefix, not the server: check the three
+   variables before you run it.)
 5. `docker compose up -d` starts the gateway, which now finds records and a
    declaration. `docker compose exec gateway npm run doctor`: `private projects`
    prints the number declared, never the names.
@@ -1823,7 +1865,7 @@ rejected login. It removes its own containers, networks, volumes and image by th
 project name only. Last run: 52 checks passed, image 587 MB. Not tested: a real,
 valid `CLAUDE_CODE_OAUTH_TOKEN`; a runtime that gives a restarted container a new
 pid namespace; a Compose older than v5.5.1; a TLS proxy; the GPU file together with
-the gateway file; plain Linux; the two backup-copy commands above.
+the gateway file; plain Linux; the archive command above on a host uid other than 1000.
 
 ### HTTPS
 

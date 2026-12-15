@@ -5,3 +5,7 @@ dist
 .env*
 gateway.env
 *.log
+# Backups and exports are all memory in plain text, never part of an image
+jarilo-backups/
+jarilo-backups.tgz
+jarilo-export/
