@@ -592,6 +592,19 @@ export function checkClaudeCli(): Finding {
 }
 
 /**
+ * What is wrong with the SHAPE of a CLAUDE_CODE_OAUTH_TOKEN, as a phrase, or '' when
+ * nothing is. The shape is Anthropic's and may change, so a caller only warns. The
+ * phrase never holds any part of the value, or its length.
+ */
+function tokenShapeProblem(raw: string): string {
+  if (raw.includes('#')) return 'looks like the code the browser shows, not the token the terminal prints';
+  if (raw.trim().startsWith('sk-ant-api')) return 'is an API key, which belongs in ANTHROPIC_API_KEY';
+  if (/["'\s]/.test(raw.trim())) return 'holds quotes or whitespace (compose passes quotes of some forms on as they are)';
+  if (!raw.trim().startsWith('sk-ant-oat')) return 'does not look like a token from `claude setup-token`';
+  return '';
+}
+
+/**
  * Which login `claude -p` would use, by NAME. A value is never read into a
  * finding, so nothing here can print a secret.
  *
@@ -613,7 +626,16 @@ export function checkModelLogin(
       `${edit}: remove the one you do not mean`);
   }
   if (apiKey) return ok(check, 'claude -p will use ANTHROPIC_API_KEY');
-  if (token) return ok(check, 'claude -p will use CLAUDE_CODE_OAUTH_TOKEN');
+  if (token) {
+    const shape = tokenShapeProblem(env.CLAUDE_CODE_OAUTH_TOKEN ?? '');
+    if (shape) {
+      return warn(check, `CLAUDE_CODE_OAUTH_TOKEN ${shape}: claude -p would answer 401 Invalid bearer token`,
+        `run \`claude setup-token\` on a machine with a browser, paste the code the browser shows back into that terminal, `
+        + `put the line the TERMINAL then prints (it begins sk-ant-oat01-, on ONE line) into gateway.env as CLAUDE_CODE_OAUTH_TOKEN, `
+        + `and recreate the gateway (a plain restart does not read gateway.env again): ${edit}`);
+    }
+    return ok(check, 'claude -p will use CLAUDE_CODE_OAUTH_TOKEN (the doctor has not tried it; try: `docker compose exec gateway claude -p "Reply with ok"`)');
+  }
   if (stored) return ok(check, `claude -p will use the login stored in ${claudeDir}`);
   return warn(check, 'no ANTHROPIC_API_KEY, no CLAUDE_CODE_OAUTH_TOKEN and no stored login: extraction cannot run',
     `${edit}: set CLAUDE_CODE_OAUTH_TOKEN (made with \`claude setup-token\`)`);

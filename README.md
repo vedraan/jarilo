@@ -1572,7 +1572,10 @@ npm run stores:secure
 cp gateway.env.example gateway.env && chmod 600 gateway.env
 sed -i "s/^JARILO_GATEWAY_TOKEN=.*/JARILO_GATEWAY_TOKEN=$(openssl rand -hex 24)/" gateway.env
 #    CLAUDE_CODE_OAUTH_TOKEN can stay empty for a trial that only checks the set-up:
-#    the gateway runs, the doctor warns, and extraction does not.
+#    the gateway runs, the doctor warns, and extraction does not. If you fill it in, it is
+#    the token the TERMINAL prints after `claude setup-token` (it begins sk-ant-oat01-, one
+#    line), not the code the browser shows, which has a `#`; check it, after the gateway is
+#    up, with: trial exec gateway claude -p "Reply with ok"  (the function in step 3)
 
 # 3. One function that puts the project name, both files and the trial's own host ports on every
 #    command, for that command only: nothing is exported, so a plain `docker compose up -d` typed
@@ -1696,12 +1699,24 @@ override of your own), the container's health check follows: it uses HTTPS and d
 not verify the certificate, for that one request to the container's own gateway.
 
 **The one-year token.** Extraction runs `claude -p` inside the container, and needs
-a login. On a machine where you are signed in to Claude, run `claude setup-token`; it
-prints a token valid for one year. Put it in `gateway.env` as
-`CLAUDE_CODE_OAUTH_TOKEN`. Renew it before the year is out: run the command again,
-replace the line, and run `docker compose up -d gateway`. If both `ANTHROPIC_API_KEY`
-and the token are set, the CLI silently uses the API key: set only one (the doctor
-warns). A login that is missing, expired or refused shows in the pipeline log as
+a login. On a machine with a browser where you are signed in to Claude, run
+`claude setup-token`. It takes two steps: the browser shows a one-time code, which you
+paste back into the terminal, and the terminal then prints the token, valid for one
+year. The token is what goes into `gateway.env`, not the code. It begins
+`sk-ant-oat01-`, has no `#`, and is on one line without quotes:
+`CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-…`. Then recreate the gateway with
+`docker compose up -d gateway`; a plain restart does not read `gateway.env` again.
+Check it with `docker compose exec gateway claude -p "Reply with ok"`. If that
+answers `401 Invalid bearer token`, the token's value is wrong (most often the
+browser's code was pasted instead of the terminal's token); it does not mean that an
+API key is missing. The doctor looks at the shape of the value, never at the value
+itself, and warns when it contains a `#`, begins `sk-ant-api` (an API key in the wrong
+variable), holds quotes or whitespace, or does not begin `sk-ant-oat`. A right shape
+stays `ok`, with a note that the doctor has not tried the token. Renew it before the
+year is out: run the command again, replace the line, and recreate the gateway. If both
+`ANTHROPIC_API_KEY` and the token are set, the CLI silently uses the API key: set only
+one (the doctor warns). A login that is missing, expired or refused shows in the
+pipeline log as
 `error=model-unavailable login rejected (see: npm run doctor -- --gateway): …`
 followed by what the CLI said, and the entries stay queued and are retried (up to 48
 times) once the login is fixed. Not tested: a real, valid one-year token. The real

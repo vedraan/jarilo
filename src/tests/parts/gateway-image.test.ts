@@ -373,6 +373,27 @@ export default async function (kit: TestKit): Promise<void> {
     const token = doctor(['--gateway', '--json'], { CLAUDE_CODE_OAUTH_TOKEN: SECRET_TOKEN });
     const tokenLogin = checks(token.out).find((f) => f.check === 'model login');
     kit.assert(tokenLogin?.level === 'ok' && tokenLogin.detail.includes('CLAUDE_CODE_OAUTH_TOKEN'), 'the token alone: ok, named');
+    kit.assert(/has not tried it/.test(tokenLogin?.detail ?? '') && /claude -p "Reply with ok"/.test(tokenLogin?.detail ?? ''),
+      'the right shape stays ok, and says the doctor has not tried it and how to');
+    // The shape of CLAUDE_CODE_OAUTH_TOKEN: invented values only, one warning per shape, never a part of the value.
+    const shapes: Array<[string, string, RegExp, string]> = [
+      ['the browser code (has a #)', 'invented-browser-aaaa#invented-state-bbbb', /code the browser shows/, 'invented-browser'],
+      ['an API key in the wrong variable', 'sk-ant-api03-invented-wrongvar-2222', /API key.*ANTHROPIC_API_KEY/, 'invented-wrongvar'],
+      ['quotes around it', '"sk-ant-oat01-invented-quoted-3333"', /quotes or whitespace/, 'invented-quoted'],
+      ['whitespace inside it', 'sk-ant-oat01-invented-split 4444', /quotes or whitespace/, 'invented-split'],
+      ['no known prefix', 'invented-other-shape-5555', /does not look like a token from `claude setup-token`/, 'invented-other'],
+    ];
+    shapes.forEach(([label, value, detail, mark]) => {
+      const run = doctor(['--gateway', '--json'], { CLAUDE_CODE_OAUTH_TOKEN: value });
+      const f = checks(run.out).find((x) => x.check === 'model login');
+      kit.assert(f?.level === 'warn' && detail.test(f.detail) && /sk-ant-oat01-/.test(f.remedy ?? '') && /recreate/.test(f.remedy ?? '')
+        && /ONE line/.test(f.remedy ?? '') && /docker compose -f docker-compose\.yml -f docker-compose\.gateway\.yml up -d gateway/.test(f.remedy ?? ''),
+      `a token with ${label}: a warning, never a FAIL, with the one remedy (${f?.level} ${f?.detail})`);
+      kit.assert(!`${run.out}${run.err}`.includes(mark) && !new RegExp(`\\b${value.length}\\b`).test(`${f?.detail} ${f?.remedy}`),
+        `and ${label}: no part of the value, no length, in the output`);
+    });
+    const keyWins = checks(doctor(['--gateway', '--json'], { ANTHROPIC_API_KEY: SECRET_KEY, CLAUDE_CODE_OAUTH_TOKEN: 'a#b' }).out).find((f) => f.check === 'model login');
+    kit.assert(/uses ANTHROPIC_API_KEY and ignores the token/.test(keyWins?.detail ?? ''), 'with ANTHROPIC_API_KEY set too, the key-wins warning is unchanged whatever the token looks like');
     const key = doctor(['--gateway', '--json'], { ANTHROPIC_API_KEY: SECRET_KEY });
     kit.assert(!!checks(key.out).find((f) => f.check === 'model login')?.detail.includes('ANTHROPIC_API_KEY'), 'the key alone: named');
     const none = doctor(['--gateway', '--json'], {});
@@ -571,7 +592,7 @@ export default async function (kit: TestKit): Promise<void> {
     'runs as a non-root user; /data and /data/backups exist and belong to it');
     kit.assert(/src\/hooks/.test(docker) && /npm prune --omit=dev/.test(docker), 'the runtime has src/hooks and production dependencies only');
     const secretShapes = /sk-ant-|[A-Fa-f0-9]{32,}|(?:ENV|ARG)\s+\S*(?:TOKEN|KEY|SECRET|PASSWORD)\S*\s*=?\s*\S+/;
-    const example = read('gateway.env.example');
+    const example = read('gateway.env.example').replace(/sk-ant-oat01-(?![A-Za-z0-9_-])/g, '');
     kit.assert(!secretShapes.test(docker) && !secretShapes.test(example), 'neither the Dockerfile nor the example file holds a secret');
     kit.assert(/^JARILO_GATEWAY_TOKEN=$/m.test(example) && /^CLAUDE_CODE_OAUTH_TOKEN=$/m.test(example)
       && /openssl rand/.test(example) && /claude setup-token/.test(example),
@@ -648,7 +669,9 @@ export default async function (kit: TestKit): Promise<void> {
       const rendered = JSON.stringify(both);
       kit.assert(rendered.includes('invented-token-for-the-render-0000'),
         'WHAT THIS COVERS: the rendered config contains whatever gateway.env holds (here an invented token), which is why the example file warns that `docker compose config` must not be pasted anywhere');
-      const committed = ['docker-compose.yml', 'docker-compose.gateway.yml', 'Dockerfile', 'gateway.env.example'].map(read).join('\n');
+      // The example file may NAME the prefix a token begins with; a prefix with anything after it is still a value.
+      const bareHint = (text: string) => text.replace(/sk-ant-oat01-(?![A-Za-z0-9_-])/g, '');
+      const committed = bareHint(['docker-compose.yml', 'docker-compose.gateway.yml', 'Dockerfile', 'gateway.env.example'].map(read).join('\n'));
       kit.assert(!/sk-ant-|invented-token/.test(committed) && !/TOKEN|SECRET|API_KEY|OAUTH/.test(read('docker-compose.gateway.yml').replace(/^\s*#.*$/gm, '').replace(/^\s*JARILO_(QDRANT_API_KEY|REDIS_PASSWORD): \$\{JARILO_\1:-\}$/gm, '')),
         'the committed files hold no secret, and the compose file names no secret variable but the two store passwords it passes on from .env, with no value (the rendered environment holds the rest, through env_file: see above)');
     }
