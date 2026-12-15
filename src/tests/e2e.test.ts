@@ -105,7 +105,7 @@ interface Run {
 }
 
 /** One headless Claude Code process in the scratch project. */
-function claude(args: string[], input = '', timeoutMs = 240_000): Promise<Run> {
+function claude(args: string[], input = '', timeoutMs = 240_000, extraEnv: NodeJS.ProcessEnv = {}): Promise<Run> {
   return new Promise((resolve) => {
     const child = spawn('claude', [
       '-p', '--model', MODEL,
@@ -116,7 +116,7 @@ function claude(args: string[], input = '', timeoutMs = 240_000): Promise<Run> {
       // in several messages, and section 3 depends on one exchange being two.
       '--disallowed-tools', '*',
       ...args,
-    ], { cwd: work, env: cleanEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    ], { cwd: work, env: { ...cleanEnv, ...extraEnv }, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => { stdout += d; });
@@ -132,8 +132,16 @@ function claude(args: string[], input = '', timeoutMs = 240_000): Promise<Run> {
 }
 
 /** A single prompt; returns the reply text and the session id. */
-async function ask(prompt: string, resume?: string): Promise<{ code: number | null; reply: string; sessionId: string }> {
-  const run = await claude([...(resume ? ['--resume', resume] : []), '--output-format', 'json', prompt]);
+async function ask(
+  prompt: string,
+  resume?: string,
+  opts: { permissionMode?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<{ code: number | null; reply: string; sessionId: string }> {
+  const run = await claude([
+    ...(resume ? ['--resume', resume] : []),
+    ...(opts.permissionMode ? ['--permission-mode', opts.permissionMode] : []),
+    '--output-format', 'json', prompt,
+  ], '', 240_000, opts.env);
   try {
     const parsed = JSON.parse(run.stdout) as { result?: string; session_id?: string };
     return { code: run.code, reply: parsed.result ?? '', sessionId: parsed.session_id ?? '' };
@@ -162,18 +170,23 @@ async function waitFor(done: () => boolean, timeoutMs: number): Promise<boolean>
   return done();
 }
 
-/** One `## heading` section of what the hook injected into a session, from its transcript. */
-function injectedSection(sessionId: string, heading: string): string {
+/** Everything the hooks injected into a session, from its transcript — not from what the model says of it. */
+function injectedText(sessionId: string): string {
   let transcript = '';
   try {
     transcript = readFileSync(join(homedir(), '.claude', 'projects', work.replace(/[^A-Za-z0-9]/g, '-'), `${sessionId}.jsonl`), 'utf8');
   } catch {
     return '';
   }
-  const injected = transcript.split('\n').filter(Boolean).flatMap((line) => {
+  return transcript.split('\n').filter(Boolean).flatMap((line) => {
     const { attachment } = JSON.parse(line) as { attachment?: { type?: string; content?: unknown } };
     return attachment?.type === 'hook_additional_context' ? [attachment.content].flat().map(String) : [];
   }).join('\n');
+}
+
+/** One `## heading` section of what the hook injected into a session, from its transcript. */
+function injectedSection(sessionId: string, heading: string): string {
+  const injected = injectedText(sessionId);
   const start = injected.indexOf(`## ${heading}\n`);
   if (start === -1) return '';
   const end = injected.indexOf('\n## ', start + 1);
@@ -306,8 +319,38 @@ async function main() {
   assert(/malformed[^\n]{0,20}rows/i.test(activeGoals),
     `the stated goal is listed under Active Goals in the next session (${goalRun.slice(25, 200)}; section: ${JSON.stringify(activeGoals.slice(0, 300))})`);
 
-  // ── 6. None of it reached the real store's pipeline ──
-  console.log('\n[6] The real home is untouched');
+  // ── 6. External memories are left out of a session without permission prompts ──
+  console.log('\n[6] JARILO_EXTERNAL_UNATTENDED=omit: a bypassPermissions session is not shown external memories');
+  const ORDINARY = 'The nimbus kestrel gauge is read by hand at noon every day.';
+  const OUTSIDE = 'The nimbus kestrel gauge calibration table was copied from a vendor web page.';
+  const stored = spawnSync('node', ['--input-type=module', '-e', `
+    const { storeMemory } = await import(${JSON.stringify(`${REPO}/dist/memory/store.js`)});
+    const { closeRedis } = await import(${JSON.stringify(`${REPO}/dist/cache/redis.js`)});
+    const base = { tier: 'mid', tags: ['project:nimbus'], sessionId: 'e2e-external', importance: 0.8 };
+    await storeMemory({ ...base, content: ${JSON.stringify(ORDINARY)} });
+    await storeMemory({ ...base, content: ${JSON.stringify(OUTSIDE)}, origin: 'external' });
+    await closeRedis();
+  `], { env: { ...cleanEnv, ...storeEnv }, encoding: 'utf8' });
+  assert(stored.status === 0, `an ordinary and an external fact on one subject were stored in the scratch store (stderr: ${JSON.stringify(stored.stderr.slice(-200))})`);
+  const gaugePrompt = 'Reply with the single word: ready. This is about the nimbus kestrel gauge calibration.';
+  const omitEnv = { JARILO_EXTERNAL_UNATTENDED: 'omit' };
+  const bypass = await ask(gaugePrompt, undefined, { permissionMode: 'bypassPermissions', env: omitEnv });
+  sessionIds.push(bypass.sessionId);
+  const bypassSeen = injectedText(bypass.sessionId);
+  assert(bypass.code === 0 && bypassSeen.includes(ORDINARY) && !bypassSeen.includes(OUTSIDE) && !bypassSeen.includes('(external)')
+    && /External memories are left out of this session because it runs without permission prompts/.test(bypassSeen),
+    `bypassPermissions: what was injected has the ordinary fact and the line, and not the external text (exit ${bypass.code}, ${bypassSeen.length} bytes injected)`);
+  assert(logLines().some((l) => / inject status=ok .* external=omitted$/.test(l)),
+    'and the audit line of that injection says external=omitted');
+  const attended = await ask(gaugePrompt, undefined, { env: omitEnv });
+  sessionIds.push(attended.sessionId);
+  const attendedSeen = injectedText(attended.sessionId);
+  assert(attended.code === 0 && attendedSeen.includes(ORDINARY) && attendedSeen.includes(OUTSIDE)
+    && !/External memories are left out of this session/.test(attendedSeen),
+    `the default mode, with the same setting: both facts and no such line (exit ${attended.code}, ${attendedSeen.length} bytes injected)`);
+
+  // ── 7. None of it reached the real store's pipeline ──
+  console.log('\n[7] The real home is untouched');
   let realLog = '';
   try {
     realLog = readFileSync(join(homedir(), '.jarilo', 'pipeline.log'), 'utf8');

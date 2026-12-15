@@ -114,6 +114,8 @@ export async function multiHopRetrieve(
       const p = point.payload as Record<string, unknown>;
       // Skip superseded memories
       if ((p.confidence as number) <= 0) continue;
+      // Reached by link, so past the filter of the search: left out here as there.
+      if (filters?.omitExternal && p.origin === 'external') continue;
 
       const memory: Memory = {
         id: point.id as string,

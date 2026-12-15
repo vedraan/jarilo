@@ -133,6 +133,9 @@ export interface IntuitionOptions {
   /** The declaration of private projects, when the caller has already read it. */
   privates?: readonly string[];
 
+  /** Records of outside origin take no part: not in the search, not in a topic's name. */
+  omitExternal?: boolean;
+
   /** Cap on fading topics returned. */
   maxFadingTopics?: number;
 
@@ -319,9 +322,11 @@ export async function findRecurringPatterns(
  * @param opts.limit - Max clusters returned (default 5).
  */
 export async function detectFadingTopics(
-  opts: { project?: string; limit?: number; visibleTo?: string | null; privates?: readonly string[] } = {},
+  opts: { project?: string; limit?: number; visibleTo?: string | null; privates?: readonly string[]; omitExternal?: boolean } = {},
 ): Promise<FadingTopic[]> {
-  const all = await getAllMemories(undefined, { withVector: false, visibleTo: opts.visibleTo, privates: opts.privates });
+  const all = await getAllMemories(undefined, {
+    withVector: false, visibleTo: opts.visibleTo, privates: opts.privates, ...(opts.omitExternal ? { omitExternal: true } : {}),
+  });
   const active = all.filter((m) => m.confidence > 0 && (m.kind ?? 'fact') === 'fact');
 
   const clusters = new Map<string, Memory[]>();
@@ -400,7 +405,8 @@ export async function computeIntuitionSignals(
 
   if (query) {
     const results = await searchMemories(query, 10, 0.1,
-      opts.visibleTo === undefined ? undefined : { visibleTo: opts.visibleTo, privates: opts.privates });
+      opts.visibleTo === undefined ? undefined
+        : { visibleTo: opts.visibleTo, privates: opts.privates, ...(opts.omitExternal ? { omitExternal: true } : {}) });
     const conf = await computeRetrievalConfidence(results);
     retrievalConfidence = conf.confidence;
     avgTopScore = conf.avgTopScore;
@@ -409,7 +415,10 @@ export async function computeIntuitionSignals(
 
   const [recurringPatterns, fadingTopics] = await Promise.all([
     opts.includeRecurringPatterns ? findRecurringPatterns(opts.visibleTo, opts.privates) : Promise.resolve([]),
-    detectFadingTopics({ project: opts.project, limit: opts.maxFadingTopics, visibleTo: opts.visibleTo, privates: opts.privates }),
+    detectFadingTopics({
+      project: opts.project, limit: opts.maxFadingTopics, visibleTo: opts.visibleTo, privates: opts.privates,
+      ...(opts.omitExternal ? { omitExternal: true } : {}),
+    }),
   ]);
 
   let patternSignals: IntuitionSignals['patternSignals'];

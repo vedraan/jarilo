@@ -32,7 +32,7 @@
 // elsewhere are dropped (other projects' goals), and signals that were really
 // word-frequency counts are gone (recurring patterns).
 
-import { touchDisplayed, getAllMemories, getMemoriesByTag, getRecentEpisodes, promoteMemories, pruneMemories } from './store.js';
+import { touchDisplayed, getAllMemories, getMemoriesByTag, getRecentEpisodes, promoteMemories, pruneMemories, countExternalShown } from './store.js';
 import { multiHopRetrieve } from './retrieval.js';
 import type { RetrievalResult } from './retrieval.js';
 import { computeIntuitionSignals, formatIntuitionSignals } from './intuition.js';
@@ -45,6 +45,7 @@ import type { Episode } from '../types/memory.js';
 import { calculateImportance } from './decay.js';
 import { listPatterns, recentPatternStats } from './patterns.js';
 import type { PatternStat } from './patterns.js';
+import { externalOmittedLine } from '../external-unattended.js';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('inject');
@@ -549,6 +550,17 @@ export interface ContextParts {
   otherGoals: BoardGoal[];
   /** Pattern fires over the last 7 days (v0.4). Optional: absent renders as before. */
   patternStats?: PatternStat[];
+  /**
+   * Present only when external memories were left out of this gather, with how many
+   * the store holds that the session could otherwise be shown. Absent renders as before.
+   */
+  externalOmitted?: { count: number };
+}
+
+/** What a gather can be asked beyond its arguments. */
+export interface GatherOptions {
+  /** Leave out every memory of outside origin, and say so. For a session without permission prompts. */
+  omitExternal?: boolean;
 }
 
 /** The project of the session being served: `sessionProject` where the caller knows it, else `project`. */
@@ -578,6 +590,7 @@ export async function gatherContext(
   consolidate = true,
   sessionProject?: string | null,
   declared?: readonly string[],
+  options: GatherOptions = {},
 ): Promise<ContextParts> {
   // ── Step 1: Auto-consolidate from previous sessions ──
   // Promote THEN prune, sequentially. Order matters: the rescue path in
@@ -611,7 +624,10 @@ export async function gatherContext(
   // caller that has read it already passes it as `declared`.
   const privates = declared ?? privateProjects();
   const hiddenTags = hiddenProjectTags(visibleTo, privates);
-  const scope = { includeShared: true, visibleTo, privates };
+  // Left out inside every query below, so that an omitted record does not use up
+  // a place; nothing omitted is loaded, so nothing omitted is touched or recorded.
+  const omitExternal = options.omitExternal === true;
+  const scope = { includeShared: true, visibleTo, privates, ...(omitExternal ? { omitExternal: true } : {}) };
 
   const projectFilter = project
     ? { tags: [`project:${project}`], ...scope }
@@ -704,7 +720,7 @@ export async function gatherContext(
     // here. Hiding it left no way back: memory_goal folds a new goal into the
     // hidden record and reports success. It is listed with its mark instead,
     // and the prompts below do not speak of it as a goal the user set.
-    const allGoals = await getMemoriesByTag('goal:active');
+    const allGoals = await getMemoriesByTag('goal:active', omitExternal ? { omitExternal: true } : {});
     const own = scopeGoalsToProject(allGoals, project);
     let elsewhere: Memory[] = [];
     if (allGoals.length !== own.length) {
@@ -746,6 +762,7 @@ export async function gatherContext(
       privates,
       maxFadingTopics: 3,
       includeRecurringPatterns: false,
+      ...(omitExternal ? { omitExternal: true } : {}),
     });
   } catch (err) {
     log.warn('intuition signals failed', { error: err instanceof Error ? err.message : err });
@@ -759,6 +776,11 @@ export async function gatherContext(
     log.warn('pattern stats failed', { error: err instanceof Error ? err.message : err });
   }
 
+  // What the line says the store holds. Not in the try above: a count that cannot
+  // be made is a store that cannot be asked, and a line with a made-up number would
+  // be worse than a failed injection, which says so.
+  const externalOmitted = omitExternal ? { count: await countExternalShown({ visibleTo, privates }) } : undefined;
+
   return {
     now: Date.now(),
     pinned,
@@ -771,6 +793,7 @@ export async function gatherContext(
     goals,
     otherGoals,
     patternStats,
+    ...(externalOmitted ? { externalOmitted } : {}),
   };
 }
 
@@ -791,6 +814,9 @@ function renderFull(parts: ContextParts): string {
   if (priming) {
     sections.push(priming);
   }
+
+  // Said where it is read first: what is missing is not for the model to guess at.
+  if (parts.externalOmitted) sections.push(externalOmittedLine(parts.externalOmitted.count));
 
   if (pinned.length) {
     sections.push(
@@ -1021,6 +1047,8 @@ function renderCompact(parts: ContextParts, budgetBytes: number): string {
   const kept: string[] = [];
   if (priming) kept.push(priming);
   kept.push(compactDirective());
+  // Mandatory like the directive: a view that leaves something out says so, however small the budget.
+  if (parts.externalOmitted) kept.push(externalOmittedLine(parts.externalOmitted.count));
   const goalsSection = compactGoals(goals, now);
   if (goalsSection) kept.push(goalsSection);
   const stalledSection = compactStalledGoals(otherGoals, now);
@@ -1141,6 +1169,11 @@ export interface ContextBundle {
    * half against it, so detection never costs a store round-trip.
    */
   patterns: string;
+  /**
+   * Present, and true, only when external memories were left out. The hook checks
+   * this, never the readable line, which stored text can imitate.
+   */
+  externalOmitted?: true;
 }
 
 /** One pattern as the hook sees it. Key order is fixed: the snapshot must be
@@ -1212,6 +1245,8 @@ export interface BundleOptions {
   sessionProject?: string | null;
   /** FALSE leaves the exemplar vectors out of the patterns snapshot: a gateway's answer. */
   exemplarVectors?: boolean;
+  /** Leave out memories of outside origin, and say so: the session runs without permission prompts. */
+  omitExternal?: boolean;
 }
 
 /**
@@ -1231,12 +1266,14 @@ export async function buildContextBundle(
   // under two readings of it could disagree. Unreadable, the bundle fails.
   const privates = privateProjects();
   const [parts, patterns] = await Promise.all([
-    gatherContext(sessionQuery, topK, project, opts.consolidate ?? true, opts.sessionProject, privates),
+    gatherContext(sessionQuery, topK, project, opts.consolidate ?? true, opts.sessionProject, privates,
+      opts.omitExternal ? { omitExternal: true } : {}),
     patternsSnapshot(servedSession(project, opts.sessionProject), privates, opts.exemplarVectors ?? true),
   ]);
   return {
     full: renderFull(parts),
     compact: renderCompact(parts, opts.budgetBytes ?? compactBudget()),
     patterns,
+    ...(parts.externalOmitted ? { externalOmitted: true as const } : {}),
   };
 }

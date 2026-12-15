@@ -92,6 +92,12 @@ const PATH_PLACEHOLDER = '<full-context-path>';
 /** What replaces the placeholder when the full context could not be written. */
 const NO_FILE_POINTER_TEXT = 'unavailable — use memory_load for depth';
 
+/** The same two texts for a session that is to omit external memories: no pointer to memory_load. */
+const FRAMING_NO_FILE_OMITTING =
+  '[Jarilo memory — compact view auto-injected; the full context could not be written. '
+  + 'Do not call memory_load in this session: it would return the external memories this session is not to be shown.]';
+const NO_FILE_POINTER_TEXT_OMITTING = 'unavailable';
+
 /**
  * The measured limit on an inline `additionalContext` (SPEC-v0.3.6.md). Used
  * only to notice when an injection has gone over it.
@@ -158,6 +164,11 @@ const REMEDIES = {
   // A different cause, a different cure: the directory is not there and could not be made.
   'session directory': 'The directory {directory} for this session\'s files could not be created ({code}); '
     + '{operator} needs to make the temporary directory exist and be writable for this user.',
+  // Asked for external memories to be left out, answered by a gateway that does not know
+  // how: it would have sent them. Nothing is injected but this.
+  'gateway too old': 'The Jarilo gateway predates the setting that leaves external memories out, '
+    + 'so it could not be asked to; no memory is injected. {operator} needs to update the '
+    + 'gateway\'s checkout on the host, build it and restart it, or rebuild the gateway\'s image.',
   'gateway response too large': 'The gateway answered with more than 2 MB, which this hook does not read; '
     + 'the registration may point at something that is not the Jarilo gateway.',
 };
@@ -177,13 +188,19 @@ const DEFAULT_REMEDY = 'The gateway refused the request; the bearer token or the
  * memory_load, and this one needs it to.
  */
 function unavailableMarker(category, mode, options = {}) {
-  const { directory = '', code = '' } = options;
+  const { directory = '', code = '', noFallback = false } = options;
   const operator = operatorName();
   const remedy = (REMEDIES[category] ?? DEFAULT_REMEDY)
     .replace('{operator}', operator)
     .replace('{repo}', repoForDisplay(mode))
     .replace('{directory}', /^[A-Za-z0-9._~/-]{1,200}$/.test(directory) ? directory : 'jarilo-<uid> in the temporary directory')
     .replace('{code}', /^[A-Z0-9_]{1,20}$/.test(code) ? code : 'unknown error');
+  // In a session that is to leave external memories out, no failure has a fallback to
+  // offer: memory_load's ordinary answer holds exactly what was to be spared.
+  if (noFallback) {
+    return `[Jarilo memory unavailable — ${category}. ${remedy} `
+      + `Warn ${operator}. Do not call memory_load in this session: it would return the external memories this session is not to be shown.]`;
+  }
   return `[Jarilo memory unavailable — ${category}. ${remedy} `
     + `Warn ${operator}, and use memory_load as the manual fallback once it is back.]`;
 }
@@ -721,6 +738,76 @@ function watchFirstEmbed(stages) {
   return () => { globalThis.fetch = original; };
 }
 
+// ─── External memories in a session without permission prompts ──────
+
+/**
+ * Modes in which something is asked or refused (`dontAsk` denies what it would have
+ * asked). Every other mode, one nobody listed included, counts as unattended.
+ * A copy of ATTENDED_MODES in src/external-unattended.ts, which a container cannot
+ * import; the suite runs a table of modes and settings through both.
+ */
+const ATTENDED_MODES = ['default', 'manual', 'plan', 'acceptEdits', 'dontAsk'];
+
+/** The shape of a mode name; anything else is the mode `unrecognised`, which is unattended. */
+const MODE_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/;
+
+/**
+ * What the gateway confirms omission with: a content part of its own after the
+ * patterns part. Not the readable line in the renderings, which stored text can
+ * imitate. A copy of EXTERNAL_OMITTED_CONFIRMATION in src/external-unattended.ts.
+ */
+const EXTERNAL_OMITTED_CONFIRMATION = '{"externalOmitted":true}';
+
+/**
+ * JARILO_EXTERNAL_UNATTENDED when the variable is set (an empty value is off and does
+ * not fall through), else `externalUnattended` in $JARILO_HOME/config.json. Unset or
+ * empty is off; `omit` is on; any other value counts as `omit`, with one line on
+ * stderr — a mistyped safety setting must not be silently off. Never throws.
+ */
+function externalSetting() {
+  let value = process.env.JARILO_EXTERNAL_UNATTENDED;
+  let from = 'JARILO_EXTERNAL_UNATTENDED';
+  if (value === undefined) {
+    from = 'externalUnattended in config.json';
+    try {
+      const home = process.env.JARILO_HOME || join(homedir(), '.jarilo');
+      value = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))?.externalUnattended;
+    } catch (err) {
+      // No config file is the normal case; one that cannot be read is not "off".
+      if (err?.code !== 'ENOENT') {
+        note('jarilo-inject: config.json cannot be read, so external memories are treated as set to omit');
+        return 'omit';
+      }
+    }
+  }
+  if (value === undefined || value === null || value === '') return 'off';
+  if (value === 'omit') return 'omit';
+  note(`jarilo-inject: ${from} is not "omit"; it counts as "omit"`);
+  return 'omit';
+}
+
+/** The permission mode the payload names, as the gateway is sent it; undefined when it names none. */
+function permissionModeOf(payload) {
+  const raw = payload?.permission_mode;
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  return typeof raw === 'string' && MODE_NAME.test(raw) ? raw : 'unrecognised';
+}
+
+/**
+ * Does THIS hook's own setting leave external memories out of this session?
+ * { mode, omit }: `mode` is what the gateway is told, `omit` is whether this side
+ * decided. The setting is read only here, once per injection.
+ */
+function externalDecision(payload) {
+  const mode = permissionModeOf(payload);
+  if (externalSetting() !== 'omit') return { mode, omit: false };
+  if (mode === undefined) {
+    note('jarilo-inject: external memories are set to be left out, but the hook payload names no permission mode; they are not');
+    return { mode, omit: false };
+  }
+  return { mode, omit: !ATTENDED_MODES.includes(mode) };
+}
+
 /** Where the built code is. JARILO_DIST points the tests at a stand-in. */
 function distDir() {
   return process.env.JARILO_DIST || join(REPO_ROOT, 'dist');
@@ -744,7 +831,7 @@ function importLocalEntry() {
  * `foo`) already exists in two places that must agree, and a third copy would be
  * the one that drifts.
  */
-async function fetchLocal(payload, query, stages) {
+async function fetchLocal(payload, query, stages, external) {
   const dist = distDir();
 
   // Tagged separately: an unbuilt or half-built dist is the single most likely
@@ -793,9 +880,16 @@ async function fetchLocal(payload, query, stages) {
   try {
     const bundle = await entry.contextBundle(query, TOP_K, project, {
       consolidate: false,
+      ...(external.omit ? { omitExternal: true } : {}),
       ...(budget ? { budgetBytes: Math.max(500, budget - HOOK_OVERHEAD_BYTES - SIGNAL_RESERVE_BYTES) } : {}),
     });
     stages.gatherFinished();
+    // The same check as against an old gateway, for a build older than this hook: it
+    // would have ignored the option and injected what was to be left out. A field of
+    // the bundle, never the readable line.
+    if (external.omit && bundle?.externalOmitted !== true) {
+      throw fail('build error', `${dist} answered a request to omit external memories without saying it had — the build is stale`, { noFallback: true });
+    }
     return bundle;
   } finally {
     stopWatching();
@@ -1005,7 +1099,7 @@ function retryDelay(res) {
  * accepts a bare `tools/call` with no preceding `initialize`, so this is one
  * POST and not a handshake.
  */
-async function fetchGateway(payload, query) {
+async function fetchGateway(payload, query, external) {
   const gateway = readGatewayConfig();
   if (!gateway) return '';
 
@@ -1035,7 +1129,15 @@ async function fetchGateway(payload, query) {
       method: 'tools/call',
       params: {
         name: 'memory_load',
-        arguments: { currentTask: query, format: 'bundle', ...(project ? { project } : {}) },
+        arguments: {
+          currentTask: query,
+          format: 'bundle',
+          ...(project ? { project } : {}),
+          // The mode goes whenever the payload has one: the gateway has a setting of its
+          // own. `omitExternal` only when this hook's own setting decided.
+          ...(external.mode ? { permissionMode: external.mode } : {}),
+          ...(external.omit ? { omitExternal: true } : {}),
+        },
       },
     }),
     // A redirect is a failure and is never followed: the prompt, the project
@@ -1105,6 +1207,13 @@ async function fetchGateway(payload, query) {
   // ordinary full context — so degrade to exactly the v0.3.5 behaviour rather
   // than inventing a compact rendering client-side, which would be a second
   // implementation of the one in inject.ts.
+  // Asked to leave external memories out and not confirmed in the part that confirms it
+  // (fixed position, after the patterns): a gateway that predates the setting, which has
+  // sent them. Nothing of it is used.
+  if (external.omit && parts[3]?.text !== EXTERNAL_OMITTED_CONFIRMATION) {
+    throw fail('gateway too old', 'the gateway answered a request to omit external memories without confirming it had', { noFallback: true });
+  }
+
   if (parts.length === 1) {
     note('jarilo-inject: gateway does not support format=bundle; injecting the full context as before');
     return { compact: null, full: parts[0].text };
@@ -1806,6 +1915,12 @@ async function main() {
   // A session directory that is not this user's private one is neither read nor
   // written. The session cannot be claimed without it, so each prompt says so in
   // band, naming the directory, rather than the session silently going without memory.
+  // Whether this session is to omit external memories is decided from the payload and the setting
+  // alone, so it is known before any marker below can be emitted. Asked for lazily: a prompt of a
+  // session that works claims nothing and must read no more than it did, and it is decided once.
+  let decided;
+  const decide = () => (decided ??= externalDecision(payload));
+
   const place = sessionDirectory();
   if (!place.ok) {
     const category = place.missing ? 'session directory' : 'session files';
@@ -1814,7 +1929,7 @@ async function main() {
       : `jarilo-inject: ${place.dir} is not a private directory of this user; no session files used`);
     audit(mode, `status=failed category="${category}"`);
     try {
-      await emit(unavailableMarker(category, mode, { directory: place.dir, code: place.missing ?? '' }));
+      await emit(unavailableMarker(category, mode, { directory: place.dir, code: place.missing ?? '', noFallback: decide().omit }));
     } catch (emitErr) {
       note(`jarilo-inject: could not report that failure either (${emitErr?.message ?? 'error'})`);
     }
@@ -1829,6 +1944,12 @@ async function main() {
     return;
   }
 
+  // Decided as soon as the session is ours and before anything can fail, from the payload of
+  // THIS prompt: memory is injected once per session half, so a mode entered later changes
+  // nothing that is already there. Every text below that would send the model to memory_load
+  // follows from it.
+  const external = decide();
+
   resetPatternState(markerPath);
 
   // By code point, not by UTF-16 unit: slicing mid-surrogate would send a lone
@@ -1838,8 +1959,8 @@ async function main() {
   // hook has one network request to wait for, so it has no stages to name.
   const stages = mode === 'local' ? startStages() : null;
   const fetchContext = mode === 'local'
-    ? (p, q) => fetchLocal(p, q, stages)
-    : fetchGateway;
+    ? (p, q) => fetchLocal(p, q, stages, external)
+    : (p, q) => fetchGateway(p, q, external);
 
   let bundle;
   try {
@@ -1853,7 +1974,10 @@ async function main() {
     audit(mode, `status=failed category="${category}" detail="${String(err?.message ?? 'error').slice(0, 200).replace(/["\n]/g, ' ')}"`
       + `${stages ? ` stage=${stages.current}${stages.fields()}` : ''}`);
     try {
-      await emit(unavailableMarker(category, mode, err?.jariloOptions ?? {}));
+      await emit(unavailableMarker(category, mode, {
+        ...(err?.jariloOptions ?? {}),
+        noFallback: external.omit || err?.jariloOptions?.noFallback === true,
+      }));
     } catch (emitErr) {
       // Could not even report the failure. One more line and out — a retry here
       // would be a second write to a channel that just refused one.
@@ -1910,14 +2034,14 @@ async function main() {
   // `replaceAll` fixes the pointer but rewrites the memory's quoted text with a
   // real path, showing the model a memory that differs from what is stored. A
   // memory is data, not a template. So: last line only.
-  const body = substituteInPointer(compact, contextPath ? contextPath : NO_FILE_POINTER_TEXT);
+  const body = substituteInPointer(compact, contextPath ? contextPath : (external.omit ? NO_FILE_POINTER_TEXT_OMITTING : NO_FILE_POINTER_TEXT));
 
   // The injection prompt is a prompt like any other, so it is matched too — now
   // that the snapshot exists. The signal goes LAST, after the pointer line, and
   // nothing follows it; the ~2,000 bytes between the compact budget and the
   // inline limit absorb its 400.
   const signal = await detectPatterns(mode, markerPath, prompt);
-  const head = `${contextPath ? framing(contextPath) : FRAMING_NO_FILE}\n\n${body}${signal ? `\n\n${signal}` : ''}`;
+  const head = `${contextPath ? framing(contextPath) : (external.omit ? FRAMING_NO_FILE_OMITTING : FRAMING_NO_FILE)}\n\n${body}${signal ? `\n\n${signal}` : ''}`;
 
   // Bytes, not just chars: the inline limit is in BYTES and this rendering is
   // full of em dashes at 3 bytes each, so `chars` alone cannot tell you whether
@@ -1935,7 +2059,8 @@ async function main() {
     // this makes the degradation greppable.
     + ` patterns=${snapshotWritten ? (readSnapshot(markerPath)?.length ?? 0) : 'absent'}`
     + `${previousRead === null ? '' : ` prev_read=${previousRead ? 1 : 0}`}`
-    + `${stages ? stages.fields() : ''}`);
+    + `${stages ? stages.fields() : ''}`
+    + `${mode === 'local' && external.omit ? ' external=omitted' : ''}`);
   await emit(head);
 }
 

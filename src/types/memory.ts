@@ -485,6 +485,14 @@ export interface SearchFilters {
   visibleTo?: string | null;
 
   /**
+   * Leave out every record whose origin is `external` — the team space's copies
+   * of one included. Set for a session that runs without permission prompts, see
+   * src/external-unattended.ts, and inside the query, so that an omitted record
+   * does not use up the top-K.
+   */
+  omitExternal?: boolean;
+
+  /**
    * The project of the session that may CHANGE what is found; `null` for a
    * session with none. Only records of that session's own domain match — see
    * sameDomain() in src/scope.ts. Set where a search picks the record to merge

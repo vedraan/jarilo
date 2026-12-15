@@ -48,6 +48,7 @@ import { declaredProjectName, hiddenFrom, isProjectName, privateProjects, projec
 import { projectNameFromPath } from '../project.js';
 import type { Memory, MemoryTier } from '../types/memory.js';
 import { GOAL_TAGS, TEAM_LEGEND, oneLine, originMark, quoteOf, shownContent, shownTags, stateMark } from '../types/memory.js';
+import { EXTERNAL_OMITTED_CONFIRMATION, cleanMode, externalUnattendedSetting, gatewayOmits } from '../external-unattended.js';
 import { createLogger } from '../logger.js';
 import { forLog, LOG_TEXT_CHARS, projectNameFromBase, sanitizeProject } from './gateway-ingest.js';
 
@@ -318,8 +319,16 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         + 'which injects the compact head inline, writes the full context to a file, and keeps the '
         + 'patterns snapshot (JSON) for tripwire detection.',
       ),
+      // Both for the injection hook, and read only with format "bundle": a call the
+      // model makes for itself is not told the session's permission mode.
+      permissionMode: z.string().max(40).optional().describe(
+        'For the injection hook: the permission mode of the session being served.',
+      ),
+      omitExternal: z.boolean().optional().describe(
+        'For the injection hook: leave out external memories, because the hook\'s own setting says to.',
+      ),
     },
-    async ({ currentTask, project, format }) => {
+    async ({ currentTask, project, format, permissionMode, omitExternal }) => {
       // Another private project's name is not a filter here: it is ignored in
       // favour of the session's own, as a write that names it is.
       const asked = resolveProject(project, defaultProject);
@@ -340,9 +349,14 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
         // Exemplar vectors are about 6 KB each and only tier-2 matching reads
         // them, which never runs on a gateway's clients: left in, they are what
         // can push an answer past the most the inject hook reads.
+        // External memories are left out when the hook's own setting said so, or this
+        // gateway's setting says so of the mode the hook sent — or of no mode at all, which
+        // is a hook too old to say. Either side is enough.
+        const omit = omitExternal === true || gatewayOmits(cleanMode(permissionMode), externalUnattendedSetting());
         const bundle = await buildContextBundle(currentTask, 20, resolvedProject, {
           consolidate: false, sessionProject: sessionProjectOf(defaultProject) ?? null,
           exemplarVectors: !IS_GATEWAY,
+          ...(omit ? { omitExternal: true } : {}),
         });
         log.info('memory_load returning bundle', forLogArgs({
           compactLength: bundle.compact.length,
@@ -358,6 +372,8 @@ export function buildServer(opts: BuildServerOptions = {}): McpServer {
             { type: 'text' as const, text: bundle.compact },
             { type: 'text' as const, text: bundle.full },
             { type: 'text' as const, text: bundle.patterns },
+            // Said again, apart from any stored text, for a hook that asked for omission.
+            ...(bundle.externalOmitted ? [{ type: 'text' as const, text: EXTERNAL_OMITTED_CONFIRMATION }] : []),
           ],
         };
       }

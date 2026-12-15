@@ -74,7 +74,12 @@ export type LoadFilters = SearchFilters & { privates?: readonly string[] };
 export interface ShownTo {
   visibleTo?: string | null;
   privates?: readonly string[];
+  /** Leave out external records, as SearchFilters.omitExternal does. */
+  omitExternal?: boolean;
 }
+
+/** The clause that leaves out records of outside origin. */
+const NOT_EXTERNAL = { key: 'origin', match: { value: 'external' } };
 
 /** What one load for `visibleTo` hides, in code and in the query, from one reading of the declaration. */
 function visibility({ visibleTo, privates }: ShownTo = {}): {
@@ -1018,6 +1023,7 @@ export async function searchByEmbedding(
   // the top-K and leave a session in another project with nothing. That goes for
   // episodes too, which come back from this search like any other record.
   mustNot.push(...unshown);
+  if (filters?.omitExternal) mustNot.push(NOT_EXTERNAL);
   if (filters?.domainOf !== undefined) {
     const domain = domainConditions(filters.domainOf, filters.privates);
     must.push(...domain.must);
@@ -1303,6 +1309,31 @@ export async function getActiveMemoryCount(): Promise<number> {
   return result.count;
 }
 
+/**
+ * How many external records a session could be shown, which one that leaves
+ * them out is told. The visibility rule is the one every other load applies:
+ * a private project's record is not counted from outside it. The team space is
+ * counted as its own owner, as searchByTimeRange reads it (`db.count` sees one
+ * owner), without the copies of what the caller published themselves: a search
+ * drops those beside the original, so they would be counted twice.
+ */
+export async function countExternalShown(opts: ShownTo = {}): Promise<number> {
+  const { mustNot } = visibility(opts);
+  const owner = currentOwner();
+  const count = (extraNot: Array<Record<string, unknown>>) => db.count({
+    filter: {
+      must: [{ key: 'confidence', range: { gt: 0 } }, { key: 'origin', match: { value: 'external' } }],
+      must_not: [...PATTERN_TAGS.map((tag) => ({ key: 'tags', match: { value: tag } })), ...mustNot, ...extraNot],
+    },
+    exact: true,
+  });
+  let total = (await count([])).count;
+  if (owner !== TEAM_OWNER) {
+    total += (await runAsOwner(TEAM_OWNER, () => count([{ key: 'publishedBy', match: { value: owner } }]))).count;
+  }
+  return total;
+}
+
 // ─── Bulk Read ──────────────────────────────────────────────────────
 
 /**
@@ -1323,8 +1354,11 @@ export async function getAllMemories(
   opts: { withVector?: boolean } & ShownTo = {},
 ): Promise<Memory[]> {
   const { hidden } = visibility(opts);
-  const filter = tier
-    ? { must: [{ key: 'tier', match: { value: tier } }] }
+  const filter = tier || opts.omitExternal
+    ? {
+      ...(tier ? { must: [{ key: 'tier', match: { value: tier } }] } : {}),
+      ...(opts.omitExternal ? { must_not: [NOT_EXTERNAL] } : {}),
+    }
     : undefined;
   const withVector = opts.withVector ?? true;
 
@@ -1365,6 +1399,7 @@ export async function getMemoriesByTag(tag: string, opts: ShownTo = {}): Promise
         { key: 'tags', match: { value: tag } },
         { key: 'confidence', range: { gt: 0 } },
       ],
+      ...(opts.omitExternal ? { must_not: [NOT_EXTERNAL] } : {}),
     },
     with_payload: true,
     with_vector: true,
