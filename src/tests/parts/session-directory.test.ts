@@ -464,7 +464,7 @@ export default async function (kit: TestKit): Promise<void> {
       encoding: 'utf8',
       timeout: 30_000,
       env: {
-        ...process.env, ...kit.childEnv(), HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), JARILO_HOME: join(home, '.jarilo'),
+        ...process.env, ...kit.childEnv(), HOME: home, CLAUDE_CONFIG_DIR: '', JARILO_HOME: join(home, '.jarilo'),
         JARILO_OPERATOR_NAME: '',
       },
     });

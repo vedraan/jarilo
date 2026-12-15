@@ -160,13 +160,19 @@ export function checkDirective(root: string, claudeDir: string, operator: string
     : warn(check, 'the behavioral directive in CLAUDE.md differs from the one this checkout ships', remedy);
 }
 
-/** Is the MCP server registered, and for THIS checkout (or a gateway)? */
-export function checkMcpRegistration(root: string, home: string, claudeDir: string): Finding {
+/**
+ * Is the MCP server registered, and for THIS checkout (or a gateway)?
+ * `registrationFile` is where Claude Code keeps `.claude.json`: in
+ * `$CLAUDE_CONFIG_DIR` when that is set and not empty, else in the home.
+ */
+export function checkMcpRegistration(
+  root: string, home: string, claudeDir: string, registrationFile: string = join(home, '.claude.json'),
+): Finding {
   const check = 'mcp server';
   const wanted = `${root}/dist/mcp/server.js`;
   const remedy = `claude mcp add jarilo --scope user -- node "${wanted}"`;
   let elsewhere: string[] | null = null;
-  for (const file of [join(home, '.claude.json'), join(claudeDir, '.mcp.json')]) {
+  for (const file of [registrationFile, join(claudeDir, '.mcp.json')]) {
     try {
       const entry = (JSON.parse(readFileSync(file, 'utf8')) as {
         mcpServers?: Record<string, { args?: unknown; url?: unknown }>;
@@ -475,7 +481,8 @@ export async function runDoctor(now: number = Date.now()): Promise<Finding[]> {
     checkClaudeCli(),
     checkHooks(root, claudeDir, home),
     checkDirective(root, claudeDir, configuredOperator(jariloHome)),
-    checkMcpRegistration(root, home, claudeDir),
+    checkMcpRegistration(root, home, claudeDir,
+      process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : join(home, '.claude.json')),
     await checkOwner(),
     checkPrivateProjects(),
     checkPipeline(jariloHome, now),

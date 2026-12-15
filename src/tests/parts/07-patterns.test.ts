@@ -1,5 +1,6 @@
 // Pattern tripwires: create, update, mute, and the snapshot the hook writes. Every pattern is invented.
 
+import { sessionDirectory } from '../../session-files.js';
 import { statSync, readFileSync, mkdirSync, existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -245,7 +246,7 @@ async function testPatternsSnapshot() {
 
   const tmp = join(fixtureDir, 'snapshot-tmp');
   mkdirSync(tmp, { recursive: true });
-  const marker = (id: string) => join(tmp, `jarilo-injected-${id}`);
+  const marker = (id: string) => join(sessionDirectory(tmp).dir, `jarilo-injected-${id}`);
   const payload = (id: string) => ({ session_id: id, prompt: 'what was I doing with the scheduler', cwd: '/workspace/demo' });
 
   // ── the same store, through both modes ──
@@ -267,7 +268,7 @@ async function testPatternsSnapshot() {
   for (const f of [localSnap, gatewaySnap]) {
     assert((statSync(f).mode & 0o777) === 0o600, `${basename(f)} is mode 0600`);
   }
-  assert(readdirSync(tmp).every((n) => !n.endsWith('.tmp')), 'no temp file is left behind (write-then-rename)');
+  assert(readdirSync(sessionDirectory(tmp).dir).every((n) => !n.endsWith('.tmp')), 'no temp file is left behind (write-then-rename)');
 
   const snap = JSON.parse(localBytes.toString('utf8')) as Array<Record<string, unknown>>;
   assert(JSON.stringify(snap.map((e) => e.name)) === '["example-first","example-second"]',

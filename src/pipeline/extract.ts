@@ -30,7 +30,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { appendFileSync, chmodSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { ensureCollection, searchByEmbedding, getMemoriesByTag, promoteMemories, pruneMemories } from '../memory/store.js';
@@ -39,6 +39,7 @@ import { consolidateSession, type ExtractedMemory } from '../memory/consolidatio
 import { updateGoal, createOrUpdateGoal } from '../memory/goals.js';
 import { Redis } from 'ioredis';
 import { closeRedis } from '../cache/redis.js';
+import { SESSION_FILE_PREFIX, currentUid, sessionDirectory } from '../session-files.js';
 import { db, QDRANT_URL } from '../memory/db.js';
 import { createLogger } from '../logger.js';
 import { maybeBackup } from '../ops/backup.js';
@@ -2179,30 +2180,41 @@ function pruneOldIngests(): void {
  *
  * Same window and the same forgiving per-file handling as the other two
  * pruners. The directory is read from `os.tmpdir()` rather than JARILO_HOME
- * because that is where the hook puts them, and both run with the same TMPDIR.
+ * because that is where the hook puts them, and both run with the same TMPDIR; since
+ * the hook moved them into `<tmpdir>/jarilo-<uid>/` the old top-level place is swept only for this uid's own files.
  */
 function pruneOldInjectMarkers(): void {
-  const dir = tmpdir();
-
-  let names: string[];
-  try {
-    names = readdirSync(dir).filter((n) => n.startsWith('jarilo-injected-'));
-  } catch {
-    return;
-  }
+  // This user's session directory, when it is a private one (it is never created
+  // here), and the old place, the temporary directory's top level, where only files
+  // of THIS uid are removed, also when run as root: it is shared.
+  const places: Array<{ dir: string; uid: number | null }> = [];
+  const place = sessionDirectory(tmpdir(), false);
+  const uid = currentUid();
+  if (place.ok) places.push({ dir: place.dir, uid: null });
+  if (place.dir !== tmpdir()) places.push({ dir: tmpdir(), uid });
 
   const cutoff = Date.now() - STATE_RETENTION_MS;
   let removed = 0;
 
-  for (const name of names) {
-    const path = join(dir, name);
+  for (const { dir, uid: only } of places) {
+    let names: string[];
     try {
-      if (statSync(path).mtimeMs < cutoff) {
-        rmSync(path, { force: true });
-        removed++;
-      }
+      names = readdirSync(dir).filter((n) => n.startsWith(SESSION_FILE_PREFIX));
     } catch {
-      // Vanished underneath us, or unreadable. Either way, not our problem.
+      continue;
+    }
+    for (const name of names) {
+      const path = join(dir, name);
+      try {
+        const stat = lstatSync(path);
+        if (only !== null && stat.uid !== only) continue;
+        if (stat.mtimeMs < cutoff) {
+          rmSync(path, { force: true });
+          removed++;
+        }
+      } catch {
+        // Vanished underneath us, or unreadable. Either way, not our problem.
+      }
     }
   }
 

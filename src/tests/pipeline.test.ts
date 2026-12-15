@@ -13,6 +13,7 @@
 // how verdicts are APPLIED, which is the part that can corrupt memory. Whether a
 // model produces good verdicts is a prompt question, not a unit-test question.
 
+import { sessionDirectory } from '../session-files.js';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync, existsSync, utimesSync } from 'node:fs';
@@ -745,7 +746,7 @@ async function runDetect(
   },
 ): Promise<HookRun & { context: string; sessionId: string }> {
   const sessionId = opts.sessionId ?? `detect-${mode.slice(0, 1)}-${String(++detectSeq).padStart(5, '0')}`;
-  const marker = join(opts.tmp, `jarilo-injected-${sessionId}`);
+  const marker = join(sessionDirectory(opts.tmp).dir, `jarilo-injected-${sessionId}`);
   if (opts.claimed !== false && !existsSync(marker)) writeFileSync(marker, '');
   if (opts.snapshot !== undefined) writeFileSync(`${marker}.patterns`, JSON.stringify(opts.snapshot));
 

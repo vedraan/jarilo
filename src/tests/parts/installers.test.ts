@@ -17,6 +17,7 @@ import { db } from '../../memory/db.js';
 import { checkClientHooks, runDoctor } from '../../ops/doctor.js';
 import { runAsOwner } from '../../owner.js';
 import { processSession } from '../../pipeline/extract.js';
+import { FAKE_DOCKER } from '../fake-docker.js';
 import type { TestKit } from '../pipeline.test.js';
 
 const ROOT = new URL('../../..', import.meta.url).pathname.replace(/\/$/, '');
@@ -209,39 +210,12 @@ function testWrites(kit: TestKit, dir: string): void {
 
 // ── 2. versions: the installers and the hooks ────────────────────────
 
-/** A `docker` that runs the container installer's calls against a directory. */
-const FAKE_DOCKER = `#!/usr/bin/env node
-const { spawnSync } = require('node:child_process');
-const { copyFileSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
-const inside = (path) => process.env.FAKE_CONTAINER + path;
-const [command, ...args] = process.argv.slice(2);
-if (command === 'cp') {
-  copyFileSync(args[0], inside(args[1].slice(args[1].indexOf(':') + 1)));
-  process.exit(0);
-}
-const env = {};
-while (args[0].startsWith('-')) {
-  const flag = args.shift();
-  if (flag === '-u') args.shift();
-  if (flag === '-e') { const pair = args.shift(); env[pair.slice(0, pair.indexOf('='))] = pair.slice(pair.indexOf('=') + 1); }
-}
-args.shift(); // the container
-const [program, ...rest] = args;
-if (program === 'mkdir') mkdirSync(inside(rest.at(-1)), { recursive: true });
-else if (program === 'tee') writeFileSync(inside(rest[0]), readFileSync(0));
-else if (program === 'node') {
-  env.JARILO_CLAUDE_DIR = inside(env.JARILO_CLAUDE_DIR);
-  const run = spawnSync(process.execPath, rest, { input: readFileSync(0), env: { ...process.env, ...env }, stdio: ['pipe', 'inherit', 'inherit'] });
-  process.exit(run.status ?? 1);
-} else if (program !== 'chown') process.exit(64);
-`;
-
 async function testHookVersions(kit: TestKit, dir: string): Promise<void> {
   const base = join(dir, 'versions');
   const bin = join(base, 'bin');
   const container = join(base, 'container');
   const tmp = join(base, 'tmp');
-  for (const d of [bin, container, tmp]) mkdirSync(d, { recursive: true });
+  for (const d of [bin, container, tmp, join(container, 'home', 'node')]) mkdirSync(d, { recursive: true });
   writeFileSync(join(bin, 'docker'), FAKE_DOCKER, { mode: 0o755 });
 
   const installed = spawnSync('bash', [join(HOOKS, 'install-sandbox-capture.sh'), 'example-container', 'example-open'], {
@@ -255,6 +229,8 @@ async function testHookVersions(kit: TestKit, dir: string): Promise<void> {
       JARILO_HOME: join(base, 'host-jarilo'),
       JARILO_OPERATOR_NAME: '',
       FAKE_CONTAINER: container,
+      FAKE_USERS: JSON.stringify({ node: '/home/node' }),
+      FAKE_LOG: join(base, 'docker.log'),
     },
   });
   const hooks = join(container, 'home', 'node', '.claude', 'hooks');
@@ -739,7 +715,7 @@ async function testMarker(kit: TestKit, dir: string): Promise<void> {
       encoding: 'utf8',
       timeout: 30_000,
       env: {
-        ...process.env, ...kit.childEnv(), HOME: client, CLAUDE_CONFIG_DIR: join(client, '.claude'), JARILO_HOME: join(client, '.jarilo'),
+        ...process.env, ...kit.childEnv(), HOME: client, CLAUDE_CONFIG_DIR: '', JARILO_HOME: join(client, '.jarilo'),
         JARILO_OPERATOR_NAME: '',
       },
     });

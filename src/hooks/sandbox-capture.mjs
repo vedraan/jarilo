@@ -20,7 +20,7 @@
 //     process started in any case; the hook's registered timeout is 10 s.
 //
 // The bearer token is NEVER stored here. It lives in exactly one place in the
-// container — the `claude mcp add` registration in ~/.claude.json — and this
+// container — the `claude mcp add` registration in ~/.claude.json (or $CLAUDE_CONFIG_DIR/.claude.json) — and this
 // hook reads it back out, so rotating the token is one command, not two.
 
 import { spawnSync } from 'node:child_process';
@@ -87,6 +87,16 @@ function readStdin() {
 }
 
 /**
+ * Where Claude Code keeps the registration: `$CLAUDE_CONFIG_DIR/.claude.json`
+ * when that is set and not empty, and then nowhere else — a token of another
+ * set-up must not be used silently — otherwise `~/.claude.json`.
+ */
+function registrationFile() {
+  const dir = process.env.CLAUDE_CONFIG_DIR;
+  return dir ? join(dir, '.claude.json') : join(homedir(), '.claude.json');
+}
+
+/**
  * Pull the gateway URL and Authorization header out of the container's own MCP
  * registration, and turn the MCP URL into the ingest URL.
  *
@@ -95,7 +105,7 @@ function readStdin() {
  */
 function readGatewayConfig() {
   try {
-    const config = JSON.parse(readFileSync(join(homedir(), '.claude.json'), 'utf8'));
+    const config = JSON.parse(readFileSync(registrationFile(), 'utf8'));
     const entry = config?.mcpServers?.jarilo;
     const authorization = entry?.headers?.Authorization;
     if (typeof entry?.url !== 'string' || typeof authorization !== 'string') return null;

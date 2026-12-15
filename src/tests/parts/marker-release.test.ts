@@ -4,6 +4,7 @@
 // Every hook spawned here gets a temp directory of this part's own as TMPDIR,
 // so the residue rule can only ever see files made here.
 
+import { sessionDirectory } from '../../session-files.js';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
@@ -32,7 +33,7 @@ export default async function (kit: TestKit): Promise<void> {
   const env = {
     ...process.env, ...kit.hookEnv(), TMPDIR: tmp, HOME: userHome, JARILO_HOME: home, JARILO_EXTRACTOR: '/nonexistent/extract.js',
   };
-  const marker = (id: string) => join(tmp, `jarilo-injected-${id}`);
+  const marker = (id: string) => join(sessionDirectory(tmp).dir, `jarilo-injected-${id}`);
   const plant = (id: string, suffixes: string[] = SUFFIXES) => {
     for (const suffix of suffixes) writeFileSync(`${marker(id)}${suffix}`, '');
   };
@@ -258,7 +259,7 @@ export default async function (kit: TestKit): Promise<void> {
       encoding: 'utf8',
       timeout: 30_000,
       env: {
-        ...env, HOME: machine, CLAUDE_CONFIG_DIR: join(machine, '.claude'), JARILO_HOME: join(machine, '.jarilo'),
+        ...env, HOME: machine, CLAUDE_CONFIG_DIR: '', JARILO_HOME: join(machine, '.jarilo'),
         JARILO_OPERATOR_NAME: '',
       },
     });
@@ -273,7 +274,18 @@ export default async function (kit: TestKit): Promise<void> {
   const bin = join(base, 'bin');
   mkdirSync(bin, { recursive: true });
   const calls = join(base, 'docker-args');
-  writeFileSync(join(bin, 'docker'), '#!/usr/bin/env bash\nprintf \'%s\\0\' "$@" >>"$DOCKER_LOG"\ncat >/dev/null 2>&1 </dev/stdin || true\n');
+  // Answers what the installer asks of a user (home, passwd, ownership) and records every argument.
+  writeFileSync(join(bin, 'docker'), [
+    '#!/usr/bin/env bash',
+    'printf "%s\\0" "$@" >>"$DOCKER_LOG"',
+    'script="$*"',
+    'case "$script" in',
+    '  *CLAUDE_CONFIG_DIR*) printf "/home/node\\n\\n"; exit 0;;',
+    '  *getent*|*"-O"*|*"! -d"*) exit 0;;',
+    'esac',
+    'cat >/dev/null 2>&1 </dev/stdin || true',
+    '',
+  ].join('\n'));
   chmodSync(join(bin, 'docker'), 0o755);
   const sandbox = spawnSync('bash', [join(HOOKS, 'install-sandbox-capture.sh'), 'example-box', 'storefront'], {
     encoding: 'utf8', timeout: 30_000, input: '',

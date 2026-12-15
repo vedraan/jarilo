@@ -48,7 +48,7 @@ async function testClientInstaller() {
   const install = (home: string, args: string[] = []) => spawnSync('bash', [installer, ...args], {
     encoding: 'utf8',
     timeout: 30_000,
-    env: { ...process.env, ...childEnv(), HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), JARILO_OPERATOR_NAME: '' },
+    env: { ...process.env, ...childEnv(), HOME: home, CLAUDE_CONFIG_DIR: '', JARILO_OPERATOR_NAME: '' },
   });
   type Settings = { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
   const commandsFor = (home: string, event: string) =>

@@ -4,6 +4,7 @@
 // smaller points of the same review.
 // The rules for parts are at the top of version.test.ts.
 
+import { sessionDirectory } from '../../session-files.js';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from 'node:fs';
@@ -371,7 +372,7 @@ function testCaptureHook(kit: TestKit, dir: string, tmp: string): void {
     `and an ordinary id is queued as before (${queued()})`);
 
   // ── the release ──
-  const marker = join(tmp, 'jarilo-injected--abcdefgh');
+  const marker = join(sessionDirectory(tmp).dir, 'jarilo-injected--abcdefgh');
   writeFileSync(marker, '');
   spawnSync(process.execPath, [join(HOOKS, 'inject-context.mjs'), '--release'], {
     input: JSON.stringify({ session_id: '-abcdefgh' }), timeout: 30_000,
@@ -714,7 +715,7 @@ async function testClientHooks(kit: TestKit, dir: string, tmp: string): Promise<
     // ── L7: too many patterns ──
     answer = bundle(Array.from({ length: 250 }, (_, i) => ({ name: `example-many-${i}`, cues: ['zz never said'], reaction: '', links: [] })));
     const many = await inject();
-    const held = JSON.parse(read(join(tmp, `jarilo-injected-${many.session}.patterns`)) || '[]') as Array<{ name: string }>;
+    const held = JSON.parse(read(join(sessionDirectory(tmp).dir, `jarilo-injected-${many.session}.patterns`)) || '[]') as Array<{ name: string }>;
     kit.assert(held.length === 200 && held.at(-1)?.name === 'example-many-199',
       `of 250 patterns from a gateway the first 200 are kept (${held.length})`);
 

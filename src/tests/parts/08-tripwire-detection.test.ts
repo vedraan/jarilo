@@ -1,5 +1,6 @@
 // Pattern tripwires: tier-1 and tier-2 detection in the hook.
 
+import { sessionDirectory } from '../../session-files.js';
 import { join, basename } from 'node:path';
 import { mkdirSync, readFileSync, statSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -150,7 +151,7 @@ async function testTier1Detection() {
   const sid = 'detect-once-00001';
   const first = await runDetect('local', 'one more tweak', { tmp, snapshot: CORPUS.patterns, sessionId: sid, env });
   assert(signalledName(first.context) === 'example-avoidance', 'first match fires');
-  const firedPath = join(tmp, `jarilo-injected-${sid}.fired`);
+  const firedPath = join(sessionDirectory(tmp).dir, `jarilo-injected-${sid}.fired`);
   assert(readFileSync(firedPath, 'utf8') === '["example-avoidance"]', '.fired records the name');
   assert((statSync(firedPath).mode & 0o777) === 0o600, '.fired is mode 0600');
   const again = await runDetect('local', 'one more pass', { tmp, sessionId: sid, env });
@@ -170,19 +171,19 @@ async function testTier1Detection() {
 
   // A fire that cannot be recorded is not emitted (it would repeat forever).
   const blockedId = 'detect-blocked-001';
-  mkdirSync(join(tmp, `jarilo-injected-${blockedId}.fired`), { recursive: true });
+  mkdirSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${blockedId}.fired`), { recursive: true });
   const blocked = await runDetect('local', 'one more tweak', { tmp, snapshot: CORPUS.patterns, sessionId: blockedId, env });
   assert(blocked.status === 0 && blocked.stdout === '', 'an unrecordable fire emits nothing, exit 0');
 
   // ── kill switch, absent snapshot ──
   const killed = await runDetect('local', 'one more tweak', { tmp, snapshot: CORPUS.patterns, env: { ...env, JARILO_PATTERN_NAG: '0' } });
-  assert(killed.stdout === '' && !existsSync(join(tmp, `jarilo-injected-${killed.sessionId}.fired`)),
+  assert(killed.stdout === '' && !existsSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${killed.sessionId}.fired`)),
     'JARILO_PATTERN_NAG=0: no signal, nothing recorded');
   const noSnap = await runDetect('local', 'one more tweak', { tmp, env });
   assert(noSnap.status === 0 && noSnap.stdout === '' && noSnap.stderr === '', 'no snapshot: detection silently off');
   const badSnapId = 'detect-badsnap-01';
-  writeFileSync(join(tmp, `jarilo-injected-${badSnapId}`), '');
-  writeFileSync(join(tmp, `jarilo-injected-${badSnapId}.patterns`), '{broken');
+  writeFileSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${badSnapId}`), '');
+  writeFileSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${badSnapId}.patterns`), '{broken');
   const badSnap = await runDetect('local', 'one more tweak', { tmp, sessionId: badSnapId, env });
   assert(badSnap.status === 0 && badSnap.stdout === '', 'unparseable snapshot: detection silently off');
 
@@ -208,7 +209,7 @@ async function testTier1Detection() {
   const killedInject = await runInjectHook('local', { session_id: 'detect-inject-0002', prompt: 'maybe next week?', cwd: '/w/demo' },
     { TMPDIR: tmp, JARILO_DIST: stub.dist, JARILO_HOME: home, JARILO_PATTERN_NAG: '0' });
   assert(!killedInject.stdout.includes(SIGNAL_PREFIX), 'kill switch on the injection prompt: no signal');
-  assert(existsSync(join(tmp, 'jarilo-injected-detect-inject-0002.patterns')),
+  assert(existsSync(join(sessionDirectory(tmp).dir, 'jarilo-injected-detect-inject-0002.patterns')),
     'but the snapshot is still written — the kill switch is for the signal, not the data');
 
   // ── identical in both modes from the same snapshot ──
@@ -293,8 +294,8 @@ async function testTier1Detection() {
   for (let i = 0; i < 7; i++) {
     for (const kind of ['none', 'max'] as const) {
       const id = `detect-time-${kind}-${String(i).padStart(3, '0')}`;
-      writeFileSync(join(tmp, `jarilo-injected-${id}`), '');
-      if (kind === 'max') writeFileSync(join(tmp, `jarilo-injected-${id}.patterns`), JSON.stringify(maxSnapshot));
+      writeFileSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${id}`), '');
+      if (kind === 'max') writeFileSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${id}.patterns`), JSON.stringify(maxSnapshot));
       const started = process.hrtime.bigint();
       spawnSync('node', [INJECT_HOOK, '--mode', 'local'], {
         input: JSON.stringify({ session_id: id, prompt: longPrompt, cwd: '/w' }),
@@ -360,7 +361,7 @@ async function testTier2Semantic() {
     `JARILO_PATTERN_SEMANTIC=1: a paraphrase fires, and the signal says "matched exemplar" (got ${on.context})`);
   const calls = embedCalls();
   assert(calls.length === 1 && calls[0].mode === 'document', 'one embedding, with the DOCUMENT prefix');
-  assert(readFileSync(join(tmp, `jarilo-injected-${on.sessionId}.fired`), 'utf8') === '["example-semantic"]',
+  assert(readFileSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${on.sessionId}.fired`), 'utf8') === '["example-semantic"]',
     'the same .fired rules apply');
   assert(auditLines().some((l) => / inject pattern=example-semantic semscore=0\.850 mode=live would_fire=1$/.test(l)),
     'the score sits in the [0.60, 0.95] calibration band, so it is logged: name and score only');

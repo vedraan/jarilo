@@ -1,5 +1,6 @@
 // Pattern tripwires: the feedback loop, intuition naming, the review fixes; goals have one door.
 
+import { sessionDirectory } from '../../session-files.js';
 import { statSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sliceTranscript, isTrivial } from '../../pipeline/transcript.js';
@@ -227,7 +228,7 @@ async function testIntuitionNaming() {
     const quiet = await callTool('memory_intuition', {});
     assert(!quiet.text.includes('Pattern signals'), 'nothing fired: no pattern line');
 
-    writeFileSync(join(tmp, 'jarilo-injected-intuition-sess-0001.fired'), '["example-alpha"]');
+    writeFileSync(join(sessionDirectory(tmp).dir, 'jarilo-injected-intuition-sess-0001.fired'), '["example-alpha"]');
     const ep = await storeEpisode({
       sessionId: 'intuition-naming', summary: 'Invented session for intuition naming.', keyDecisions: [], newFacts: [],
       memoryIds: [], sentiment: 'neutral',
@@ -285,7 +286,7 @@ async function testPatternReviewFixes() {
   assert(signalledName(stalled.context) === 'example-after', 'and the next pattern is still evaluated on the same prompt');
   assert(/example-backtrack cue 1 exceeded 50 ms; skipped on this prompt/.test(stalled.stderr),
     'the timeout is noted on stderr, by name and index');
-  assert(JSON.stringify(JSON.parse(readFileSync(join(tmp, `jarilo-injected-${stalled.sessionId}.fired`), 'utf8'))) === '["example-after"]',
+  assert(JSON.stringify(JSON.parse(readFileSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${stalled.sessionId}.fired`), 'utf8'))) === '["example-after"]',
     '.fired records only what signalled — a timeout is not a fire (memory_intuition reads that file)');
   assert(readFileSync(join(home, 'pipeline.log'), 'utf8').includes('pattern=example-backtrack cue=1 status=timeout'),
     'and audited as a timeout');

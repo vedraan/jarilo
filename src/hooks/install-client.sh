@@ -83,16 +83,27 @@ if [ -f "$CLAUDE_DIR/settings.json" ] && grep -q 'capture-session.sh' "$CLAUDE_D
   exit 1
 fi
 
+# Where Claude Code keeps the registration: $CLAUDE_CONFIG_DIR/.claude.json when
+# that is set and not empty — and then nowhere else, a token of another set-up
+# must not be used silently — otherwise ~/.claude.json. Shown with the home as ~.
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+  REGISTRATION_FILE="$CLAUDE_CONFIG_DIR/.claude.json"
+else
+  REGISTRATION_FILE="$HOME/.claude.json"
+fi
+case "$REGISTRATION_FILE" in
+  "$HOME"/*) REGISTRATION_SHOWN="~/${REGISTRATION_FILE#"$HOME"/}" ;;
+  *)         REGISTRATION_SHOWN="$REGISTRATION_FILE" ;;
+esac
+
 # The registration must be there — checked without printing or keeping the token.
 # Single-quoted, so the script below must not contain a single quote. All it
 # prints is one word: the registration names no project and no directory, or
 # holds a directory in its URL without the closing marker.
-if ! REGISTRATION="$(node --input-type=commonjs -e '
+if ! REGISTRATION="$(JARILO_REGISTRATION_FILE="$REGISTRATION_FILE" node --input-type=commonjs -e '
 const { readFileSync } = require("node:fs");
-const { join } = require("node:path");
-const { homedir } = require("node:os");
 try {
-  const config = JSON.parse(readFileSync(join(homedir(), ".claude.json"), "utf8"));
+  const config = JSON.parse(readFileSync(process.env.JARILO_REGISTRATION_FILE, "utf8"));
   const entry = config && config.mcpServers && config.mcpServers.jarilo;
   const auth = entry && entry.headers && entry.headers.Authorization;
   const parts = entry && typeof entry.url === "string" ? entry.url.split("?") : [""];
@@ -113,8 +124,8 @@ try {
   process.exitCode = 1;
 }
 ')"; then
+  echo "the Jarilo gateway is not registered with Claude Code on this machine yet (looked in $REGISTRATION_SHOWN). Register it first:" >&2
   cat >&2 <<'EOF'
-the Jarilo gateway is not registered with Claude Code on this machine yet. Register it first:
 
   claude mcp add --transport http --scope user jarilo <gateway-url>/mcp \
     --header "Authorization: Bearer <your token>"

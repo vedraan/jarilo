@@ -45,7 +45,7 @@
 //     never stored a second time. Local mode never touches a token at all.
 
 import {
-  appendFileSync, closeSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync,
+  appendFileSync, closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -150,6 +150,14 @@ const REMEDIES = {
     + 'with `claude mcp add` (or the container installer re-run).',
   // 429 and 503: the gateway's own refusals for too much at once.
   'gateway busy': 'The Jarilo gateway is overloaded or starting; the next session will try again.',
+  // The directory for this session's files is not this user's private one. Nothing in it
+  // was read or written. `{dir}` is checked for a plain path before it is shown.
+  'session files': 'The directory {directory} for this session\'s files is not a private directory of this user '
+    + '(a symlink, another user\'s, or open to group or others); {operator} needs to remove it, '
+    + 'and the next session will make it again.',
+  // A different cause, a different cure: the directory is not there and could not be made.
+  'session directory': 'The directory {directory} for this session\'s files could not be created ({code}); '
+    + '{operator} needs to make the temporary directory exist and be writable for this user.',
   'gateway response too large': 'The gateway answered with more than 2 MB, which this hook does not read; '
     + 'the registration may point at something that is not the Jarilo gateway.',
 };
@@ -161,14 +169,21 @@ const DEFAULT_REMEDY = 'The gateway refused the request; the bearer token or the
 /**
  * What gets injected instead of memory when the fetch fails.
  *
+ * `options` is an object for what is not the category and its remedy
+ * (`{ directory, code }` today), never further positional arguments: another
+ * change adds its own, and two positional ones would merge into the wrong meaning.
+ *
  * Deliberately not prefixed with FRAMING: that line tells the model NOT to call
  * memory_load, and this one needs it to.
  */
-function unavailableMarker(category, mode) {
+function unavailableMarker(category, mode, options = {}) {
+  const { directory = '', code = '' } = options;
   const operator = operatorName();
   const remedy = (REMEDIES[category] ?? DEFAULT_REMEDY)
     .replace('{operator}', operator)
-    .replace('{repo}', repoForDisplay(mode));
+    .replace('{repo}', repoForDisplay(mode))
+    .replace('{directory}', /^[A-Za-z0-9._~/-]{1,200}$/.test(directory) ? directory : 'jarilo-<uid> in the temporary directory')
+    .replace('{code}', /^[A-Z0-9_]{1,20}$/.test(code) ? code : 'unknown error');
   return `[Jarilo memory unavailable — ${category}. ${remedy} `
     + `Warn ${operator}, and use memory_load as the manual fallback once it is back.]`;
 }
@@ -234,9 +249,11 @@ function repoForDisplay(mode) {
  * message can contain `/home/<user>/...` paths, a dist path, or a fragment of a
  * stack, and a container session must not be handed any of that.
  */
-function fail(category, message) {
+function fail(category, message, options = {}) {
   const err = new Error(message);
   err.jariloCategory = category;
+  // What unavailableMarker() may name besides the category; an object, like its own.
+  err.jariloOptions = options;
   return err;
 }
 
@@ -376,6 +393,42 @@ const MARKER_PREFIX = 'jarilo-injected-';
  *
  * Returns false when the session has already been claimed.
  */
+/**
+ * Where a session's files live: `<tmpdir>/jarilo-<uid>/`, made 0700 and used only
+ * while lstat says it is a real directory, owned by this uid, with no access for
+ * group or others. The top level of the temporary directory is shared and sticky,
+ * so another user could create a session's files there first — the owner could
+ * not remove them, and would read them without asking whose they were. Where
+ * there is no uid (Windows) the temporary directory itself, as before.
+ * `src/session-files.ts` composes the same path for the TypeScript side.
+ *
+ * `ok` false: it exists but is not that; nothing in it may be read or written.
+ * Settled once per process; a caller that will only remove passes `create` false.
+ */
+let sessionPlace;
+function sessionDirectory(create = true) {
+  if (sessionPlace) return sessionPlace;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  if (uid === null) return (sessionPlace = { dir: tmpdir(), ok: true, uid });
+  const dir = join(tmpdir(), `jarilo-${uid}`);
+  // A release only ever removes, so it leaves a missing directory missing.
+  let madeError = null;
+  if (create) {
+    try { mkdirSync(dir, { mode: 0o700 }); } catch (err) { madeError = err; /* exists, or cannot be made: lstat says which */ }
+  }
+  let ok = false;
+  let missing = null;
+  try {
+    const stat = lstatSync(dir);
+    ok = stat.isDirectory() && stat.uid === uid && (stat.mode & 0o077) === 0;
+  } catch (err) {
+    // Not there at all. Said apart from a directory that is there and not this
+    // user's: the cure is different, and so must be the words.
+    if (err?.code === 'ENOENT') missing = madeError?.code ?? 'ENOENT';
+  }
+  return (sessionPlace = { dir, ok, uid, missing });
+}
+
 function markerFor(sessionId) {
   // Same character class the gateway's sanitizeSessionId() enforces. The id is
   // about to become a path component, and `../` in a session id must not be able
@@ -384,14 +437,14 @@ function markerFor(sessionId) {
     note(`jarilo-inject: refusing to use session id as a filename: ${JSON.stringify(sessionId).slice(0, 80)}`);
     return null;
   }
-  return join(tmpdir(), `${MARKER_PREFIX}${sessionId}`);
+  return join(sessionDirectory().dir, `${MARKER_PREFIX}${sessionId}`);
 }
 
 function claimSession(sessionId) {
   const path = markerFor(sessionId);
   if (!path) return false;
   try {
-    closeSync(openSync(path, 'wx'));
+    closeSync(openSync(path, 'wx', 0o600));
     return true;
   } catch (err) {
     // EEXIST is the ordinary second-prompt case and says nothing. Anything else
@@ -456,7 +509,7 @@ function touchOrReclaim(path) {
   // no failure path can leave the session unclaimed.
   const lock = `${path}.reclaim`;
   try {
-    closeSync(openSync(lock, 'wx'));
+    closeSync(openSync(lock, 'wx', 0o600));
   } catch {
     // Someone else is reclaiming, or the lock cannot be made. Either way, not us.
     return false;
@@ -494,9 +547,14 @@ function remove(path) {
 }
 
 /**
- * One pass over the temp directory: what is left of the released session (a
- * temp file a killed write never renamed), and what dead sessions left. Inside
+ * One pass over the places the files live: what is left of the released session
+ * (a temp file a killed write never renamed), and what dead sessions left. Inside
  * a container nothing else ever removes the latter.
+ *
+ * The places are this user's session directory (when it is safe to use) and the
+ * old one, the top level of the temporary directory, where earlier versions
+ * kept them. At the old place only files of THIS uid are touched, also when
+ * run as root: it is shared, and another user's files are not ours to remove.
  *
  * A family is judged by its marker, which every prompt of a live session
  * refreshes; a file with no marker is judged by its own age.
@@ -504,7 +562,15 @@ function remove(path) {
  * @param own - the released session's marker file name.
  */
 function removeResidue(own) {
-  const dir = tmpdir();
+  const place = sessionDirectory();
+  const dirs = [];
+  if (place.ok) dirs.push({ dir: place.dir, mine: false });
+  if (place.dir !== tmpdir()) dirs.push({ dir: tmpdir(), mine: true });
+  for (const { dir, mine } of dirs) removeResidueIn(dir, own, mine ? place.uid : null);
+}
+
+/** `uid`: remove only files owned by it (null: any, the directory being private). */
+function removeResidueIn(dir, own, uid) {
   const families = new Map();
   try {
     for (const name of readdirSync(dir)) {
@@ -517,16 +583,19 @@ function removeResidue(own) {
     return;
   }
 
-  const modifiedAt = (name) => {
-    try { return lstatSync(join(dir, name)).mtimeMs; } catch { return null; }
+  const statOf = (name) => {
+    try { return lstatSync(join(dir, name)); } catch { return null; }
   };
   const cutoff = Date.now() - RESIDUE_MS;
   for (const [marker, names] of families) {
-    const claimed = names.includes(marker) ? modifiedAt(marker) : null;
+    const markerStat = names.includes(marker) ? statOf(marker) : null;
+    const claimed = markerStat ? markerStat.mtimeMs : null;
     // Longest first, so the marker goes last.
     for (const name of names.sort((a, b) => b.length - a.length)) {
-      const seen = claimed ?? modifiedAt(name);
-      if (marker === own || (seen !== null && seen < cutoff)) remove(join(dir, name));
+      const stat = statOf(name);
+      if (!stat || (uid !== null && stat.uid !== uid)) continue;
+      const seen = claimed ?? stat.mtimeMs;
+      if (marker === own || seen < cutoff) remove(join(dir, name));
     }
   }
 }
@@ -547,10 +616,24 @@ function releaseSession(raw) {
   }
   if (typeof sessionId !== 'string' || !sessionId) return;
 
+  sessionDirectory(false);
   const markerPath = markerFor(sessionId);
   if (!markerPath) return;
 
-  for (const suffix of FAMILY_SUFFIXES) remove(`${markerPath}${suffix}`);
+  // Nothing in a session directory that is not this user's private one is touched.
+  if (sessionDirectory().ok) {
+    for (const suffix of FAMILY_SUFFIXES) remove(`${markerPath}${suffix}`);
+  }
+  // The old place: this uid's leftovers from before the move, never another user's.
+  const old = join(tmpdir(), basename(markerPath));
+  if (old !== markerPath) {
+    for (const suffix of FAMILY_SUFFIXES) {
+      try {
+        const stat = lstatSync(`${old}${suffix}`);
+        if (stat.uid === sessionDirectory().uid) unlinkSync(`${old}${suffix}`);
+      } catch { /* not there, or not ours */ }
+    }
+  }
   removeResidue(basename(markerPath));
 }
 
@@ -757,11 +840,18 @@ function budgetBytes() {
  */
 function readGatewayConfig() {
   let config;
+  // `$CLAUDE_CONFIG_DIR/.claude.json` when that is set and not empty, and then
+  // nowhere else (a token of another set-up must not be used silently);
+  // otherwise `~/.claude.json`. Named in messages with the home written as `~`.
+  const configDir = process.env.CLAUDE_CONFIG_DIR;
+  const file = configDir ? join(configDir, '.claude.json') : join(homedir(), '.claude.json');
+  const home = homedir();
+  const shown = file === home || file.startsWith(`${home}/`) ? `~${file.slice(home.length)}` : file;
   try {
-    config = JSON.parse(readFileSync(join(homedir(), '.claude.json'), 'utf8'));
+    config = JSON.parse(readFileSync(file, 'utf8'));
   } catch (err) {
     if (err?.code === 'ENOENT') return null;
-    throw fail('registration', `cannot read ~/.claude.json (${err?.code ?? err?.message ?? 'error'})`);
+    throw fail('registration', `cannot read ${shown} (${err?.code ?? err?.message ?? 'error'})`);
   }
 
   const entry = config?.mcpServers?.jarilo;
@@ -1713,6 +1803,24 @@ async function main() {
   const markerPath = markerFor(sessionId);
   if (!markerPath) return;
 
+  // A session directory that is not this user's private one is neither read nor
+  // written. The session cannot be claimed without it, so each prompt says so in
+  // band, naming the directory, rather than the session silently going without memory.
+  const place = sessionDirectory();
+  if (!place.ok) {
+    const category = place.missing ? 'session directory' : 'session files';
+    note(place.missing
+      ? `jarilo-inject: ${place.dir} could not be created (${place.missing}); no session files used`
+      : `jarilo-inject: ${place.dir} is not a private directory of this user; no session files used`);
+    audit(mode, `status=failed category="${category}"`);
+    try {
+      await emit(unavailableMarker(category, mode, { directory: place.dir, code: place.missing ?? '' }));
+    } catch (emitErr) {
+      note(`jarilo-inject: could not report that failure either (${emitErr?.message ?? 'error'})`);
+    }
+    return;
+  }
+
   if (!claimSession(sessionId)) {
     // Every prompt after the injection: tier-1 detection and nothing else. Two
     // small file reads; nothing slow, nothing that touches the store.
@@ -1745,7 +1853,7 @@ async function main() {
     audit(mode, `status=failed category="${category}" detail="${String(err?.message ?? 'error').slice(0, 200).replace(/["\n]/g, ' ')}"`
       + `${stages ? ` stage=${stages.current}${stages.fields()}` : ''}`);
     try {
-      await emit(unavailableMarker(category, mode));
+      await emit(unavailableMarker(category, mode, err?.jariloOptions ?? {}));
     } catch (emitErr) {
       // Could not even report the failure. One more line and out — a retry here
       // would be a second write to a channel that just refused one.

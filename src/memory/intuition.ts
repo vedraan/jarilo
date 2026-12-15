@@ -22,6 +22,7 @@ import type { Memory, MemorySearchResult } from '../types/memory.js';
 import { shownTags } from '../types/memory.js';
 import { createLogger } from '../logger.js';
 import { currentOwner } from '../owner.js';
+import { SESSION_FILE_PREFIX, sessionDirectory } from '../session-files.js';
 
 const log = createLogger('intuition');
 
@@ -159,13 +160,16 @@ export interface IntuitionOptions {
 
 /**
  * Names in this session half's `<marker>.fired`, written by the inject hook.
- * Same path rule as the hook — tmpdir, `jarilo-injected-<id>` — and the same
- * id character class, since the id becomes a path component.
+ * Same path rule as the hook — `<tmpdir>/jarilo-<uid>/jarilo-injected-<id>`, read
+ * only while that directory is this user's private one — and the same id
+ * character class, since the id becomes a path component.
  */
 function firedThisHalf(sessionId?: string): string[] {
   if (!sessionId || !/^[A-Za-z0-9-]{8,64}$/.test(sessionId)) return [];
   try {
-    const parsed = JSON.parse(readFileSync(join(tmpdir(), `jarilo-injected-${sessionId}.fired`), 'utf8'));
+    const place = sessionDirectory(tmpdir(), false);
+    if (!place.ok) return [];
+    const parsed = JSON.parse(readFileSync(join(place.dir, `${SESSION_FILE_PREFIX}${sessionId}.fired`), 'utf8'));
     return Array.isArray(parsed) ? parsed.filter((n): n is string => typeof n === 'string' && /^[a-z0-9-]{3,32}$/.test(n)) : [];
   } catch {
     return [];

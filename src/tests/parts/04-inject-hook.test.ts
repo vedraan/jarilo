@@ -3,6 +3,7 @@
 // testPipelineSelfExclusion names the transcript.jsonl that the first part writes. With this part run
 // alone the file is not there, and the capture hook would queue nothing for that reason too.
 
+import { sessionDirectory } from '../../session-files.js';
 import {
   realpathSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync,
 } from 'node:fs';
@@ -188,7 +189,7 @@ async function testInjectHook() {
 
   const tmp = join(fixtureDir, 'inject-tmp');
   mkdirSync(tmp, { recursive: true });
-  const marker = (sessionId: string) => join(tmp, `jarilo-injected-${sessionId}`);
+  const marker = (sessionId: string) => join(sessionDirectory(tmp).dir, `jarilo-injected-${sessionId}`);
 
   // One payload, both modes. The prompt is longer than the cap so the same
   // fixture also drives the truncation assertions.
@@ -579,7 +580,7 @@ async function testInjectHook() {
     });
     assert(run.status === 0 && run.stdout === '', `${label}: exit 0, injects nothing`);
   }
-  assert(!existsSync(join(tmp, '..', '..', 'escape')) && !existsSync(join(tmp, 'jarilo-injected-../../escape')),
+  assert(!existsSync(join(tmp, '..', '..', 'escape')) && !existsSync(join(sessionDirectory(tmp).dir, 'jarilo-injected-../../escape')),
     'a session id cannot point the marker outside the temp directory');
 
   const badMode = await runInjectHook('elsewhere', payload('local-mode-001'), { TMPDIR: tmp });
@@ -818,7 +819,7 @@ async function testPipelineSelfExclusion() {
   }
   assert(guardGateway.requests.length === 0, 'the guarded hook never reached the gateway at all');
   await guardGateway.close();
-  assert(!existsSync(join(tmp, `jarilo-injected-${sessionId}`)),
+  assert(!existsSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${sessionId}`)),
     'inject-context.mjs: a pipeline session is not even marked');
 
   // The guards must drain stdin before exiting. In a pipeline session the

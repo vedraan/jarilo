@@ -5,6 +5,7 @@
 // Every hook spawned here gets a temp directory and a JARILO_HOME of this part's
 // own. Every pattern is invented.
 
+import { sessionDirectory } from '../../session-files.js';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -66,10 +67,10 @@ export default async function (kit: TestKit): Promise<void> {
     .map((l) => l.slice(l.indexOf(' ') + 1))
     .filter((l) => /^inject pattern=\S+ semscore=/.test(l));
 
-  const marker = (id: string) => join(tmp, `jarilo-injected-${id}`);
+  const marker = (id: string) => join(sessionDirectory(tmp).dir, `jarilo-injected-${id}`);
   const forget = (id: string) => {
-    for (const file of readdirSync(tmp)) {
-      if (file.startsWith(`jarilo-injected-${id}`)) rmSync(join(tmp, file), { force: true });
+    for (const file of readdirSync(sessionDirectory(tmp).dir)) {
+      if (file.startsWith(`jarilo-injected-${id}`)) rmSync(join(sessionDirectory(tmp).dir, file), { force: true });
     }
   };
 

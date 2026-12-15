@@ -1,5 +1,6 @@
 // The injection marker's life cycle, and the two renderings of one context.
 
+import { sessionDirectory } from '../../session-files.js';
 import { join, basename } from 'node:path';
 import {
   mkdirSync, writeFileSync, existsSync, rmSync, utimesSync, statSync, readFileSync, readdirSync,
@@ -55,7 +56,7 @@ async function testMarkerLifecycle() {
   const home = join(fixtureDir, 'lifecycle-home');
   mkdirSync(join(home, 'queue'), { recursive: true });
   mkdirSync(tmp, { recursive: true });
-  const marker = (sessionId: string) => join(tmp, `jarilo-injected-${sessionId}`);
+  const marker = (sessionId: string) => join(sessionDirectory(tmp).dir, `jarilo-injected-${sessionId}`);
 
   const okStub = makeStubDist('stub-dist-lifecycle', 'ok');
   const env = {
@@ -77,8 +78,8 @@ async function testMarkerLifecycle() {
   // A sentinel that merely shares the prefix, and one whose name would be the
   // marker for an id the hooks must refuse to build a path from.
   const sentinels = [
-    join(tmp, 'jarilo-injected-short'),           // valid chars, too short to be a session id
-    join(tmp, 'jarilo-injected-has.dots.in.it'),  // dots are outside the character class
+    join(sessionDirectory(tmp).dir, 'jarilo-injected-short'),           // valid chars, too short to be a session id
+    join(sessionDirectory(tmp).dir, 'jarilo-injected-has.dots.in.it'),  // dots are outside the character class
     join(tmp, 'unrelated-file'),
   ];
 
@@ -109,7 +110,7 @@ async function testMarkerLifecycle() {
     ['sandbox-capture.mjs', 'node', [SANDBOX_HOOK]],
   ] as const) {
     for (const badId of ['short', 'has.dots.in.it']) {
-      const path = join(tmp, `jarilo-injected-${badId}`);
+      const path = join(sessionDirectory(tmp).dir, `jarilo-injected-${badId}`);
       writeFileSync(path, 'do not touch');
       const run = spawnSync(cmd, [...args], {
         input: capturePayload(badId), encoding: 'utf8', timeout: 20_000, env: { ...process.env, ...env },
@@ -234,8 +235,8 @@ async function testMarkerLifecycle() {
   // A session that was killed never fires SessionEnd, so its marker is residue.
   const sweepTmp = join(fixtureDir, 'sweep-tmp');
   mkdirSync(sweepTmp, { recursive: true });
-  const keep = join(sweepTmp, 'jarilo-injected-keep-this-1');
-  const drop = join(sweepTmp, 'jarilo-injected-drop-this-1');
+  const keep = join(sessionDirectory(sweepTmp).dir, 'jarilo-injected-keep-this-1');
+  const drop = join(sessionDirectory(sweepTmp).dir, 'jarilo-injected-drop-this-1');
   const foreign = join(sweepTmp, 'someone-elses-file');
   // v0.4: the tripwire files ride the same family, so the same prefix sweeps them.
   const dropPatterns = `${drop}.patterns`;
@@ -568,13 +569,13 @@ async function testContextFile() {
 
   const sessionId = 'ctxfile-0001';
   const run = await runInjectHook('local', { session_id: sessionId, prompt: 'write me a file', cwd: '/x/p' }, env);
-  const contextPath = join(tmp, `jarilo-injected-${sessionId}.context`);
+  const contextPath = join(sessionDirectory(tmp).dir, `jarilo-injected-${sessionId}.context`);
 
   assert(run.status === 0, 'exit 0');
   assert(existsSync(contextPath), 'the full context is written beside the marker');
   assert(readFileSync(contextPath, 'utf8') === 'STUB CONTEXT', 'and holds the full rendering');
   assert(!existsSync(`${contextPath}.${process.pid}.tmp`), 'no temp file is left behind');
-  assert(readdirSync(tmp).filter((n) => n.endsWith('.tmp')).length === 0,
+  assert(readdirSync(sessionDirectory(tmp).dir).filter((n) => n.endsWith('.tmp')).length === 0,
     'the write-then-rename leaves no .tmp residue at all');
 
   // It rides the jarilo-injected- family so v0.3.5's sweep already covers it.
@@ -588,7 +589,7 @@ async function testContextFile() {
 
   // ── unwritable target: inject the compact anyway, say so, drop the pointer ──
   const blocked = 'ctxblock-001';
-  mkdirSync(join(tmp, `jarilo-injected-${blocked}.context`), { recursive: true });
+  mkdirSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${blocked}.context`), { recursive: true });
   const degraded = await runInjectHook('local', { session_id: blocked, prompt: 'cannot write', cwd: '/x/p' }, env);
   assert(degraded.status === 0, 'an unwritable full context still exits 0');
   const head = JSON.parse(degraded.stdout).hookSpecificOutput.additionalContext as string;
@@ -611,7 +612,7 @@ async function testContextFile() {
     'a single-part gateway response injects the full context, as v0.3.5 did');
   assert(legacyHead.startsWith('[Jarilo memory — auto-injected at session start.'),
     'with the old framing line, not a pointer to a file that was never written');
-  assert(!existsSync(join(tmp, 'jarilo-injected-legacyone-01.context')),
+  assert(!existsSync(join(sessionDirectory(tmp).dir, 'jarilo-injected-legacyone-01.context')),
     'and no .context file — half the new behaviour is worse than all of the old');
   assert(/does not support format=bundle/.test(legacyRun.stderr), 'and it says so once');
 }
@@ -655,7 +656,7 @@ async function testReviewRegressions() {
   const poisonRun = await runInjectHook('local',
     { session_id: poisonSession, prompt: 'about renderCompact', cwd: '/x/p' },
     { TMPDIR: tmp, JARILO_DIST: poisonDist });
-  const poisonPath = join(tmp, `jarilo-injected-${poisonSession}.context`);
+  const poisonPath = join(sessionDirectory(tmp).dir, `jarilo-injected-${poisonSession}.context`);
   const poisonHead = JSON.parse(poisonRun.stdout).hookSpecificOutput.additionalContext as string;
   const poisonLines = poisonHead.trimEnd().split('\n');
 
@@ -758,8 +759,8 @@ async function testReviewRegressions() {
   await runInjectHook('local', { session_id: auditSession, prompt: 'first', cwd: '/x/p' }, auditEnv);
 
   // Read the file, then inject again — the second audit line should say so.
-  readFileSync(join(tmp, `jarilo-injected-${auditSession}.context`), 'utf8');
-  rmSync(join(tmp, `jarilo-injected-${auditSession}`), { force: true });
+  readFileSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${auditSession}.context`), 'utf8');
+  rmSync(join(sessionDirectory(tmp).dir, `jarilo-injected-${auditSession}`), { force: true });
   await runInjectHook('local', { session_id: auditSession, prompt: 'second half', cwd: '/x/p' }, auditEnv);
 
   // The last two lines this session produced, not the global tail — other tests
