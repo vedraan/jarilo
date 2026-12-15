@@ -4,7 +4,7 @@ A self-maintaining semantic memory layer for Claude Code. Stores, searches, and 
 
 Everything runs locally: Qdrant for vectors, Redis for session cache + link graph, Ollama for embeddings (CPU by default, GPU optional). Named after the Slavic god of spring and renewal — memory that renews itself each cycle.
 
-**Status.** Version 0.5.0. In daily single-user use with Claude Code on Linux (including WSL2). Team mode —
+**Status.** Version 0.6.0. In daily single-user use with Claude Code on Linux (including WSL2). Team mode —
 several people on one gateway, each with private memory and a shared team space — is built and
 tested end to end, and has not yet been run by a real team. What it does not do is listed
 under [Known limits](#known-limits-and-what-was-decided-against).
@@ -17,22 +17,36 @@ work), `jq`, and the Claude Code CLI.
 ```bash
 git clone https://github.com/vedraan/jarilo.git && cd jarilo
 
+# Install and build
+npm install
+npm run build
+
+# Give Qdrant and Redis passwords (writes .env and ~/.jarilo/stores.json; starts nothing)
+npm run stores:secure
+
 # Start infrastructure (CPU-only by default; image versions are pinned)
 docker compose up -d
 
 # Pull the embedding model (first time only)
 docker compose exec ollama ollama pull nomic-embed-text
 
-# Install and build
-npm install
-npm run build
-
 # Register the hooks and the behavioral directive with Claude Code
 npm run install:host -- <your-name>     # the name is optional
 ```
 
+`npm run stores:secure` comes before the first `docker compose up -d` because a
+published loopback port keeps other machines out and, on plain Linux, containers,
+but on Docker Desktop (Windows with WSL2, macOS) every container reaches the
+host's loopback, so the passwords are what keeps a container out of your memory.
+Created after the first start, they cost a recreate of two containers instead (see
+[Port lockdown and store passwords](#port-lockdown-and-store-passwords)). Without
+it the stores run without a password, as before, and `npm run doctor` warns.
+
 The checkout can live anywhere: the hooks find it from their own location. For
 NVIDIA GPU acceleration add the override file — see [Infrastructure](#infrastructure).
+Running the gateway in a container instead of on the host: see
+[Run the gateway in a container](#run-the-gateway-in-a-container). An install on
+0.5.0 that is being upgraded: see [Upgrading to 0.6.0](#upgrading-to-060).
 
 ## Claude Code integration
 
@@ -68,6 +82,9 @@ Auto-allow the tools in **~/.claude/settings.json**:
 
 Restart Claude Code after adding the config.
 
+`npm start` runs the same server by hand (what Claude Code spawns), and `npm run dev`
+runs it from source under `tsx watch`.
+
 ## Session memory, host and container
 
 Memory arrives before the model reads the first prompt. A `UserPromptSubmit` hook
@@ -99,7 +116,7 @@ So one retrieval pass now produces two renderings:
 | | Where it goes | What it carries |
 |---|---|---|
 | **compact** | injected inline, ≤ `JARILO_COMPACT_BUDGET` (default 8000 bytes) | priming, a 3-line directive, Active Goals, stalled goals, Session Prompts — then core memories, the newest episode and relevant context while they fit |
-| **full** | `$TMPDIR/jarilo-injected-<session>.context`, named in the framing line | exactly what `buildContextWindow` has always produced, byte for byte |
+| **full** | `<tmp>/jarilo-<uid>/jarilo-injected-<session>.context`, named in the framing line | exactly what `buildContextWindow` has always produced, byte for byte |
 
 The compact ordering is inverted on purpose: the sections that drive behaviour
 lead, and the ones that can be read from the file follow. Sections 1–5 are kept
@@ -111,7 +128,8 @@ goal in front of it.
 The file is written with write-then-rename, since the model may open it at any
 moment after the prompt lands. It rides the `jarilo-injected-` family so
 v0.3.5's sweep pruning already covers it. If it cannot be written, the compact
-view is injected anyway and the framing says so.
+view is injected anyway and the framing says so. The family lives in a directory
+of its own per user: see [Where a session's files are](#where-a-sessions-files-are).
 
 Store maintenance no longer runs on this path. `buildContextWindow`'s opening
 promote+prune belongs to `consolidateSession` at the end of the pipeline; since
@@ -169,8 +187,8 @@ temporary file can be created beside it, is written in place.
 
 **After upgrading the repo, re-run the installers** — `npm run install:host` on
 the host, `npm run install:client` on a [client machine](#join-a-team), and
-`src/hooks/install-sandbox-capture.sh <container>` for every live container —
-then restart running sessions. Nothing in the build does it for you: the
+`src/hooks/install-sandbox-capture.sh <container>` for every live container and
+every user in it — then restart running sessions. Nothing in the build does it for you: the
 directive block and a container's hook files stay whatever they were given, so an
 un-reinstalled container silently goes on behaving like the version you just
 replaced. On a gateway, `npm run doctor` lists the clients whose hooks are behind
@@ -253,12 +271,16 @@ prompt, and the manual fallback when the injected context is an unavailability m
   | Category | What it means | What it says to do |
   |---|---|---|
   | `store error` | Qdrant / Redis / Ollama is not answering, or the answer was malformed | `docker compose up -d` |
+  | `store credentials` | a store answered and refused the password this process holds, or `stores.json` cannot be used | in this order: `docker compose up -d` if the secrets were just changed; restart this session, and a running gateway, if it is older than that; `npm run stores:secure` if `stores.json` is gone |
   | `build error` | `dist` is missing or an export moved | `npm run build` |
   | `gateway unreachable` | the gateway is not answering; it runs on the **host** | start it on the host |
   | `gateway busy` | the gateway answered 429 or 503 | nothing; it is overloaded or starting |
   | `gateway response too large` | the answer passed 2 MB, which the hook does not read | check what the registration points at |
   | `gateway HTTP <n>` | the gateway refused the request | the token or registration is stale |
+  | `gateway too old` | the hook asked for external memories to be left out (see [Sessions without permission prompts](#sessions-without-permission-prompts)) and the gateway could not confirm it did | update the gateway's checkout on the host, build and restart it, or rebuild its image; nothing is injected meanwhile |
   | `registration` | this session's `jarilo` MCP entry is incomplete | re-run `claude mcp add` or the installer |
+  | `session files` | the directory for this session's files is a symlink, another user's, or open to group or others | remove it (as root if it is someone else's); the next prompt makes it again |
+  | `session directory` | that directory could not be made at all (the temporary directory is missing, read-only or full) | make the temporary directory exist and be writable for this user; nothing is to be removed |
   | `timeout` | nothing answered within 20 s (gateway mode) | starting up, or overloaded |
   | `timeout (import)`, `timeout (store)`, `timeout (gather)` | local mode: that stage was in flight when the 20 s ran out | starting up, or overloaded |
   | `timeout (embed)` | local mode: the query embedding never came back | the model was likely cold or unloaded; [keep it loaded](#keep-the-embedding-model-loaded) |
@@ -267,6 +289,12 @@ prompt, and the manual fallback when the injected context is an unavailability m
   `store` (`ensureCollection`), `embed` (the first query embedding) and `gather`
   (retrieval and rendering). No stage has a deadline of its own, so naming a
   stall costs nothing; a slow cold load that fits in the budget still succeeds.
+  `build error` is also what a stale local build says when it cannot confirm that
+  it left external memories out. In a session that does leave them out, every
+  marker, these included, tells the model NOT to call `memory_load` instead of
+  offering it as the fallback, because its ordinary answer holds exactly what was
+  to be spared.
+
   `~/.jarilo/pipeline.log` carries the same information as names and
   milliseconds: `status=ok` lines end in
   `t_import=<ms> t_store=<ms> t_embed=<ms> t_gather=<ms>`, and `status=failed`
@@ -333,8 +361,15 @@ the first `UserPromptSubmit`, with `source=startup` on a new session and
 (checked with a 4 s hook). `/compact` gives `PreCompact` (`trigger=manual`) and
 then `SessionStart` `source=compact` under the same session id. `/clear` gives
 `SessionEnd` (`reason=clear`) for the old id and then `SessionStart`
-`source=clear` under a new one. NOT measured: interactive sessions, automatic
-compaction, a resume after a killed session, and a real container.
+`source=clear` under a new one. One automatic compaction was observed, on Claude
+Code 2.1.346, 2026-12-15, in a long background session: it was prepared while the
+session went on. The capture ran and the marker was gone at 17:54, the next prompt
+injected again, and the compaction took effect at 18:39:34 (`compact_boundary`),
+when the marker was released a second time. So one automatic compaction can cost
+one extra injection; nothing is lost. That `PreCompact` fired at the start is
+inferred from the capture run and the marker, not observed directly. NOT measured:
+interactive sessions, any other automatic compaction, a resume after a killed
+session, and a real container.
 
 The TTL reclaim does not unlink the marker and create it again: that pair is not
 atomic, and the loser's unlink would destroy the winner's fresh claim. Instead the
@@ -356,10 +391,44 @@ What dead sessions leave is removed in two places. `extract.js --sweep` prunes
 markers past the state-retention window, alongside state files and ingested
 transcripts. That runs on the host and reads its own tmpdir, so nothing inside a
 container ever would; therefore `--release`, after releasing its own session,
-also looks once through the temp directory and removes every
+also looks once through the session directory (below) and removes every
 `jarilo-injected-*` family whose marker has not been modified for 7 days, and
 every file without a marker that is itself older than 7 days. All of that is
 residue only; the TTL is what handles correctness.
+
+### Where a session's files are
+
+The hook keeps a session's files — the marker, `.context`, `.patterns` and
+`.fired` — in `<temporary directory>/jarilo-<uid>/`, made 0700; the files in it are
+0600 whatever the umask, and the framing line names the `.context` path there.
+Where the platform has no uid (Windows) the temporary directory itself is used, as
+before.
+
+The top level of the temporary directory is shared and sticky, so it is not used:
+another user could create a session's file there first, and the owner could neither
+remove it nor tell it from their own. That cannot happen on a laptop with one
+account. It can in a container several people use, which is why this was changed
+in 0.6.0. The names `jarilo-<uid>` in the temporary directory are visible to every
+user; the session ids, which used to be, are inside it.
+
+The hook uses the directory only if `lstat` says it is a real directory (not a
+symlink), owned by the running user, with no access for group or others. If it is
+not, nothing in it is read or written, the session is not claimed, and **every
+prompt** gets the in-band marker `session files`, naming the directory: the
+operator removes it (as root, if it belongs to someone else) and the next prompt
+makes it again. If the directory cannot be created at all — the temporary directory
+is missing, read-only or full — the marker is `session directory` instead and gives
+the error code; the cure there is to make the temporary directory writable, not to
+remove anything.
+
+`--release`, the hook's residue pass and the extractor's sweep also remove this
+user's own leftovers at the old place (the top level of the temporary directory),
+and never a file of another uid, also when run as root. `memory_intuition` reads
+`.fired` from the new directory, only if it is usable.
+
+What this does not protect against: root in the container, and any user who can
+become root, can read every user's session files. The directory is not a
+boundary against the user's own other processes either.
 
 ### If the CLI changes the inline limit
 
@@ -722,13 +791,53 @@ under a temporary name and rename it into place, and a sweep removes one that
 does not parse only when it is over 10 minutes old.
 
 One entry is worked by one extractor. Before working on it the extractor claims
-it with `queue/<session>.claim`, which holds its pid and the time. A claim is
-live while that process runs on this machine and it is under 60 minutes old;
-another extractor that meets a live claim skips the entry and logs
-`status=skipped reason=claimed`, which is not a failure. A claim that is not live
-is taken over by exactly one process. A run renews its claim before each model
-call and store step, and one whose claim cannot be renewed stores nothing and
-ends `status=skipped reason=claim-lost`.
+it with `queue/<key>.claim` (the key is the next paragraph's), which holds its pid,
+the time and, on Linux, the process's start time, its pid namespace and the boot id.
+A claim is live while that process runs on this machine, started when the claim says
+it did, and the claim is under 60 minutes old; another extractor that meets a live
+claim skips the entry and logs `status=skipped reason=claimed`, which is not a
+failure. A claim that is not live is taken over by exactly one process. A run renews
+its claim before each model call and store step, and one whose claim cannot be
+renewed stores nothing and ends `status=skipped reason=claim-lost`.
+
+Process ids in a container are small and are reused after a restart, and another
+container's ids cannot be seen. So where the claim and the reader are in the same
+pid namespace and the same boot, a claim is live only if that pid exists *and
+started at that time*. Where the namespace or the boot differs, or only one side
+has a namespace on record (an old-format claim read in a container,
+`JARILO_CONTAINER=1`, or the reverse), the pid cannot be checked and the claim is
+live while it was renewed less than 60 minutes ago; the same namespace after a
+reboot of the machine cannot be told apart from before, and there the hour is
+accepted. A claim dated more than 5 minutes in the future is not trusted where its
+pid cannot be checked. Claims written by 0.5.0, read outside a container, and
+machines without `/proc` keep the old rule: the pid exists. Measured with Docker on
+WSL2: after `docker compose restart` and after `up -d --force-recreate` the gateway
+container kept the same namespace identifier, so the claim of a killed extractor
+was dead at once and its entry waited out the usual 30-minute retry delay.
+Elsewhere such a claim could hold its entry for up to an hour. A runtime that gives
+a restarted container a new pid namespace was not found, and so not tested.
+
+**The file key.** On a gateway, an upload, its queue entry, its claim and the
+session's state file are named by a *file key*, not by the session id alone. For
+the configured owner, and for entries with no owner (everything the host's own
+capture hook writes), the key is the session id, so a single-user install and every
+file it already has keep their names. For any other owner the key is `o_` followed
+by 48 hex digits of a hash of owner and session id, so two people who send the same
+session id get separate files, and neither can replace the other's upload or move
+the other's `lastProcessedLine`. Before 0.6.0 the session id alone named them, one
+namespace for every owner, and what kept them apart was that ids are hard to guess;
+that is no longer what keeps them apart. The queue entry still carries the real
+session id and the owner, and memories, episodes, log lines, purge by session and
+attribution use those. `extract.js --session` takes either a key or a session id.
+A session id with an underscore in it, `o_…` included, is refused with 400, so an
+upload cannot name a key. Files written before this release under bare session ids
+are still found and worked off once; for an entry that names another owner, its old
+state file is read as that owner's and the new state is written under the key. For
+an entry that was queued under its new key, a state file under the bare session id is
+read only when the earlier upload it belongs to (`ingest/<session>.jsonl`) is the
+start of this entry's transcript, which is then the same conversation and the same
+person's; otherwise nothing says whose it is, and it is taken to be the configured
+owner's and not read.
 
 An attempt is counted when a run starts: `attempts` and `lastAttemptAt` are
 written into the entry, so a run that kills its own process counts too. A sweep
@@ -759,7 +868,10 @@ runs out of time does count as an attempt.
 
 An uploaded transcript is pruned after 30 days only when no entry in `queue/` or
 `queue/failed/` names it, and a session's state file is kept while it is queued or
-set aside. `--requeue` leaves an entry whose transcript is gone in `failed/` and
+set aside. `npm run purge -- --owner <id> --all --delete` also removes the state
+file of that owner's queued sessions that have a key of their own; the state file of
+a session that already finished stays until the 30-day prune, because the key cannot
+be worked out without the session ids. `--requeue` leaves an entry whose transcript is gone in `failed/` and
 names it.
 
 Every sweep also promotes and prunes, and takes a backup when the newest one is
@@ -1056,6 +1168,74 @@ id in the same way, and is retired if the call followed such a read.
 should not count as outside content — an internal wiki you trust as much as your
 own notes, say.
 
+### Sessions without permission prompts
+
+An `(external)` memory is text from outside, and a session that runs without
+permission prompts is where such text does the most harm: nobody approves the steps
+that act on it. `JARILO_EXTERNAL_UNATTENDED` (or `externalUnattended` in
+`$JARILO_HOME/config.json`) can leave those memories out of such sessions. **It is
+off by default**, and while it is unset nothing changes, byte for byte.
+
+With the value `omit`, a session whose permission mode is `bypassPermissions` or
+`auto` is shown no memory whose origin is `external`: not in the compact view, not
+in the `.context` file, not as a goal, not as a topic name in the intuition signals,
+and not as a team copy that is itself external. A team record that is not external
+is still shown. The places those memories would have held go to the next results.
+Modes `default`, `manual`, `plan`, `acceptEdits` and `dontAsk` (which denies what it
+would have asked) are attended and change nothing; a mode in neither list counts as
+unattended. Both renderings carry one line saying that external memories were left
+out because the session runs without permission prompts, and how many the store
+holds that the session could otherwise be shown (a private project's records are not
+counted from outside it). That line is for the reader and nothing checks it: stored
+text can imitate it.
+
+Any value other than empty or `omit`, and a `config.json` that cannot be read,
+counts as `omit`, with one stderr line, because a mistyped safety setting should not
+be silently off. The environment variable, even empty, wins over `config.json`; an
+empty `JARILO_HOME` counts as not set.
+
+**Where the mode comes from.** The hook reads `permission_mode` from the
+`UserPromptSubmit` payload; no other hook event carries it. On Claude Code 2.1.346,
+the version on the machine this was built on, the payload carried `default`, `bypassPermissions` and `auto` for
+those modes, measured in real headless sessions (the first two also by `npm run
+test:e2e`, which now has 19 checks; `auto` only by hand, as a payload value, and not
+as an injection). If the payload has no mode, the hook's own setting has no effect
+and one stderr line says so.
+
+**Through a gateway.** The hook sends `permissionMode` whenever it has one, and
+`omitExternal: true` when its own setting decided. The gateway applies its own
+setting too and omits if either side says so. A gateway whose own setting is `omit`
+also omits for a bundle request that names no mode, since that comes from a hook too
+old to say. A gateway that omitted confirms it in a fourth content part of the
+bundle, after the patterns part, holding exactly `{"externalOmitted":true}` and
+never stored text; the local build confirms with a field of the bundle. A hook that
+asked for omission and does not get the confirmation is talking to a gateway (or,
+locally, a build) that predates this: it injects only the marker `gateway too old`
+or `build error`, and that marker tells the model not to call `memory_load`, because
+its ordinary answer holds exactly what was to be left out. The local audit line ends
+in ` external=omitted` when it applied.
+
+**Failures.** When an omitting session fails for any reason — the hook's own setting
+decided to omit — the unavailability marker, and the two texts for a context file
+that could not be written, do not offer `memory_load` as a fallback: they tell the
+model not to call it. Sessions that omit nothing get every text unchanged.
+
+**Limits.**
+
+- Memory is injected at the first prompt of a session half, so switching to an
+  unattended mode later does not remove what is already there.
+- The tools are not covered: `memory_search`, `memory_timeline` and a `memory_load`
+  the model calls itself are not told the mode and still return external memories,
+  marked. (A bundle-format call that names no mode is omitted by a gateway whose
+  setting is `omit`; the model's ordinary full-format call is not.)
+- When only the gateway's own setting omits, the hook does not know it, and a failure
+  there still advises `memory_load`.
+- Episode summaries are not filtered: an episode carries no origin.
+- The count in the line is two store queries (own records and team copies) and can
+  differ by a record from what a search would show.
+- A gateway container's own setting is `JARILO_EXTERNAL_UNATTENDED` in `gateway.env`;
+  it is off when unset.
+
 ### Pipeline environment
 
 | Variable | Default | Purpose |
@@ -1065,6 +1245,7 @@ own notes, say.
 | `JARILO_EXTRACT_CMD` | *(unset)* | Override the whole headless command (claude-CLI path only) |
 | `JARILO_EXTRACT_TIMEOUT_MS` | `300000` | Wall-clock ceiling per headless call; on expiry the child is SIGKILLed and the queue entry is left for `--sweep` |
 | `JARILO_TRUSTED_MCP` | *(unset)* | Comma-separated MCP server names whose tool results are NOT outside content (Jarilo's own never is). See “Where a memory came from” |
+| `JARILO_EXTERNAL_UNATTENDED` | *(unset = off)* | `omit` leaves `(external)` memories out of sessions whose permission mode is `bypassPermissions` or `auto`; falls back to `externalUnattended` in `config.json`; any other non-empty value counts as `omit`. Read by the host hook and by the gateway. See [Sessions without permission prompts](#sessions-without-permission-prompts) |
 | `JARILO_PRIVATE_PROJECTS` | *(unset)* | Comma-separated projects whose memory is shown only in their own sessions; falls back to `privateProjects` in `config.json`. See “Private projects” |
 | `JARILO_GOALS_ALL` | *(unset)* | `1` restores cross-project goals in the context window |
 | `JARILO_COMPACT_BUDGET` | `8000` | Bytes the compact RENDERING may use; the hook then adds ~400 for the framing line and the expanded path, and reserves that from the budget it passes. The measured inline limit is 10,000 (see “If the CLI changes the inline limit”); the margin exists because past the limit the model gets ~2.3 KB regardless of how far over it went. **Read by the host hook and by the gateway process — not inside a container**, where the gateway's value wins |
@@ -1088,6 +1269,12 @@ own notes, say.
 | `REDIS_PREFIX` | `jarilo` | Redis key namespace (the gateway shares it; set it to opt into isolation) |
 | `OLLAMA_URL` | `http://localhost:11435` | Embedding endpoint |
 | `EMBED_MODEL` | `nomic-embed-text` | Embedding model |
+| `JARILO_QDRANT_API_KEY` | *(unset)* | Qdrant's key. Environment first, then `stores.json` (mode 0600). A bare `QDRANT_API_KEY` is never read. See [Port lockdown and store passwords](#port-lockdown-and-store-passwords) |
+| `JARILO_REDIS_PASSWORD` | *(unset)* | Redis's password, read the same way; a password inside `REDIS_URL` wins |
+| `JARILO_QDRANT_PUBLISH_PORT` | `6333` | Host side of Qdrant's published port, `127.0.0.1` only. Read by Compose, not by the code: give it to the second stack's commands only (see [the trial](#a-trial-on-a-laptop-beside-an-existing-install)), not in `.env`, which the first install reads too |
+| `JARILO_QDRANT_GRPC_PUBLISH_PORT` | `6334` | The same, for Qdrant's gRPC port |
+| `JARILO_REDIS_PUBLISH_PORT` | `6379` | The same, for Redis |
+| `JARILO_OLLAMA_PUBLISH_PORT` | `11435` | The same, for Ollama |
 
 ## Sandbox gateway
 
@@ -1099,8 +1286,9 @@ plus the bootstrap checklist below.
 ### Bootstrap a new container (checklist)
 
 The complete sequence for wiring one `<container>` container into memory.
-Once per machine, first: infra up with the loopback bindings (`docker compose up -d`)
-and the gateway running — both covered in the next two subsections.
+Once per machine, first: the stores secured and up (`npm run stores:secure`, then
+`docker compose up -d`: see [Port lockdown and store passwords](#port-lockdown-and-store-passwords))
+and the gateway running, on the host or [in a container](#run-the-gateway-in-a-container).
 
 1. **Find which address reaches the host from this container.** On plain Linux
    Docker it is `172.17.0.1`; on Docker Desktop (including its WSL2 backend) the
@@ -1156,10 +1344,14 @@ Read this before opening the port. It is the design rationale, not configuration
   the workspace, not to contain a hostile agent. An isolated collection would wall
   off the two things actually wanted: host-side accountability that knows about
   sandbox projects, and sandbox sessions that can see cross-project context.
-- **So the trust boundary is the token and the port lockdown, nothing else.**
-  Anyone on the docker bridge holding the bearer token can read and write your
-  personal memory, including identity and goals. Treat the token accordingly:
-  keep the infra ports on `127.0.0.1`, and rotate the token if a container is
+- **So the trust boundary is the token and the store passwords, nothing else.**
+  Anyone who holds the bearer token can read and write your personal memory,
+  including identity and goals, and so can anything that can reach Qdrant or Redis
+  without a password. A loopback bind is not that boundary on Docker Desktop, where
+  every container reaches the host's loopback (see
+  [Port lockdown and store passwords](#port-lockdown-and-store-passwords)); on plain
+  Linux it keeps containers out, but not other users of the machine. Treat the token
+  accordingly, run `npm run stores:secure`, and rotate the token if a container is
   ever shared or exposed.
 - **Isolation mode is still available, just not the default.** Set
   `QDRANT_COLLECTION` and `REDIS_PREFIX` before starting the gateway and it
@@ -1169,24 +1361,140 @@ Read this before opening the port. It is the design rationale, not configuration
   progress enter the same accountability picture — stalled-goal nags, Recent
   Sessions, engagement prompts.
 
-### Port lockdown (do this first)
+### Port lockdown and store passwords
 
-`docker-compose.yml` binds all published ports to loopback. Docker's default
-`"6333:6333"` binds `0.0.0.0`, which exposes Qdrant, Redis and Ollama — all
-unauthenticated — to every container on the bridge and to the LAN.
+`docker-compose.yml` publishes every port on `127.0.0.1` only. Docker's default
+`"6333:6333"` would bind `0.0.0.0` and expose Qdrant, Redis and Ollama to the
+whole network. What the loopback bind is, and is not, a boundary against:
+
+| Who | Loopback bind alone |
+|---|---|
+| Another machine on the network | kept out |
+| A container, on plain Linux Docker | kept out: it reaches the host at the bridge address (`172.17.0.1`), where nothing listens |
+| A container, on Docker Desktop (Windows with WSL2, macOS) | **not kept out**: the daemon runs in a VM, and every container reaches the host's loopback through `host.docker.internal` |
+| Another user of the same machine | **not kept out**, on any platform |
+
+On Docker Desktop that means any container — a sandbox, anything you pulled — can
+read and write all memory directly, past the gateway's token and past every owner
+filter. Measured with Docker on WSL2, 2026-12-15: from a container, Qdrant and
+Ollama answered 200 and Redis answered `PONG` at `host.docker.internal`, while
+`172.17.0.1` — the only address earlier versions of this README told you to probe —
+was refused. That probe proved nothing, and a README that called loopback the
+boundary was wrong on the platform it was written on.
+
+So Qdrant and Redis take passwords of their own. They are made by
+`npm run stores:secure`, which writes `.env` in the checkout (what `docker compose`
+hands the containers) and `~/.jarilo/stores.json` (what this machine's code sends),
+both mode 600, prints no value and starts and stops nothing. Ollama has no
+credentials; it holds models and no memory, and stays as it is.
+
+**Check it, from the container that matters:**
 
 ```bash
-docker compose up -d   # recreates the three infra containers; volumes persist,
-                       # sandbox containers are untouched
+docker exec <container> curl -s -o /dev/null -w '%{http_code}\n' http://host.docker.internal:6333/collections
+docker exec <container> redis-cli -h host.docker.internal ping
 ```
 
-Verify a container can no longer reach Qdrant directly:
+`200` and `PONG` mean that container can read and write all memory. `401` and
+`NOAUTH` mean the stores are secured. A refused connection or a timeout means the
+container cannot reach them at all (plain Linux). If the container has neither tool,
+the images of this stack do the same from a new one: `docker run --rm
+curlimages/curl:8.11.1 …` and `docker run --rm redis:7.4.8-alpine redis-cli …`, with
+`--add-host=host.docker.internal:host-gateway` on Linux. Run it from the container
+whose reach you want to know, not from the host.
 
-```bash
-docker exec <container> curl -sm2 http://172.17.0.1:6333   # should FAIL
-```
+**A new install** runs `npm run stores:secure` before the first `docker compose up
+-d`, as [Setup](#setup) says. With neither value set, the stores run without a
+password, as before, and `npm run doctor` warns.
+
+**An existing install**, in this order:
+
+1. `npm run stores:secure`.
+2. `npm run backup`.
+3. `docker compose up -d` — with the gateway container, both files:
+   `docker compose -f docker-compose.yml -f docker-compose.gateway.yml up -d`
+   (`stores:secure` prints that line when `gateway.env` stands beside `.env`). It
+   recreates Qdrant and Redis; the data is in volumes.
+4. Restart open Claude Code sessions and a running gateway. A process that started
+   before holds the old view and fails with "Store credentials refused …", never
+   with an empty memory.
+5. `npm run doctor`: `store access` should say ok.
+
+Between steps 1 and 3 everything keeps working: the code sends a password to stores
+that have none, and they ignore it (the Redis client prints one "does not require a
+password" line per connection). The doctor does not wait, though: with a secret on
+record and a store that still answers without one, `store access` is a FAIL until step 3,
+with the words it also uses for a store that was recreated without its password.
+
+**The names, and where a value comes from.** `JARILO_QDRANT_API_KEY` and
+`JARILO_REDIS_PASSWORD`. They are prefixed because a bare `QDRANT_API_KEY` or
+`REDIS_PASSWORD` belongs to other projects, and Compose prefers the shell over
+`.env`: a bare name in your shell would lock the install out. The bare names are
+never read. The order is: the environment (an empty value counts as unset), then
+`$JARILO_HOME/stores.json`, which must be mode 0600 or it is refused; a password
+inside `REDIS_URL` wins. A value may use letters, digits and `. _ ~ + / = @ : -`, up
+to 512 characters. A hand-written `.env` value that does not fit (quotes, `$`, `#`,
+spaces) is refused by name, never by value, before anything is written; lines that do
+not change are kept byte for byte. `npm run stores:secure -- --dotenv <path>` names a
+compose `.env` other than the checkout's. The model call (`claude -p`) is given
+neither value, nor a `REDIS_URL` with a password. The gateway container has no
+`stores.json`; it is given both values from `.env` by `docker-compose.gateway.yml`.
+
+**Rotation.** Run `npm run backup` first. `npm run stores:secure -- --rotate`
+refuses, and changes nothing, unless both stores answer to the *current* secrets and
+the newest verified backup is under an hour old (`--no-backup-check` skips the backup
+check only). It then writes the new secrets and says to recreate NOW: from that
+moment every new process is refused until you run `docker compose up -d` (both files
+with the gateway), then restart sessions and the gateway. If it goes wrong, restore
+from the backup.
+
+**What a refusal says, and the order of cures.** One text everywhere — the error,
+the hook's marker, the doctor: if the secrets were just changed,
+`docker compose up -d`; if this process is older than that, restart it (a Claude Code
+session, the gateway); if `stores.json` is gone, `npm run stores:secure` (it writes
+it back from `.env`). A session whose stores refuse is told "store credentials", not
+that the store is unreachable. The extractor logs `reason=store-credentials` and
+spends no attempt. In the gateway container, a store that refuses the gateway's
+credentials stops its start-up check with a message that says so and gives the host
+cure, instead of the private-projects advice.
+
+**The doctor.** `store access` asks both stores *without* credentials. Both
+refusing is ok. A store that cannot be asked is a WARN. One that answers is a WARN,
+or a FAIL when users are on record, or when `stores.json` holds a secret for it (the
+store was recreated without its password, usually a lost `.env`; the cure is
+`npm run stores:secure`, then the compose command). `vector store` and `redis` report
+a refusal as "refused the credentials", with the cures. In the gateway container the
+same checks run, against the `users.json` of its own home, and every remedy is
+written for the host's shell.
+
+**What the passwords do not protect against.** A process running as the same user
+(it can read `stores.json` and `.env`); anyone who can run `docker inspect` or
+`docker exec` on the containers, or read the Docker volumes; traffic on the loopback.
+They do not replace the gateway's tokens and the owner filters. Keep `.env` and
+`stores.json` out of anything shared. Backups hold the data, not the passwords.
+`docker compose config` prints the environment it renders, passwords included: do not
+paste its output anywhere.
+
+**How the compose file does it.** An empty `QDRANT__SERVICE__API_KEY` makes Qdrant
+answer 401 to everything (measured), so the variable is exported only when there is a
+value, by a wrapper that then starts the image's own entrypoint. Redis gets its
+password from a config file written inside the container, never from an argument,
+under `set -e` so that it does not start without the password if the file cannot be
+written, and the old file is removed first so that a plain restart works. Neither
+value appears in `docker ps` or the host's process list.
+
+**Tested, and not.** The pipeline suite covers all of it without Docker, against an
+in-process HTTP stub and a RESP stub. `npm run test:secure-stores` (opt-in, needs
+Docker) runs a stack of its own, project `jarilo-secure-test`, and checks unprotected
+stores reached from a container, `stores:secure`, a recreate, 401 and `NOAUTH`, a
+backup with its restore drill, the doctor, an injection, a plain Redis restart, a
+Redis-only refusal, a rotation and an old process failing with the restart message.
+Not run: plain Linux (the Docker script expects Docker Desktop's behaviour; the
+table's first rows for plain Linux rest on how the bridge works, not on a run).
 
 ### Run the gateway
+
+On the host, as below; the other way is [a container](#run-the-gateway-in-a-container).
 
 ```bash
 # generate a token once, then run the gateway (nohup, or a systemd --user unit)
@@ -1208,6 +1516,314 @@ directory has nothing to do with which sandbox is calling. The project comes fro
 the `X-Jarilo-Project` header set at registration, or else from
 [the directory the caller sends](#the-session-directory), and an explicit
 `project` param on a tool call still overrides both.
+
+### Run the gateway in a container
+
+The gateway can run from this repository's own image instead of on the host. It is
+an opt-in second compose file, `docker-compose.gateway.yml`, used the way
+`docker-compose.gpu.yml` is. `docker compose up -d` with `docker-compose.yml` alone
+starts exactly the four services it always did. The gateway file uses only forms
+every Compose 2 reads, so that the default stack keeps working on older Compose. It
+was tested with Docker Compose v5.5.1 only.
+
+What you get: Node 24 on Debian bookworm-slim and the Claude CLI 2.1.346 with
+auto-update off (`ARG CLAUDE_CODE_VERSION`; the base is `ARG NODE_IMAGE`, pinned by
+tag, not by digest), running as the unprivileged user `node`. State lives in two
+named volumes, `jarilo_home` on `/data` (queue, state, logs, `users.json`,
+`config.json`) and `jarilo_backups` on `/data/backups`. The gateway is published on
+`127.0.0.1:8801` only. Nothing secret is built into the image.
+
+Three files hold settings, and each is read by something different, which matters
+when a command does not do what you expect:
+
+| File | Read by | What goes there |
+|---|---|---|
+| `.env` beside the compose files | Compose, for every `docker compose` command | the two store passwords (`npm run stores:secure` writes it), and the host-side port variables, if you do not export them |
+| the shell | Compose, which prefers it to `.env` | the same variables, for one session |
+| `gateway.env` (git-ignored, mode 600; it must exist whenever the gateway file is used) | the gateway container, as its environment | `JARILO_GATEWAY_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `JARILO_PRIVATE_PROJECTS`, `JARILO_OWNER`, `JARILO_EXTERNAL_UNATTENDED`, `JARILO_GATEWAY_SWEEP_MS` … |
+
+The port variables go in the shell (for one command) or `.env`, **not** in `gateway.env`: Compose
+reads the variables of the `ports:` mapping from those two, and `env_file` is not
+among them. The store passwords go in `.env`, not in `gateway.env`.
+
+Careful: `docker compose config` prints what `gateway.env` and `.env` hold, tokens
+and passwords included. Do not paste its output anywhere.
+
+#### A trial on a laptop, beside an existing install
+
+This gives you a second, empty stack with its own project name and its own host
+ports. It shares nothing with the first: its containers, network and volumes are
+named `jarilo-trial-…` and `jarilo-trial_…` (check the first install's project name
+with `docker compose ls`; it is the checkout's directory name, normally `jarilo`),
+and every port it publishes is a different one, still on `127.0.0.1`. Its store is
+empty, so it needs no private-projects declaration. It does use the same `.env`, so
+the same store passwords. The commands, from the checkout:
+
+```bash
+# 1. Passwords, if the first install does not have them yet (the trial reads the same .env).
+#    If it gets them HERE, finish its own steps first: backup, `docker compose up -d`, restart,
+#    doctor ("An existing install", steps 2 to 5 in "Port lockdown and store passwords") BEFORE step 4.
+npm run stores:secure
+
+# 2. The trial gateway's settings: a token of its own
+cp gateway.env.example gateway.env && chmod 600 gateway.env
+sed -i "s/^JARILO_GATEWAY_TOKEN=.*/JARILO_GATEWAY_TOKEN=$(openssl rand -hex 24)/" gateway.env
+#    CLAUDE_CODE_OAUTH_TOKEN can stay empty for a trial that only checks the set-up:
+#    the gateway runs, the doctor warns, and extraction does not.
+
+# 3. One function that puts the project name, both files and the trial's own host ports on every
+#    command, for that command only: nothing is exported, so a plain `docker compose up -d` typed
+#    in the same shell still means the first install, on its own ports.
+trial() {
+  JARILO_QDRANT_PUBLISH_PORT=7333 JARILO_QDRANT_GRPC_PUBLISH_PORT=7334 \
+  JARILO_REDIS_PUBLISH_PORT=7379 JARILO_OLLAMA_PUBLISH_PORT=7435 \
+  JARILO_GATEWAY_PUBLISH_PORT=7801 \
+  docker compose -p jarilo-trial -f docker-compose.yml -f docker-compose.gateway.yml "$@"
+}
+
+# 4. Build and start it, and give its own Ollama the embedding model (downloaded again for this stack)
+trial up -d --build
+trial exec ollama ollama pull nomic-embed-text
+
+# 5. Look
+trial ps
+curl -s http://127.0.0.1:7801/healthz            # ok
+trial exec gateway npm run doctor
+```
+
+The first install keeps running on its ports (check: `docker compose ls` shows two
+projects). `trial exec gateway npm run doctor` is the gateway's own doctor; the
+`npm run doctor` you run on the host asks the *first* install. Expect `model login`
+to warn while the token is empty. Use `trial` for every later command, `trial up -d`
+included: it carries the ports, and without them Compose would map the default ports,
+which the first install holds. The trial uses about 600 MB more memory for its own
+Ollama.
+
+To use it from a client, register `http://127.0.0.1:7801/mcp` with the token from
+`gateway.env`, as in [Register it in each container](#register-it-in-each-container),
+in a container or a scratch directory, not in the Claude Code you use every day.
+
+Clean up when you are done:
+
+```bash
+trial down -v --rmi local     # this project's containers, network, volumes (its empty store) and the image it built
+unset -f trial
+rm gateway.env                # or keep it, with its own token, for a real gateway
+```
+
+Never run `docker compose down -v` in this checkout without `-p jarilo-trial`: with
+no project name it means the first install's, and `-v` deletes its volumes, which is
+its memory. The `trial` function exists so that the name is on every command.
+
+#### On a server
+
+A server is one machine with Docker Compose 2 and a TLS proxy in front of it. It
+needs the checkout, Node and `npm run build` for exactly one command,
+`npm run stores:secure`; you can instead write the two lines yourself
+(`JARILO_QDRANT_API_KEY=` and `JARILO_REDIS_PASSWORD=`, each followed by a value from
+`openssl rand -hex 24`) into `.env`. Everything after that is `docker compose`.
+
+```bash
+git clone https://github.com/vedraan/jarilo.git && cd jarilo
+npm install && npm run build
+npm run stores:secure                      # passwords for Qdrant and Redis, before anything starts
+
+cp gateway.env.example gateway.env && chmod 600 gateway.env
+sed -i "s/^JARILO_GATEWAY_TOKEN=.*/JARILO_GATEWAY_TOKEN=$(openssl rand -hex 24)/" gateway.env
+# edit gateway.env: CLAUDE_CODE_OAUTH_TOKEN=<see "The one-year token" below>
+
+# Both files on every command, once and for all: .env is where Compose reads COMPOSE_FILE from
+echo 'COMPOSE_FILE=docker-compose.yml:docker-compose.gateway.yml' >> .env
+
+docker compose up -d --build
+docker compose exec ollama ollama pull nomic-embed-text      # first time only
+docker compose exec gateway npm run doctor
+```
+
+(Or write `-f docker-compose.yml -f docker-compose.gateway.yml` on each command;
+`npm run stores:secure` keeps the `COMPOSE_FILE` line, and every other line of
+`.env`, byte for byte.)
+
+**The TLS proxy.** The compose file publishes the gateway on `127.0.0.1:8801` and
+nothing else on a non-loopback address; keep it that way and put a TLS proxy on the
+host in front of that port. Caddy, for a name that points at the machine:
+
+```
+jarilo.example.com {
+    reverse_proxy 127.0.0.1:8801
+}
+```
+
+With nginx, set `proxy_buffering off` (answers are streamed) and
+`client_max_body_size 26m`: a session upload can be 25 MB, and nginx's default of 1 MB
+would refuse it with a 413 of its own that the hook does not retry. Neither was
+tested here. Open the firewall for 80 and 443 only; 8801 and every store port stay on
+loopback. Clients then register `https://jarilo.example.com/mcp` (see
+[The session directory](#the-session-directory) for the form that carries the
+project).
+
+The container listens on `0.0.0.0` inside its network, which the gateway would
+normally warn about as plain HTTP on a network address. The compose file sets
+`JARILO_GATEWAY_PLAIN_HTTP=behind-proxy`, which says that only loopback or a TLS
+proxy is in front of the port, and the gateway then prints one info line instead of
+the warning. Any other value, or none, keeps the warning. If the gateway serves HTTPS
+itself (`JARILO_GATEWAY_TLS_CERT` and `_KEY`, mounted into the container by a compose
+override of your own), the container's health check follows: it uses HTTPS and does
+not verify the certificate, for that one request to the container's own gateway.
+
+**The one-year token.** Extraction runs `claude -p` inside the container, and needs
+a login. On a machine where you are signed in to Claude, run `claude setup-token`; it
+prints a token valid for one year. Put it in `gateway.env` as
+`CLAUDE_CODE_OAUTH_TOKEN`. Renew it before the year is out: run the command again,
+replace the line, and run `docker compose up -d gateway`. If both `ANTHROPIC_API_KEY`
+and the token are set, the CLI silently uses the API key: set only one (the doctor
+warns). A login that is missing, expired or refused shows in the pipeline log as
+`error=model-unavailable login rejected (see: npm run doctor -- --gateway): …`
+followed by what the CLI said, and the entries stay queued and are retried (up to 48
+times) once the login is fixed. Not tested: a real, valid one-year token. The real
+CLI only ever saw a made-up one, which it rejected as expected.
+
+**Adding people.** The token in `gateway.env` is the operator's. Each other person
+gets one of their own:
+
+```bash
+docker compose exec gateway npm run user -- add ann        # the token is shown once
+docker compose exec gateway npm run user -- list
+```
+
+then follow [Team mode](#team-mode): they register the gateway's HTTPS address with
+that token.
+
+**Operator commands run in the container**, through `docker compose exec gateway`:
+`npm run doctor`, `npm run user -- …`, `npm run backup`, `npm run purge`,
+`npm run team`, `npm run scope`, `npm run export`. In a gateway container the doctor
+runs as `npm run doctor -- --gateway` by default: it leaves out the checks that
+belong to a workstation (build, hooks, directive, MCP registration), adds
+`model login`, which says by name which of `ANTHROPIC_API_KEY`,
+`CLAUDE_CODE_OAUTH_TOKEN` or a stored login `claude -p` would use and never prints a
+value, and words its remedies for the host's shell: a command that runs in the
+container becomes `docker compose exec gateway …`, and the restart remedy names both
+`-f` files. The host's own `npm run doctor` checks the host, not the container.
+
+**Updating.**
+
+```bash
+docker compose exec gateway npm run backup
+git pull
+docker compose up -d --build
+docker compose exec gateway npm run doctor
+```
+
+then re-run the installer for every client that holds copies of the hooks, and see
+which are behind with `docker compose exec gateway npm run doctor` (see
+[Hook versions](#hook-versions)). The CLI version and the base image are changed on
+purpose, by their `ARG`s, not by a rebuild.
+
+**Backups** go to the `jarilo_backups` volume as before and are verified by a
+restore drill. A volume on the same disk is not an off-site backup: copy them off
+the machine, for example
+
+```bash
+mkdir -p jarilo-backups && docker compose cp gateway:/data/backups/. ./jarilo-backups/
+```
+
+or `docker run --rm -v <project>_jarilo_backups:/b:ro -v "$PWD":/out alpine tar czf /out/jarilo-backups.tgz -C /b .`
+(`<project>` is the compose project name, `jarilo` by default), and from there with
+whatever you use for off-site copies. A backup holds all memory in plain text: treat
+the copy like the store. Neither copy command was run for this README.
+
+**Health, and sweeping.** `GET /healthz` answers 200 and `ok` with no token, says
+nothing else and logs nothing; the image's health check
+(`node dist/ops/healthcheck.js`, which follows the port and the scheme) and a proxy
+can use it. The gateway also starts `extract.js --sweep` once when it is listening
+and then every 30 minutes (`JARILO_GATEWAY_SWEEP_MS`; `0` = never; any other value
+is held to between 60 seconds and 24 hours, with one log line when it was changed),
+never two of its own at once. A queued entry therefore no longer waits for some
+other extractor to start, and a quiet server takes its daily backup.
+
+**A client container on the same machine** joins the `clients` network, which
+carries the gateway and nothing else. The default network also carries Qdrant, Redis
+and Ollama, so a client must not be put on it, and on Linux a container cannot reach
+the host's `127.0.0.1`. The network is named `<project>_clients` (`jarilo_clients`
+for the default project name): `docker run --network jarilo_clients …`, or in the
+client's own compose file `networks: clients: {external: true, name: jarilo_clients}`.
+It registers the gateway as `http://gateway:8801/mcp` with the token and installs the
+hooks as before. A client outside the machine uses the proxy's HTTPS address.
+
+#### Moving the memories you already have
+
+An install that has memories — on a laptop, say, and you are setting up the server —
+moves them with `npm run export` and `npm run import` (see
+[Export and import](#export-and-import)). The order matters, because a gateway in
+the image refuses to start on a store that holds records when nothing says which
+projects are private, and on an *empty* store it writes an empty declaration, marked
+as an assumption about that store, so that later starts pass:
+
+1. On the old install: `npm run backup`, then
+   `npm run export -- --out /home/someone/jarilo-export`. The directory is the whole
+   personal memory in plain text, private projects included; its manifest lists the
+   names of the private projects (names only). Copy it to the server, 0700, and delete
+   it afterwards.
+2. Write the old install's declaration into `gateway.env` *before the gateway first
+   starts*: `JARILO_PRIVATE_PROJECTS=example-private,example-open` (the same list
+   `JARILO_PRIVATE_PROJECTS` or `privateProjects` in `config.json` gives the old
+   install; an empty value is allowed and means none). If the old install runs as an
+   owner other than `local` (`JARILO_OWNER`, or `owner` in its `config.json`), set the
+   same `JARILO_OWNER` there: a gateway shows the records of one owner.
+3. Start only the stores, and give Ollama its model:
+   `docker compose up -d qdrant redis ollama ollama-warmup`, then
+   `docker compose exec ollama ollama pull nomic-embed-text`.
+4. Import from the checkout on the server, which reaches those stores on their
+   published loopback ports with the passwords of its `.env`/`stores.json`. Name the
+   private projects here too: the import compares the manifest with what *this*
+   process declares and refuses, before writing anything and in a dry run too,
+   when the manifest calls a project private that this process does not declare. It
+   names the project and says how to declare it. `--allow-undeclared` imports anyway.
+   An export made before this check existed gives one warning line.
+
+   ```bash
+   JARILO_PRIVATE_PROJECTS=example-private,example-open npm run import -- /home/someone/jarilo-export --dry-run
+   JARILO_PRIVATE_PROJECTS=example-private,example-open npm run import -- /home/someone/jarilo-export
+   ```
+
+   (For a second stack on the same machine, point the import at its ports:
+   `QDRANT_URL=http://127.0.0.1:7333 REDIS_URL=redis://127.0.0.1:7379 OLLAMA_URL=http://127.0.0.1:7435`.)
+5. `docker compose up -d` starts the gateway, which now finds records and a
+   declaration. `docker compose exec gateway npm run doctor`: `private projects`
+   prints the number declared, never the names.
+
+Import writes each record under its own owner and never overwrites; if it stops part
+way, run it again with `--skip-existing`. Users, tokens, `config.json`, logs and the
+queue are not exported: add the people again with `npm run user -- add`.
+
+**Replacing a gateway that runs on the host** with the container, on the same
+stores: stop the host's `npm run gateway` (both want port 8801), put the same
+`JARILO_PRIVATE_PROJECTS` and, if it is not `local`, `JARILO_OWNER` into
+`gateway.env`, and run the compose command in the checkout's own project. The
+gateway container starts on the existing stores, which the guard above makes it check.
+Its home is the empty `jarilo_home` volume, so users on record are added again, and
+the host's queue and pipeline log stay with the host.
+
+**Claims in containers.** See [Capture pipeline](#capture-pipeline): a claim records
+the pid namespace, so that a restart of the container does not make a dead
+extractor's claim look alive.
+
+**Tested, and not tested.** `npm run test:image` (opt-in; needs Docker and network)
+builds the image, starts a whole second stack under the project name
+`jarilo-image-test` with every port on a free one, both store passwords set and a
+stand-in model, and checks, among other things: health, non-root, the client network
+(a container on `clients` reaches the gateway and cannot reach any store), a
+container reaching a store through `host.docker.internal` gets 401 and `NOAUTH`
+without the password, an upload through the container capture hook found by the next
+injection, a restart, claims after a restart and a recreate, the refusal to start on a
+store with records and no declaration, the start-up check naming the host cure when a
+store refuses the gateway's key, the doctor, a backup into the second volume, `user
+add`, the CLI version, and a real `claude -p` with a made-up token logged as a
+rejected login. It removes its own containers, networks, volumes and image by that
+project name only. Last run: 52 checks passed, image 587 MB. Not tested: a real,
+valid `CLAUDE_CODE_OAUTH_TOKEN`; a runtime that gives a restarted container a new
+pid namespace; a Compose older than v5.5.1; a TLS proxy; the GPU file together with
+the gateway file; plain Linux; the two backup-copy commands above.
 
 ### HTTPS
 
@@ -1292,15 +1908,17 @@ gateway queues it for the *same* extractor host sessions use — one pipeline, o
 set of semantics.
 
 ```bash
-src/hooks/install-sandbox-capture.sh <container> [project] [operator-name]
+src/hooks/install-sandbox-capture.sh <container> [project] [operator-name] [user]
 ```
 
 The installer copies both hooks into the container — `sandbox-capture.mjs` as
 the write path and `inject-context.mjs` as the read path — merges SessionEnd +
-PreCompact + UserPromptSubmit + SessionStart entries into its
-`~/.claude/settings.json`, and writes the canonical directive block into its
+PreCompact + UserPromptSubmit + SessionStart entries into that user's
+`~/.claude/settings.json`, and writes the canonical directive block into their
 `~/.claude/CLAUDE.md` between `<!-- jarilo:begin -->` / `<!-- jarilo:end -->`
-markers.
+markers. The user is `node` unless the fourth argument or `JARILO_CONTAINER_USER`
+says otherwise; for several users, see
+[Several users in one container](#several-users-in-one-container).
 
 All of these merge rather than overwrite, are idempotent (re-running changes
 nothing), and correct themselves: re-running with a different project rewrites
@@ -1326,15 +1944,77 @@ Watch it work in `~/.jarilo/pipeline.log`:
 <iso> run session=<id> status=stored … project=<project>
 ```
 
-Uploads land in `~/.jarilo/ingest/<session>.jsonl`, overwritten on each post — a
+Uploads land in `~/.jarilo/ingest/<key>.jsonl`, overwritten on each post — a
 PreCompact posts a prefix, SessionEnd posts the whole file, and the extractor's
-own state file keeps re-runs incremental. If the gateway cannot spawn the
+own state file keeps re-runs incremental. The key is the session id for the
+operator and a hash of owner and session id for everyone else (see
+[Capture pipeline](#capture-pipeline)), so one user's upload cannot replace
+another's. If the gateway cannot spawn the
 extractor, the queue entry survives and the next `--sweep` retries it. A body over
 the limit (1 MB on `/mcp`, 25 MB on `/ingest`) is answered 413, whether or not
 the request announced its length. An upload refused with 429 or 503 and a
 `Retry-After` of 3 seconds or less is sent again by the container hook, at most 3
 times within 8 seconds; otherwise a refused upload is lost. Neither hook follows
 a redirect.
+
+### Several users in one container
+
+A container can serve any number of OS users, each with a Jarilo integration of
+their own. For each user, run the host-side installer once:
+
+```bash
+src/hooks/install-sandbox-capture.sh <container> [project] [operator-name] <user>
+```
+
+The user can also be given in `JARILO_CONTAINER_USER`; without either it is `node`.
+Register the gateway as that user, with that user's own token, which is what makes
+them their own owner on the gateway:
+
+```bash
+docker exec -u <user> <container> claude mcp add --transport http --scope user jarilo \
+  <gateway-url>/mcp --header "Authorization: Bearer <that user's token>" \
+  --header "X-Jarilo-Project: <project>"
+```
+
+**What the installer does, and does not.** Everything it does in the container it
+does *as that user*, never as root, and it makes no file with `docker cp`: a
+symlink the user left at `~/.claude/hooks/jarilo-capture.mjs` would otherwise have
+root create or hand over any file in the container. It asks the container for the
+user's home directory — the environment's `HOME` if that is a directory the user
+owns, otherwise the home in passwd, otherwise it refuses and names both — and,
+where that user's environment sets `CLAUDE_CONFIG_DIR`, for that directory too (it
+must be one the user owns). It writes each file to a temporary name and renames it
+into place, so a symlink left at the target is replaced and never followed, and
+removes the temporary file if the write fails. It writes the hooks, `.jarilo-version`,
+the settings and the directive under that home (or `CLAUDE_CONFIG_DIR`) and nowhere
+else. Installing for a second user leaves the first user's files as they were.
+
+Before anything is written, it refuses, naming what it found and saying "Nothing was
+changed", when: the container has no such user; the home or configuration directory
+is not an absolute path of plain characters (`A-Z a-z 0-9 . _ / -`) owned by the
+user; or a hook path, or the version stamp's path, is a directory or a symlink to
+one. A container-wide `CLAUDE_CONFIG_DIR` shared by two users fails the second user's
+ownership test and is refused, by design. Written files get the user's umask (0644),
+where `docker cp` kept the capture hook's 0755: the hook commands run it with
+`node`, so that does not matter. Not tested: two real uids in one container were
+exercised by hand in a real container, and not by the suite, which cannot become another uid and
+mocks `process.getuid` instead; interactive Claude Code in a container was not driven,
+only the hook commands.
+
+**The other way**, for a container with this checkout mounted read-only (say
+`/opt/jarilo`, owned by root): each user runs `bash /opt/jarilo/src/hooks/install-client.sh`
+themselves. It writes nothing into the checkout; the hooks run from it. If a user's
+Claude Code has `CLAUDE_CONFIG_DIR` set, the registration is in
+`$CLAUDE_CONFIG_DIR/.claude.json`, and the installer, both hooks and `npm run doctor`
+read it there, and only there; without it, `~/.claude.json`.
+
+**What keeps users apart:** each has their own uid, their own registration (and so
+their own token, which is the owner on the gateway), their own home and their own
+[session directory](#where-a-sessions-files-are). **What does not:** root in the
+container, and any user who can become root, can read every user's registration and
+session files. The hook files, `settings.json` and `CLAUDE.md` in a user's `.claude`
+directory are as readable as that user's home directory is (0755 on Debian); they
+hold the project and operator names, never a token.
 
 ### What the gateway bounds
 
@@ -1366,8 +2046,8 @@ The gateway keeps the last one seen per owner and project in
 path. It is written for an upload that was accepted and for an injection, not for
 a model's own `memory_load`. `npm run doctor` warns about each client seen in the
 last 30 days that is not on the host's version. For a container, re-run
-`install-sandbox-capture.sh`; on a client machine, update the checkout and run
-`npm run install:client`. A container installed before this existed reports no
+`install-sandbox-capture.sh` (for each user in it); on a client machine, update the
+checkout and run `npm run install:client`. A container installed before this existed reports no
 version until it is installed again.
 
 ### The session directory
@@ -1469,15 +2149,23 @@ the gateway does with a cut URL now):
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `JARILO_GATEWAY_TOKEN` | *(none — required)* | Bearer token; the gateway refuses to start without it |
-| `JARILO_GATEWAY_HOST` | `172.17.0.1` | Bind address (the docker bridge) |
-| `JARILO_GATEWAY_PORT` | `8801` | Bind port |
+| `JARILO_GATEWAY_HOST` | `172.17.0.1` | Bind address (the docker bridge). The image sets `0.0.0.0`, inside its own network |
+| `JARILO_GATEWAY_PORT` | `8801` | Bind port. In the compose file it is also what the published mapping's container side uses |
+| `JARILO_GATEWAY_PUBLISH_PORT` | `8801` | Host side of the published port, `127.0.0.1` only. Read by Compose from the shell or `.env`, **not** from `gateway.env`; the container does not see it. For a second stack give it to that stack's commands only |
+| `JARILO_GATEWAY_PLAIN_HTTP` | *(unset)* | `behind-proxy` says that only loopback or a TLS proxy is in front of the port, and turns the plain-HTTP warning on a network address into one info line. The compose file sets it. Any other value keeps the warning |
+| `JARILO_GATEWAY_SWEEP_MS` | `1800000` (30 min) | The gateway starts `extract.js --sweep` when it is listening and then at this interval, never two of its own at once. `0` = never; any other value is held to between 60 s and 24 h, with one log line when it was changed |
+| `JARILO_CONTAINER` | set by the image | `1` in the gateway image: the doctor runs in gateway mode, claims record the pid namespace, and the start-up check on private projects applies |
+| `JARILO_PRIVATE_PROJECTS` | *(unset)* | In the image the gateway refuses to start on a store that holds records when this, or `privateProjects` in `config.json`, is not set (an empty value means none). See [Run the gateway in a container](#run-the-gateway-in-a-container) |
+| `JARILO_OWNER` | `local` | The owner whose records the gateway shows; set it to the owner the install that filled the store runs as |
+| `JARILO_EXTERNAL_UNATTENDED` | *(unset = off)* | The gateway's own setting for [sessions without permission prompts](#sessions-without-permission-prompts) |
 | `JARILO_GATEWAY_TLS_CERT` | *(unset)* | Path of the PEM certificate (with its chain). Set together with the key to serve [HTTPS](#https) |
 | `JARILO_GATEWAY_TLS_KEY` | *(unset)* | Path of the certificate's private key, without a passphrase |
 | `JARILO_GATEWAY` | set by the gateway on itself | Disables CWD-based project tagging |
 | `JARILO_INGEST_LIMIT` | `60` | Uploads by one caller that may start an extraction within ten minutes. Past it an upload is still stored, and waits for the next sweep; past ten times it, the gateway answers 429. `0` switches the limit off |
-| `JARILO_HOME` | `~/.jarilo` | Where `/ingest` writes transcripts and queue entries |
+| `JARILO_HOME` | `~/.jarilo` | Where `/ingest` writes transcripts and queue entries (`/data` in the image) |
 | `QDRANT_COLLECTION` | `jarilo_memories` | Set explicitly to opt into isolation mode |
 | `REDIS_PREFIX` | `jarilo` | Set explicitly to opt into isolation mode |
+| `JARILO_QDRANT_API_KEY`, `JARILO_REDIS_PASSWORD` | *(unset)* | The stores' passwords. See [Port lockdown and store passwords](#port-lockdown-and-store-passwords) |
 
 ## Team mode
 
@@ -1827,6 +2515,31 @@ reasoning about what it might need.
   replaced.
 - *The gateway's in-flight limits are per owner*, and every container of one operator is one owner.
 - *A gateway response that is never read holds its request slot* until the socket closes.
+- *Passwords do not protect against a process running as the same user*, against anyone who
+  can run `docker inspect` or `docker exec` on the containers or read their volumes, or
+  against traffic on the loopback. They are the boundary against other containers, not
+  against the machine's own users. See
+  [Port lockdown and store passwords](#port-lockdown-and-store-passwords).
+- *A rotation of the store passwords has a window*: from `stores:secure -- --rotate` until
+  `docker compose up -d`, every new process is refused. It is refused unless a verified
+  backup under an hour old exists, and the order is printed, but the window is there.
+- *Ollama has no credentials.* It holds models and no memory.
+- *Switching to a permission mode without prompts mid-session removes nothing.* Memory is
+  injected at the first prompt of a half, and the search tools are not told the mode. See
+  [Sessions without permission prompts](#sessions-without-permission-prompts).
+- *A session's directory for its files is reported on every prompt* while it is unusable:
+  the only cure is the remedy it names.
+- *The old place of a session's files is cleaned only by its own user.* Another user's
+  leftovers in the top level of the temporary directory stay until that user's own
+  release or sweep.
+- *Claims in a container cannot be checked across a pid namespace.* A claim whose pid
+  cannot be judged holds its entry for up to an hour, and where a runtime gives a
+  restarted container a new namespace that was not found, so not tested. After a reboot
+  of a plain Linux machine the host's own namespace looks the same as before, and the hour
+  is accepted there too.
+- *Compose was tested as v5.5.1 only*, and the gateway image's CLI is pinned to 2.1.346,
+  the base image by tag, not digest. A real one-year login token, a TLS proxy, plain Linux
+  Docker and the GPU file together with the gateway file were not tested.
 
 ### Left as they are
 
@@ -1849,13 +2562,15 @@ Reviewed, and left as they are.
   taken when some extractor next starts.
 - *`npm run user -- add` asks the collection its own shell is configured for.* With a different
   `QDRANT_COLLECTION` than the gateway's, it answers that the id owns nothing.
+- *A purge of an owner leaves the state file of a session that already finished* until the
+  30-day prune: the file key of a finished session cannot be worked out without its
+  session id.
 - *A published record cannot be corrected*, only withdrawn and published again.
 - *The 8K memory cap is per owner*, so a shared store holds up to people × 8K, with no limit
   above that.
-- *Queue, ingest and state files are keyed by session id alone*, one namespace for all owners.
-  The ids cannot be guessed.
 - *The marker file names are still composed outside the inject hook* by `intuition.ts`, which
-  reads `.fired`, and by the extractor's pruning, which matches the prefix.
+  reads `.fired` (from the session directory, through `src/session-files.ts`), and by the
+  extractor's pruning, which matches the prefix.
 - *`memory_intuition`'s "this session half" can be stale after `/clear`*: the stdio server's
   session id is fixed when it starts.
 - *"fired N×" counts recorded fires*: a session the extractor judges too trivial for an episode
@@ -1911,7 +2626,8 @@ Reviewed, and left as they are.
 - **One memory universe for sandboxes and host** (2026-09-30), separated by `project:` tag like any
   two projects. The containers run the operator's own projects, so an isolated collection would
   only wall off cross-project context; per-sandbox collections were considered and rejected. The
-  trust boundary is the bearer token and the loopback ports.
+  trust boundary is the bearer token and the store passwords; the loopback ports add to it on
+  plain Linux and nothing on Docker Desktop.
 - **Goal scoping:** injection is project-scoped, with a compact view of other projects' stalled
   goals; extraction is offered every active goal the session may change. `JARILO_GOALS_ALL` and
   `JARILO_GOALS_NAG` adjust it.
@@ -1925,13 +2641,19 @@ Reviewed, and left as they are.
 ## Project structure
 
 ```
+Dockerfile               — The gateway as an image (npm run test:image builds it)
+.dockerignore            — Keeps .git, .env*, gateway.env and logs out of the image
+docker-compose.yml       — Qdrant, Redis, Ollama and the warm-up sidecar; ports on loopback, store passwords
+docker-compose.gpu.yml   — The NVIDIA override for Ollama
+docker-compose.gateway.yml — The opt-in gateway container: two networks, two volumes, a health check
+gateway.env.example      — Settings and secrets for the gateway container; copy to gateway.env
 src/
   mcp/
     server-core.ts       — Tool registration shared by both entry points (buildServer())
     server.ts            — stdio entry (what Claude Code spawns)
-    http-server.ts       — HTTP entry: authenticated sandbox gateway (/mcp + /ingest)
-    gateway-listen.ts    — TLS settings and what a bind address exposes
-    gateway-ingest.ts    — Transcript upload: sanitizers + queue entry writing
+    http-server.ts       — HTTP entry: authenticated sandbox gateway (/mcp + /ingest + /healthz)
+    gateway-listen.ts    — TLS settings, what a bind address exposes, the private-projects start-up check, the sweep interval
+    gateway-ingest.ts    — Transcript upload: sanitizers, the file key, queue entry writing
   memory/
     db.ts                — The one door to the vector store: owner filter, owner stamp, dropped-socket retry
     store.ts             — Memory CRUD, search, promote, prune, episodes, budget enforcement
@@ -1960,6 +2682,8 @@ src/
     eval.ts              — `npm run eval`: retrieval, thresholds and extraction against a labelled set
     reconcile.ts         — `npm run reconcile`: mark the state facts stored before the flag existed
     patterns-report.ts   — `npm run patterns:report`: what the tripwires did, from pipeline.log
+    stores-secure.ts     — `npm run stores:secure`: passwords for Qdrant and Redis, and their rotation
+    healthcheck.ts       — The gateway image's health check: GET /healthz on its own port
   cache/redis.ts         — Redis cache + associative link graph
   logger.ts              — File-based logger with source tags (~/.jarilo/jarilo.log)
   is-main.ts             — Was this module run as a script, or imported?
@@ -1967,13 +2691,20 @@ src/
   owner.ts               — Who a memory operation runs as (process-wide, or per request)
   scope.ts               — Private projects: who declares them, which records they cover
   identity.ts            — Who a bearer token belongs to: the operator, or a user on record
+  store-credentials.ts   — The one place that says what the stores' passwords are, and what a refusal is
+  external-unattended.ts — The setting and the rule for leaving external memories out of unattended sessions
+  session-files.ts       — Where the inject hook keeps a session's files: <tmp>/jarilo-<uid>/
   types/memory.ts        — All interfaces, constants, and type contracts
   tests/
     scaling.test.ts      — Scaling limit validation (19 tests)
     stress.test.ts       — Realistic stress test to 5.6K+ vectors (20 tests)
-    pipeline.test.ts     — The pipeline suite: set-up, helpers, the part loader and four order-bound tests (2125 with its parts)
+    pipeline.test.ts     — The pipeline suite: set-up, helpers, the part loader and four order-bound tests (2545 with its parts)
     parts/               — Its tests, one file per area, loaded and run by pipeline.test.ts
     e2e.test.ts          — End-to-end: real Claude Code sessions against a scratch store (npm run test:e2e)
+    image.test.ts        — The gateway image, end to end, in a second compose project (npm run test:image, opt-in)
+    secure-stores.test.ts — Passwords on the stores, against real containers (npm run test:secure-stores, opt-in)
+    suite-credentials.ts — Gives the suites the stores' passwords from the environment or the main checkout's .env
+    fake-docker.ts       — A `docker` stand-in for the container installer's tests
     migrate-embeddings.ts — One-time re-embed with task prefixes
     measure-inline-threshold.mjs — Re-derive the inline additionalContext limit
     fixtures/pattern-corpus.json — Invented tier-1 corpus: ~30 positives, ~30 near-miss negatives
@@ -1983,7 +2714,7 @@ src/
     inject-context.mjs   — UserPromptSubmit: compact view inline, full context to a named file, pattern signals; `--release` removes a session's files
     inject-local.ts      — The one module of dist that hook imports in local mode: a typed function per operation
     jarilo-directive.md  — Canonical behavioral block for both CLAUDE.md files
-    install-sandbox-capture.sh — One-time per-container install of all of it
+    install-sandbox-capture.sh — One-time per-container, per-user install of all of it, every step as that user
     install-host.sh      — The same for the host: hook entries, directive, operator name
     install-client.sh    — The same for a machine that uses somebody else's gateway (npm run install:client)
     install-merge.cjs    — The settings/CLAUDE.md merge all three installers run
@@ -2017,10 +2748,12 @@ Stress-tested to 5,600 vectors with zero quality degradation. Search quality (to
 ## Testing
 
 ```bash
-npm run test:pipeline  # 2125 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge
+npm run test:pipeline  # 2545 tests — slicing, arbitration, goals, hooks, inject regression, touch discipline, pattern tripwires, installers, backups, gateway, doctor, origins, purge, store passwords, files per owner, unattended sessions, container users
 npm run test:scaling   # 19 tests — limits, quality, partitions, links
 npm run test:stress    # 20 tests — ramp to 5.6K, quality trend, performance
-npm run test:e2e       # 15 checks — real Claude Code sessions against a scratch store (opt-in)
+npm run test:e2e       # 19 checks — real Claude Code sessions against a scratch store (opt-in)
+npm run test:image     # 52 checks — builds the gateway image and runs a second stack of it (opt-in, needs Docker)
+npm run test:secure-stores  # 39 checks — passwords on the stores, against real containers (opt-in, needs Docker)
 ```
 
 `test:e2e` is the only test that starts Claude Code itself: headless sessions, this
@@ -2032,7 +2765,17 @@ active in the next session, that records carry their owner, that the sweep backs
 that a pattern tripwire fires. It loads none of your own settings or hooks
 (`--setting-sources project`), starts no MCP server and allows no tools, so it cannot
 write to your real store. It needs the `claude` CLI and a built `dist`, makes a handful of
-small-model calls and takes a few minutes.
+small-model calls and takes a few minutes. Its checks include a live one for
+[sessions without permission prompts](#sessions-without-permission-prompts): a session in
+`bypassPermissions` and one in `default`, against a scratch store, read from the transcript.
+
+The two Docker suites are opt-in and start stacks of their own. `test:image` builds the
+image and runs the project `jarilo-image-test`; `test:secure-stores` (add `-- --pipeline` to
+run the pipeline suite once against the secured stack too) runs the project
+`jarilo-secure-test`. Every compose command in either goes through a function that names
+its project, nothing is removed except by that name, and the containers of the project
+`jarilo` are listed before and after and must be the same. Each needs Docker, and
+`test:image` needs network to build. Neither was run on plain Linux.
 
 `test:pipeline` and `test:scaling` use their own collections and Redis prefixes, log into
 temporary files, and fail if a line of theirs reaches the real logs. **`test:stress` writes 5,600 debris
@@ -2049,7 +2792,10 @@ helpers as its argument. Running one alone works (`JARILO_TEST_ONLY=07-patterns`
 | `JARILO_TEST_ONLY=a,b` | Runs those parts (by file name, without `.test.ts`) and none of the four order-bound tests |
 | `JARILO_TEST_SUFFIX=x` | Gives the pipeline and scaling suites their own collection and Redis prefix (letters and digits, at most 24), so two runs do not collide |
 
-The TLS part makes its certificates with `openssl` 1.1.1 or later.
+The TLS part makes its certificates with `openssl` 1.1.1 or later. The suites take the
+stores' passwords from the environment, or from the `.env` of the checkout, or of the main
+checkout when run from a worktree; once the stores have passwords they would otherwise
+lock themselves out.
 
 ## Logging
 
@@ -2068,15 +2814,26 @@ All services run in Docker, on loopback ports, with pinned image versions:
 
 | Service | Port | Purpose |
 |---------|------|---------|
-| Qdrant | 6333 | Vector storage + semantic search |
-| Redis | 6379 | Memory cache + associative link graph |
-| Ollama | 11435 | Local embeddings (CPU by default) |
+| Qdrant | 6333 (gRPC 6334) | Vector storage + semantic search; has a key once `npm run stores:secure` has run |
+| Redis | 6379 | Memory cache + associative link graph; has a password once `npm run stores:secure` has run |
+| Ollama | 11435 | Local embeddings (CPU by default); no credentials, holds no memory |
 | ollama-warmup | — | Sidecar that keeps the embedding model loaded |
+| gateway | 8801 | Only with `docker-compose.gateway.yml`: see [Run the gateway in a container](#run-the-gateway-in-a-container) |
 
 ```bash
 docker compose up -d     # start
 docker compose down      # stop
 ```
+
+`npm run infra:up`, `npm run infra:down` and `npm run infra:pull-model` are shortcuts for
+`docker compose up -d`, `docker compose down` and the model pull above.
+
+The host side of each published port is a variable with today's value as its default
+(`JARILO_QDRANT_PUBLISH_PORT`, `JARILO_QDRANT_GRPC_PUBLISH_PORT`, `JARILO_REDIS_PUBLISH_PORT`,
+`JARILO_OLLAMA_PUBLISH_PORT`), still bound to `127.0.0.1` whatever the value, so that a second
+stack can run beside the first under another project name (`-p`). Why the ports are on
+loopback, and why that is not enough on Docker Desktop:
+[Port lockdown and store passwords](#port-lockdown-and-store-passwords).
 
 ### GPU acceleration (optional)
 
@@ -2142,10 +2899,12 @@ npm run doctor            # a checklist; exits 1 if anything FAILs
 npm run doctor -- --json  # the same findings as JSON
 ```
 
-One line per check, fourteen of them, and every line that is not `ok` names what
+One line per check, fifteen of them, and every line that is not `ok` names what
 fixes it: the vector store and its payload indexes, the running Qdrant version
-(1.17.0 is warned about), Redis and the embedding scheme, the embedding model
-(loaded, and how long one embedding takes), whether `dist` is older than the
+(1.17.0 is warned about), Redis and the embedding scheme, **store access** (whether the
+stores answer without a password: see
+[Port lockdown and store passwords](#port-lockdown-and-store-passwords)), the embedding
+model (loaded, and how long one embedding takes), whether `dist` is older than the
 source, the `claude` CLI, the four hooks and whether they point at this checkout
 (a missing `SessionStart` entry alone is a warning), the directive block in
 `CLAUDE.md`, the MCP registration, record ownership, whether the private-project
@@ -2155,11 +2914,53 @@ backup's age and whether it passed its restore drill, and the
 [hook versions](#hook-versions) of gateway clients. It only reads — it repairs
 nothing.
 
+In a gateway container (`JARILO_CONTAINER=1`, or `--gateway`) it runs twelve: the
+checks that belong to a workstation — build, hooks, directive and MCP registration —
+are left out, and `model login` is added, which says by name which of
+`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` or a stored login `claude -p` would use,
+and never prints a value. Its remedies are written for the host's shell. See
+[Run the gateway in a container](#run-the-gateway-in-a-container).
+
 ```
 ok    embedding model: nomic-embed-text is loaded; one embedding took 35 ms
 FAIL  build: the source is newer than dist: the hooks are running old code
       → cd ~/jarilo && npm run build
 ```
+
+### Upgrading to 0.6.0
+
+For an install on 0.5.0. In this order:
+
+1. `git pull`, then `npm run build`. A stale `dist` fails the doctor's `build` check.
+2. `npm run stores:secure`, then the steps under
+   [Port lockdown and store passwords](#port-lockdown-and-store-passwords): `npm run backup`,
+   `docker compose up -d` (both files if you run the gateway container), restart open Claude
+   Code sessions and a running gateway, `npm run doctor`. Until the stores are recreated
+   nothing breaks, and the doctor's `store access` fails to say so. On Docker Desktop, a
+   container can read everything until it is done.
+3. **Re-run the installer in each container, for each user in it**
+   (`src/hooks/install-sandbox-capture.sh <container> [project] [operator-name] [user]`). A
+   container's hooks are copies, and a 0.5.0 copy keeps all its old behaviour: session files
+   at the top level of the temporary directory, no `session files` markers, no omission of
+   external memories. `npm run doctor` on the gateway lists the clients whose hooks are
+   behind: that is why the version changed. Host and client machines run their hooks from
+   the checkout; re-run `npm run install:host` / `npm run install:client` for the new
+   `SessionStart` entry only if it is missing.
+4. **Session files move by themselves.** A running session keeps working, and each user's
+   hook and sweep remove that user's old files from the top level of the temporary
+   directory. Nothing to do.
+5. **Queue, upload and state files** of the operator keep their names. For anybody else on a
+   gateway the next upload is named by a file key (see [Capture pipeline](#capture-pipeline));
+   an entry already in the queue is worked off once under its old name. A gateway operator
+   with several users should know that `queue/`, `ingest/` and `state/` now hold
+   `o_<48 hex>` names beside session ids, that `extract.js --session` takes either, and that
+   a session id with an underscore in it is refused with 400.
+6. **`npm run import` now refuses, before writing, an export whose manifest names a private
+   project the importing process does not declare.** Declare it
+   (`JARILO_PRIVATE_PROJECTS`, or `privateProjects` in `config.json`) or pass
+   `--allow-undeclared`. An export made on 0.5.0 gives one warning line.
+7. To move the gateway into a container: [Run the gateway in a container](#run-the-gateway-in-a-container).
+   It is optional, and a gateway on the host keeps working.
 
 ### Upgrades and backups
 
@@ -2228,15 +3029,16 @@ portable copy: readable, diffable, and loadable into a different store.
 
 ```bash
 npm run export -- [--out <dir>] [--owner <id>]        # default: ~/.jarilo/exports/<UTC stamp>/
-npm run import -- <dir> [--skip-existing] [--dry-run] # into QDRANT_COLLECTION and REDIS_PREFIX
+npm run import -- <dir> [--skip-existing] [--dry-run] [--allow-undeclared]  # into QDRANT_COLLECTION and REDIS_PREFIX
 ```
 
 A relative `<dir>` or `--out` resolves against the checkout, because `npm run`
 runs there. The directory holds `memories.jsonl` (one record per line,
 `{id, owner, payload}`), `links.jsonl` (one link per line) and `manifest.json`
 (format, package version, time, embedding model and scheme, counts), written
-last; the directory is 0700 and the files 0600. Export refuses a directory that
-already exists, or whose `.partial` sibling does.
+last; the directory is 0700 and the files 0600. The manifest also lists the source's
+declared private projects (names only; the export already holds those records in plain
+text). Export refuses a directory that already exists, or whose `.partial` sibling does.
 
 **It is the whole personal memory in plain text**: every owner and the team
 space, private projects, superseded and invalidated records. Left out: vectors
@@ -2253,7 +3055,10 @@ it changes nothing unless `--skip-existing` is given. A link whose end is not in
 the store is skipped and counted. `--dry-run` prints what would be written. It
 refuses, before writing anything, a directory with no manifest, an unknown format
 number, a missing data file, a line that does not parse or is not a valid entry,
-one id on two lines, and an unknown flag. An import that stops part way is
+one id on two lines, an unknown flag, and a private project that the manifest names and
+the importing process does not declare (it says which, and how to declare it;
+`--allow-undeclared` imports anyway; an export made before the manifest carried the list
+gives one warning line). An import that stops part way is
 finished by running it again with `--skip-existing`. There is no merge, no moving
 records to another owner, and no check of line counts against the manifest, and
 another embedding model works only if it returns 768 dimensions.

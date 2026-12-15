@@ -1,6 +1,6 @@
 {
   "name": "jarilo",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "AI persistent memory system with semantic search, auto-consolidation, and MCP interface",
   "type": "module",
   "main": "dist/mcp/server.js",

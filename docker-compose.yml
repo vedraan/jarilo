@@ -2,9 +2,11 @@
 #
 # Every published port is bound to 127.0.0.1 deliberately. Docker's default
 # "6333:6333" binds 0.0.0.0, which publishes Qdrant, Redis and Ollama to the
-# docker bridge and the LAN — all three unauthenticated. Any sandbox container
-# on the bridge could read and write the entire personal memory collection, and
-# so could any other host on the network.
+# docker bridge and the LAN. Without passwords (before `npm run stores:secure`
+# has run) Qdrant and Redis are then open: any container on the bridge, and any
+# other host on the network, could read and write the entire personal memory
+# collection. With passwords they refuse that, but a port open to the LAN is
+# still a port anyone can try; Ollama has no credentials and holds no memory.
 #
 # Loopback binding leaves the host's own processes (the MCP server, the capture
 # pipeline, the gateway) working unchanged, while containers on plain Linux lose
